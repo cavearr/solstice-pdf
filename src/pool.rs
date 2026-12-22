@@ -29,12 +29,53 @@ unsafe impl Sync for PoolInner {}
 
 static POOL: OnceLock<PoolInner> = OnceLock::new();
 
-fn get_pool() -> &'static PoolInner {
-    POOL.get_or_init(|| {
-        let n_threads = std::thread::available_parallelism()
+/// Number of worker threads available on this platform (`1` on `wasm32`).
+#[inline]
+pub fn available_threads() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        1
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .max(1);
+            .max(1)
+    }
+}
+
+/// Run `f(tid, chunk)` over `slice.chunks_mut(chunk_len)` across threads on native targets,
+/// or sequentially inline on `wasm32` / single-chunk workloads.
+pub fn parallel_chunks_mut<T: Send, F>(slice: &mut [T], chunk_len: usize, f: F)
+where
+    F: Fn(usize, &mut [T]) + Sync,
+{
+    let chunk_len = chunk_len.max(1);
+    #[cfg(target_arch = "wasm32")]
+    {
+        for (tid, chunk) in slice.chunks_mut(chunk_len).enumerate() {
+            f(tid, chunk);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if slice.len() <= chunk_len {
+            f(0, slice);
+            return;
+        }
+        std::thread::scope(|scope| {
+            let f_ref = &f;
+            for (tid, chunk) in slice.chunks_mut(chunk_len).enumerate() {
+                scope.spawn(move || f_ref(tid, chunk));
+            }
+        });
+    }
+}
+
+fn get_pool() -> &'static PoolInner {
+    POOL.get_or_init(|| {
+        let n_threads = available_threads();
         let pool = PoolInner {
             mu: Mutex::new((0, std::ptr::null())),
             cv_work: Condvar::new(),

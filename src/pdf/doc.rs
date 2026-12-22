@@ -424,11 +424,15 @@ impl Document {
         if ids.len() < 8 {
             return;
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = ids;
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
         let data = self.backing.as_slice();
-        let n_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(ids.len());
+        let n_threads = crate::pool::available_threads().min(ids.len());
         let chunk_sz = (ids.len() + n_threads - 1) / n_threads;
 
         let mut results: Vec<Vec<(u32, Arc<ObjStmCache>)>> = vec![Vec::new(); n_threads];
@@ -513,6 +517,7 @@ impl Document {
             for (k, v) in vec {
                 cache.insert(k, v);
             }
+        }
         }
     }
 

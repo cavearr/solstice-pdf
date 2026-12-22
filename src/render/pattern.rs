@@ -356,20 +356,16 @@ fn try_paint_hierarchical_pattern(
     // Evaluate every covered pixel in parallel across all CPU cores with 4×4 supersampling!
     let bw = mask.x1 - mask.x0;
     let bh = mask.y1 - mask.y0;
-    let n_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(bh.max(1));
+    let n_threads = crate::pool::available_threads().min(bh.max(1));
     let rows_per = (bh + n_threads - 1) / n_threads;
 
     let mut colors = vec![[0.0f32; 3]; bw * bh];
     let flat_ref = &flat;
 
-    std::thread::scope(|scope| {
-        for (tid, chunk) in colors.chunks_mut(rows_per * bw).enumerate() {
-            let row_start = tid * rows_per;
-            let row_cnt = chunk.len() / bw;
-            scope.spawn(move || {
+    crate::pool::parallel_chunks_mut(&mut colors, rows_per * bw, |tid, chunk| {
+        let row_start = tid * rows_per;
+        let row_cnt = chunk.len() / bw;
+        {
                 // Adaptive Whitted 2×2 -> 8×8 supersampling:
                 // Fast-path 4 corner samples for uniform interior pixels (~90% of pixels!),
                 // and full 8×8 = 64 samples on boundary pixels for crisp <0.5 diff!
@@ -424,7 +420,6 @@ fn try_paint_hierarchical_pattern(
                         chunk[dr * bw + dc] = [acc[0] * INV_SS2, acc[1] * INV_SS2, acc[2] * INV_SS2];
                     }
                 }
-            });
         }
     });
 

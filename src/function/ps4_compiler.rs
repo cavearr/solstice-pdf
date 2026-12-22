@@ -787,18 +787,14 @@ impl CompiledPs4 {
         bw: usize,
         bh: usize,
     ) -> Vec<[f32; 4]> {
-        let n_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(bh.max(1));
+        let n_threads = crate::pool::available_threads().min(bh.max(1));
         let mut out = vec![[0.0f32; 4]; bw * bh];
         let rows_per = (bh + n_threads - 1) / n_threads;
 
-        std::thread::scope(|scope| {
-            for (tid, chunk) in out.chunks_mut(rows_per * bw).enumerate() {
-                let row_start = tid * rows_per;
-                let row_count = chunk.len() / bw;
-                scope.spawn(move || {
+        crate::pool::parallel_chunks_mut(&mut out, rows_per * bw, |tid, chunk| {
+            let row_start = tid * rows_per;
+            let row_count = chunk.len() / bw;
+            {
                     let mut regs = vec![0.0f64; self.num_regs.max(4)];
                     for dy_i in 0..row_count {
                         let py = (y0 + row_start + dy_i) as f64 + 0.5;
@@ -831,7 +827,6 @@ impl CompiledPs4 {
                             chunk[dy_i * bw + dx_i] = res;
                         }
                     }
-                });
             }
         });
         out

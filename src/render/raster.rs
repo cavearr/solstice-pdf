@@ -271,25 +271,21 @@ fn rasterize_exact_union_parallel(
         }
     }
 
-    let n_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(bh.max(1));
+    let n_threads = crate::pool::available_threads().min(bh.max(1));
     let rows_per = (bh + n_threads - 1) / n_threads;
 
     let mut cov = vec![0.0f32; bw * bh];
     let edges_ref = &edges;
 
-    std::thread::scope(|scope| {
-        for (tid, chunk) in cov.chunks_mut(rows_per * bw).enumerate() {
-            let band_r0 = tid * rows_per;
-            let band_h = chunk.len() / bw;
-            let band_y0 = by0 + band_r0;
-            let band_y1 = band_y0 + band_h;
-            let band_y0_f = band_y0 as f64;
-            let band_y1_f = band_y1 as f64;
+    crate::pool::parallel_chunks_mut(&mut cov, rows_per * bw, |tid, chunk| {
+        let band_r0 = tid * rows_per;
+        let band_h = chunk.len() / bw;
+        let band_y0 = by0 + band_r0;
+        let band_y1 = band_y0 + band_h;
+        let band_y0_f = band_y0 as f64;
+        let band_y1_f = band_y1 as f64;
 
-            scope.spawn(move || {
+        {
                 // Active Edge Table: each edge overlapping this band is inserted ONCE at its start row!
                 let mut start_counts = vec![0u32; band_h];
                 let mut total_band = 0usize;
@@ -431,7 +427,6 @@ fn rasterize_exact_union_parallel(
                         }
                     }
                 }
-            });
         }
     });
 

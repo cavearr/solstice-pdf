@@ -923,27 +923,23 @@ fn paint_type5(
     let bh = bbox[3] - bbox[1];
     let bx0 = bbox[0];
     let by0 = bbox[1];
-    let n_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(bh.max(1));
+    let n_threads = crate::pool::available_threads().min(bh.max(1));
     let rows_per = (bh + n_threads - 1) / n_threads;
 
     let mut mesh_buf = vec![[0.0f32; 4]; bw * bh];
     let verts_ref = &verts;
     let rbounds_ref = &row_y_bounds;
 
-    std::thread::scope(|scope| {
-        for (tid, chunk) in mesh_buf.chunks_mut(rows_per * bw).enumerate() {
-            let band_y0 = by0 + tid * rows_per;
-            let band_h = chunk.len() / bw;
-            let band_y1 = band_y0 + band_h;
-            let band_y0_f = band_y0 as f32;
-            let band_y1_f = band_y1 as f32;
-            let bx0_f = bx0 as f32;
-            let bx1_f = (bx0 + bw) as f32;
+    crate::pool::parallel_chunks_mut(&mut mesh_buf, rows_per * bw, |tid, chunk| {
+        let band_y0 = by0 + tid * rows_per;
+        let band_h = chunk.len() / bw;
+        let band_y1 = band_y0 + band_h;
+        let band_y0_f = band_y0 as f32;
+        let band_y1_f = band_y1 as f32;
+        let bx0_f = bx0 as f32;
+        let bx1_f = (bx0 + bw) as f32;
 
-            scope.spawn(move || {
+        {
                 for r in 0..(nrows - 1) {
                     let y_lo = rbounds_ref[r].0.min(rbounds_ref[r + 1].0);
                     let y_hi = rbounds_ref[r].1.max(rbounds_ref[r + 1].1);
@@ -971,7 +967,6 @@ fn paint_type5(
                         raster_tri_band(b, d, c, bx0, bw, band_y0, band_y1, chunk);
                     }
                 }
-            });
         }
     });
 
