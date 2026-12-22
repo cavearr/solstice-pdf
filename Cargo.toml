@@ -1,0 +1,22 @@
+[package]
+name = "solstice-pdf"
+version = "0.1.0"
+edition = "2021"
+authors = ["Carlos Venegas Arrabé <carlos@magnitude.es>"]
+license = "MIT OR Apache-2.0"
+description = "Where light meets geometry: the lightest, fastest PDF rendering engine built from scratch."
+repository = "https://github.com/cavearr/solstice-pdf"
+keywords = ["pdf", "renderer", "graphics", "rasterizer", "imaging"]
+categories = ["graphics", "rendering", "parsing"]
+readme = "README.md"
+
+[[bin]]
+name = "solstice"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = false

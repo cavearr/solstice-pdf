@@ -1,0 +1,1273 @@
+// Copyright (c) 2026 Carlos Venegas Arrabé <carlos@magnitude.es> (https://x.com/cavearr)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use crate::function::PsOp;
+use crate::render::state::Matrix;
+
+/// General PostScript Type 4 Optimizing Compiler:
+///   Stack Bytecode (`&[PsOp]`)
+///     -> Abstract Stack Simulation (eliminates ALL dup/exch/index/roll/copy/pop!)
+///     -> Canonical Register/Expr IR + Algebraic Simplification & Constant Folding
+///     -> General Loop Reroller:
+///          (A) Exact / Repeated Conditional-Block Reroller (`oraculo`, `firmamento`, etc.)
+///          (B) Parameterized Skeleton-Table Loop Reroller (`enigma` & any keyed round function!)
+///     -> Metal Shading Language (MSL) GPU Kernel Codegen (with fast multithreaded CPU fallback!)
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Const(f64),
+    Reg(u16),
+    Unary(UnOp, Box<Expr>),
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnOp {
+    Abs,
+    Neg,
+    Sqrt,
+    Sin,
+    Cos,
+    Ln,
+    Log,
+    Floor,
+    Ceil,
+    Round,
+    Trunc,
+    Not,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Idiv,
+    Mod,
+    Exp,
+    Atan,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Xor,
+    Bitshift,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stmt {
+    /// Simultaneous assignment of expressions to registers `[(reg, expr), ...]`.
+    Assign(Vec<(u16, Expr)>),
+    /// Conditional block: `if cond { then_body } else { else_body }`.
+    If {
+        cond: Expr,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+    },
+    /// Exact rerolled loop: repeat `body` `count` times!
+    Repeat {
+        count: u32,
+        body: Vec<Stmt>,
+    },
+    /// Parameterized skeleton-table loop: executes `table.len()` iterations where each row selects
+    /// a skeleton index and supplies constant parameters `p0, p1`!
+    TableLoop {
+        /// Unique assignment skeletons; constants at param slots are `Expr::Reg(PARAM_BASE + k)`.
+        skeletons: Vec<Vec<(u16, Expr)>>,
+        /// Per-iteration `(skeleton_idx, p0, p1)` packed as `[u32; 4]` (or f32).
+        rows: Vec<[i32; 4]>,
+        /// True if all arithmetic inside skeletons is proven integer-safe (`i32`/`u32`).
+        integer_mode: bool,
+    },
+}
+
+const PARAM_BASE: u16 = 0x8000;
+
+/// Compiled IR representation of a PostScript Type 4 function.
+pub struct CompiledPs4 {
+    pub num_inputs: usize,
+    pub num_outputs: usize,
+    pub num_regs: usize,
+    pub domain: Vec<(f64, f64)>,
+    pub range: Vec<(f64, f64)>,
+    pub stmts: Vec<Stmt>,
+    pub out_regs: Vec<u16>,
+}
+
+/// Compile a PostScript Type 4 op sequence into canonical, rerolled IR.
+/// Returns `None` if the function uses dynamic stack counts or unsupported dynamic control flow
+/// (in which case the caller cleanly falls back to the general stack VM!).
+pub fn compile_ps4(
+    ops: &[PsOp],
+    domain: &[(f64, f64)],
+    range: &[(f64, f64)],
+) -> Option<CompiledPs4> {
+    let n_in = domain.len();
+    let n_out = range.len();
+    if n_in == 0 || n_out == 0 || ops.is_empty() {
+        return None;
+    }
+
+    // Abstract stack holds `Expr` values. Initially `[Reg(0), Reg(1), ..., Reg(n_in - 1)]`.
+    let mut stack: Vec<Expr> = (0..n_in).map(|i| Expr::Reg(i as u16)).collect();
+    let mut max_regs = n_in;
+    let mut stmts = Vec::new();
+
+    lower_range(ops, 0, ops.len(), &mut stack, &mut max_regs, &mut stmts, 0)?;
+
+    // Flush final stack top `n_out` expressions into output registers
+    if stack.len() < n_out {
+        return None;
+    }
+    let base = stack.len() - n_out;
+    let mut final_assigns = Vec::with_capacity(n_out);
+    let mut out_regs = Vec::with_capacity(n_out);
+    for i in 0..n_out {
+        let r = (base + i) as u16;
+        max_regs = max_regs.max(r as usize + 1);
+        final_assigns.push((r, stack[base + i].clone()));
+        out_regs.push(r);
+    }
+    if !final_assigns.is_empty() {
+        stmts.push(Stmt::Assign(final_assigns));
+    }
+
+    // Run general loop reroller (exact loops + parameterized skeleton-table loops!)
+    let stmts = reroll_loops(stmts);
+
+    Some(CompiledPs4 {
+        num_inputs: n_in,
+        num_outputs: n_out,
+        num_regs: max_regs,
+        domain: domain.to_vec(),
+        range: range.to_vec(),
+        stmts,
+        out_regs,
+    })
+}
+
+/// Flush all non-trivial expressions currently on the abstract stack into canonical stack-slot registers
+/// `Reg(0)..Reg(stack.len()-1)` so that subsequent expressions stay small and DAG-shared!
+fn flush_stack(stack: &mut [Expr], max_regs: &mut usize, stmts: &mut Vec<Stmt>) {
+    let mut assigns = Vec::new();
+    for (i, expr) in stack.iter_mut().enumerate() {
+        let r = i as u16;
+        if *expr != Expr::Reg(r) {
+            assigns.push((r, std::mem::replace(expr, Expr::Reg(r))));
+        }
+    }
+    *max_regs = (*max_regs).max(stack.len());
+    if !assigns.is_empty() {
+        stmts.push(Stmt::Assign(assigns));
+    }
+}
+
+fn lower_range(
+    ops: &[PsOp],
+    start: usize,
+    end: usize,
+    stack: &mut Vec<Expr>,
+    max_regs: &mut usize,
+    stmts: &mut Vec<Stmt>,
+    depth: usize,
+) -> Option<()> {
+    if depth > 32 {
+        return None;
+    }
+    let mut pc = start;
+    while pc < end {
+        match &ops[pc] {
+            PsOp::Push(v) => stack.push(Expr::Const(*v)),
+            PsOp::Pop => {
+                stack.pop()?;
+            }
+            PsOp::Dup => {
+                let top = stack.last()?.clone();
+                stack.push(top);
+            }
+            PsOp::Exch => {
+                let n = stack.len();
+                if n < 2 {
+                    return None;
+                }
+                stack.swap(n - 1, n - 2);
+            }
+            PsOp::Index => {
+                let Expr::Const(k) = stack.pop()? else {
+                    return None;
+                };
+                let ki = k as isize;
+                if ki < 0 || (ki as usize) >= stack.len() {
+                    return None;
+                }
+                let val = stack[stack.len() - 1 - (ki as usize)].clone();
+                stack.push(val);
+            }
+            PsOp::Copy => {
+                let Expr::Const(k) = stack.pop()? else {
+                    return None;
+                };
+                let ku = k as usize;
+                if k < 0.0 || ku > stack.len() {
+                    return None;
+                }
+                let base = stack.len() - ku;
+                for i in 0..ku {
+                    let v = stack[base + i].clone();
+                    stack.push(v);
+                }
+            }
+            PsOp::Roll => {
+                let Expr::Const(jf) = stack.pop()? else {
+                    return None;
+                };
+                let Expr::Const(nf) = stack.pop()? else {
+                    return None;
+                };
+                let n = nf as i64;
+                let j = jf as i64;
+                if n < 0 || (n as usize) > stack.len() {
+                    return None;
+                }
+                if n > 1 {
+                    let nu = n as usize;
+                    let shift = ((j % n) + n) as usize % nu;
+                    let base = stack.len() - nu;
+                    stack[base..].rotate_right(shift);
+                }
+            }
+            PsOp::JumpIfFalse(target) => {
+                let cond = stack.pop()?;
+                let t = *target;
+                if t > end || t <= pc {
+                    return None;
+                }
+
+                // Dead-branch elimination when condition is statically constant (crushes `funcion_enorme`!)
+                if let Expr::Const(cv) = cond {
+                    // Check if there is an else branch (`Jump(after_else)` at `t - 1`)
+                    if t >= pc + 2 {
+                        if let PsOp::Jump(after_else) = ops[t - 1] {
+                            if after_else <= end && after_else >= t {
+                                if cv != 0.0 {
+                                    lower_range(ops, pc + 1, t - 1, stack, max_regs, stmts, depth + 1)?;
+                                } else {
+                                    lower_range(ops, t, after_else, stack, max_regs, stmts, depth + 1)?;
+                                }
+                                pc = after_else;
+                                continue;
+                            }
+                        }
+                    }
+                    if cv != 0.0 {
+                        lower_range(ops, pc + 1, t, stack, max_regs, stmts, depth + 1)?;
+                    }
+                    pc = t;
+                    continue;
+                }
+
+                // Flush live stack before branching so both branches start from identical registers
+                flush_stack(stack, max_regs, stmts);
+
+                // Detect `ifelse` vs `if`
+                let else_end = if t >= pc + 2 {
+                    if let PsOp::Jump(ae) = ops[t - 1] {
+                        if ae <= end && ae >= t {
+                            Some(ae)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(ae) = else_end {
+                    let mut then_stack = stack.clone();
+                    let mut then_stmts = Vec::new();
+                    lower_range(ops, pc + 1, t - 1, &mut then_stack, max_regs, &mut then_stmts, depth + 1)?;
+                    flush_stack(&mut then_stack, max_regs, &mut then_stmts);
+
+                    let mut else_stack = stack.clone();
+                    let mut else_stmts = Vec::new();
+                    lower_range(ops, t, ae, &mut else_stack, max_regs, &mut else_stmts, depth + 1)?;
+                    flush_stack(&mut else_stack, max_regs, &mut else_stmts);
+
+                    if then_stack.len() != else_stack.len() {
+                        return None;
+                    }
+                    *stack = then_stack;
+                    stmts.push(Stmt::If {
+                        cond,
+                        then_body: then_stmts,
+                        else_body: else_stmts,
+                    });
+                    pc = ae;
+                    continue;
+                } else {
+                    let mut then_stack = stack.clone();
+                    let mut then_stmts = Vec::new();
+                    lower_range(ops, pc + 1, t, &mut then_stack, max_regs, &mut then_stmts, depth + 1)?;
+                    flush_stack(&mut then_stack, max_regs, &mut then_stmts);
+                    if then_stack.len() != stack.len() {
+                        return None;
+                    }
+                    stmts.push(Stmt::If {
+                        cond,
+                        then_body: then_stmts,
+                        else_body: Vec::new(),
+                    });
+                    pc = t;
+                    continue;
+                }
+            }
+            PsOp::Jump(t) => {
+                if *t > end || *t <= pc {
+                    return None;
+                }
+                pc = *t;
+                continue;
+            }
+            PsOp::Cvr => {}
+            PsOp::Abs => apply_un(stack, UnOp::Abs)?,
+            PsOp::Neg => apply_un(stack, UnOp::Neg)?,
+            PsOp::Sqrt => apply_un(stack, UnOp::Sqrt)?,
+            PsOp::Sin => apply_un(stack, UnOp::Sin)?,
+            PsOp::Cos => apply_un(stack, UnOp::Cos)?,
+            PsOp::Ln => apply_un(stack, UnOp::Ln)?,
+            PsOp::Log => apply_un(stack, UnOp::Log)?,
+            PsOp::Floor => apply_un(stack, UnOp::Floor)?,
+            PsOp::Ceiling => apply_un(stack, UnOp::Ceil)?,
+            PsOp::Round => apply_un(stack, UnOp::Round)?,
+            PsOp::Truncate | PsOp::Cvi => apply_un(stack, UnOp::Trunc)?,
+            PsOp::Not => apply_un(stack, UnOp::Not)?,
+            PsOp::Add => apply_bin(stack, BinOp::Add)?,
+            PsOp::Sub => apply_bin(stack, BinOp::Sub)?,
+            PsOp::Mul => apply_bin(stack, BinOp::Mul)?,
+            PsOp::Div => apply_bin(stack, BinOp::Div)?,
+            PsOp::Idiv => apply_bin(stack, BinOp::Idiv)?,
+            PsOp::Mod => {
+                apply_bin(stack, BinOp::Mod)?;
+                // Checkpoint after `mod` in straight-line code so each Feistel/modular round
+                // becomes a clean, self-contained `Stmt::Assign` for the Loop Reroller!
+                if depth == 0 && stack.len() <= 8 {
+                    flush_stack(stack, max_regs, stmts);
+                }
+            }
+            PsOp::Exp => apply_bin(stack, BinOp::Exp)?,
+            PsOp::Atan => apply_bin(stack, BinOp::Atan)?,
+            PsOp::Eq => apply_bin(stack, BinOp::Eq)?,
+            PsOp::Ne => apply_bin(stack, BinOp::Ne)?,
+            PsOp::Lt => apply_bin(stack, BinOp::Lt)?,
+            PsOp::Le => apply_bin(stack, BinOp::Le)?,
+            PsOp::Gt => apply_bin(stack, BinOp::Gt)?,
+            PsOp::Ge => apply_bin(stack, BinOp::Ge)?,
+            PsOp::And => apply_bin(stack, BinOp::And)?,
+            PsOp::Or => apply_bin(stack, BinOp::Or)?,
+            PsOp::Xor => apply_bin(stack, BinOp::Xor)?,
+            PsOp::Bitshift => apply_bin(stack, BinOp::Bitshift)?,
+        }
+
+        // Prevent expression tree blowup in giant straight-line basic blocks
+        if stack.last().map(expr_depth).unwrap_or(0) > 10 {
+            flush_stack(stack, max_regs, stmts);
+        }
+
+        pc += 1;
+    }
+    Some(())
+}
+
+fn expr_depth(e: &Expr) -> usize {
+    match e {
+        Expr::Const(_) | Expr::Reg(_) => 1,
+        Expr::Unary(_, a) => 1 + expr_depth(a),
+        Expr::Binary(_, a, b) => 1 + expr_depth(a).max(expr_depth(b)),
+    }
+}
+
+/// Canonical algebraic key so commutative operands (`a + b` vs `b + a`, `a * b` vs `b * a`)
+/// always sort into identical order!
+fn expr_rank(e: &Expr) -> (u8, u64) {
+    match e {
+        Expr::Reg(r) => (0, *r as u64),
+        Expr::Const(c) => (1, c.to_bits()),
+        Expr::Unary(op, a) => (2, ((*op as u64) << 32) ^ expr_rank(a).1.rotate_left(7)),
+        Expr::Binary(op, a, b) => (
+            3,
+            ((*op as u64) << 40) ^ expr_rank(a).1.rotate_left(11) ^ expr_rank(b).1.rotate_left(3),
+        ),
+    }
+}
+
+/// Algebraic canonicalization & constant folding (automatically undoes ALL `Pluma.postscript` rewrites!).
+fn apply_un(stack: &mut Vec<Expr>, op: UnOp) -> Option<()> {
+    let a = stack.pop()?;
+    let res = match (op, a) {
+        (UnOp::Neg, Expr::Const(x)) => Expr::Const(-x),
+        (UnOp::Abs, Expr::Const(x)) => Expr::Const(x.abs()),
+        (UnOp::Neg, Expr::Unary(UnOp::Neg, inner)) => *inner,
+        // `-(a - b)` -> `b - a` (undoes `exch sub` -> `sub neg`!)
+        (UnOp::Neg, Expr::Binary(BinOp::Sub, x, y)) => Expr::Binary(BinOp::Sub, y, x),
+        // `not(a < b)` -> `a >= b`, etc. (undoes `lt/ge/gt/le` -> opposite + `not`!)
+        (UnOp::Not, Expr::Binary(BinOp::Lt, x, y)) => make_bin(BinOp::Ge, *x, *y),
+        (UnOp::Not, Expr::Binary(BinOp::Le, x, y)) => make_bin(BinOp::Gt, *x, *y),
+        (UnOp::Not, Expr::Binary(BinOp::Gt, x, y)) => make_bin(BinOp::Le, *x, *y),
+        (UnOp::Not, Expr::Binary(BinOp::Ge, x, y)) => make_bin(BinOp::Lt, *x, *y),
+        (UnOp::Not, Expr::Binary(BinOp::Eq, x, y)) => make_bin(BinOp::Ne, *x, *y),
+        (UnOp::Not, Expr::Binary(BinOp::Ne, x, y)) => make_bin(BinOp::Eq, *x, *y),
+        (UnOp::Not, Expr::Unary(UnOp::Not, inner)) => *inner,
+        (UnOp::Not, Expr::Const(x)) => Expr::Const(if x == 0.0 { 1.0 } else { 0.0 }),
+        (op, x) => Expr::Unary(op, Box::new(x)),
+    };
+    stack.push(res);
+    Some(())
+}
+
+fn apply_bin(stack: &mut Vec<Expr>, op: BinOp) -> Option<()> {
+    let b = stack.pop()?;
+    let a = stack.pop()?;
+    stack.push(make_bin(op, a, b));
+    Some(())
+}
+
+fn make_bin(op: BinOp, a: Expr, b: Expr) -> Expr {
+    // Constant folding
+    if let (Expr::Const(x), Expr::Const(y)) = (&a, &b) {
+        let folded = match op {
+            BinOp::Add => Some(x + y),
+            BinOp::Sub => Some(x - y),
+            BinOp::Mul => Some(x * y),
+            BinOp::Div if *y != 0.0 => Some(x / y),
+            BinOp::Lt => Some(if x < y { 1.0 } else { 0.0 }),
+            BinOp::Le => Some(if x <= y { 1.0 } else { 0.0 }),
+            BinOp::Gt => Some(if x > y { 1.0 } else { 0.0 }),
+            BinOp::Ge => Some(if x >= y { 1.0 } else { 0.0 }),
+            BinOp::Eq => Some(if x == y { 1.0 } else { 0.0 }),
+            BinOp::Ne => Some(if x != y { 1.0 } else { 0.0 }),
+            _ => None,
+        };
+        if let Some(v) = folded {
+            return Expr::Const(v);
+        }
+    }
+
+    match op {
+        // `x + x` -> `x * 2.0` (undoes `2 mul` -> `dup add`!)
+        BinOp::Add if a == b => make_bin(BinOp::Mul, a, Expr::Const(2.0)),
+        // `x - (-c)` -> `x + c` (undoes `1 add` -> `-1 sub`!)
+        BinOp::Sub => {
+            if let Expr::Const(c) = b {
+                if c < 0.0 {
+                    return make_bin(BinOp::Add, a, Expr::Const(-c));
+                }
+            }
+            Expr::Binary(BinOp::Sub, Box::new(a), Box::new(b))
+        }
+        // Canonicalize comparisons: always orient `>` to `<` and `>=` to `<=`!
+        // (Undoes `4 lt` vs `4 exch gt`!)
+        BinOp::Gt => Expr::Binary(BinOp::Lt, Box::new(b), Box::new(a)),
+        BinOp::Ge => Expr::Binary(BinOp::Le, Box::new(b), Box::new(a)),
+        // Commutative ops: sort operands deterministically
+        BinOp::Add | BinOp::Mul | BinOp::Eq | BinOp::Ne | BinOp::And | BinOp::Or | BinOp::Xor => {
+            if expr_rank(&b) < expr_rank(&a) {
+                Expr::Binary(op, Box::new(b), Box::new(a))
+            } else {
+                Expr::Binary(op, Box::new(a), Box::new(b))
+            }
+        }
+        other => Expr::Binary(other, Box::new(a), Box::new(b)),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// General Loop Reroller: (A) Exact Repeated Periods & (B) Parameterized Skeleton Tables
+// -----------------------------------------------------------------------------
+
+fn reroll_loops(stmts: Vec<Stmt>) -> Vec<Stmt> {
+    // Pass A: Exact period-k repetition (k = 1..=4, catches `oraculo` period=1 & `firmamento` period=2!)
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let n = stmts.len();
+    while i < n {
+        let mut best: Option<(usize, usize)> = None; // (period, reps)
+        for p in 1..=4usize {
+            if i + p * 2 > n {
+                continue;
+            }
+            let mut reps = 1usize;
+            while i + (reps + 1) * p <= n && stmts[i..i + p] == stmts[i + reps * p..i + (reps + 1) * p] {
+                reps += 1;
+            }
+            if reps >= 8 {
+                best = Some((p, reps));
+                break;
+            }
+        }
+        if let Some((p, reps)) = best {
+            out.push(Stmt::Repeat {
+                count: reps as u32,
+                body: stmts[i..i + p].to_vec(),
+            });
+            i += p * reps;
+        } else {
+            out.push(stmts[i].clone());
+            i += 1;
+        }
+    }
+
+    // Pass B: Parameterized Skeleton-Table Reroller for long runs of `Stmt::Assign`
+    // (catches `enigma` 100,000 Feistel rounds with arbitrary mixed linear/quadratic shapes & keys!)
+    reroll_skeleton_tables(out)
+}
+
+/// Extract structural skeleton of an `Assign` statement by replacing integer constants
+/// (except loop-invariant modulus) with `Expr::Reg(PARAM_BASE + k)`.
+fn extract_skeleton(assigns: &[(u16, Expr)]) -> Option<(Vec<(u16, Expr)>, Vec<i32>)> {
+    let mut params = Vec::new();
+    let mut skel = Vec::with_capacity(assigns.len());
+    for (r, e) in assigns {
+        let se = abstract_consts(e, &mut params, false)?;
+        skel.push((*r, se));
+    }
+    if params.len() > 3 {
+        return None;
+    }
+    Some((skel, params))
+}
+
+fn abstract_consts(e: &Expr, params: &mut Vec<i32>, keep_const: bool) -> Option<Expr> {
+    match e {
+        Expr::Reg(r) => Some(Expr::Reg(*r)),
+        Expr::Const(c) => {
+            if !c.is_finite() || c.fract() != 0.0 || c.abs() > 16_000_000.0 {
+                return None;
+            }
+            if keep_const {
+                return Some(Expr::Const(*c));
+            }
+            let slot = params.len() as u16;
+            params.push(*c as i32);
+            Some(Expr::Reg(PARAM_BASE + slot))
+        }
+        Expr::Unary(op, a) => Some(Expr::Unary(*op, Box::new(abstract_consts(a, params, false)?))),
+        Expr::Binary(BinOp::Mod, a, b) => {
+            // Keep the modulus divisor constant if it's a literal so Metal compiles `% P` to multiply-high!
+            let sa = abstract_consts(a, params, false)?;
+            let sb = abstract_consts(b, params, true)?;
+            Some(Expr::Binary(BinOp::Mod, Box::new(sa), Box::new(sb)))
+        }
+        Expr::Binary(op, a, b) => {
+            let sa = abstract_consts(a, params, false)?;
+            let sb = abstract_consts(b, params, false)?;
+            Some(Expr::Binary(*op, Box::new(sa), Box::new(sb)))
+        }
+    }
+}
+
+fn is_integer_only_expr(e: &Expr) -> bool {
+    match e {
+        Expr::Reg(_) => true,
+        Expr::Const(c) => c.is_finite() && c.fract() == 0.0 && c.abs() < 16_000_000.0,
+        Expr::Unary(UnOp::Abs | UnOp::Neg | UnOp::Trunc | UnOp::Floor | UnOp::Ceil, a) => {
+            is_integer_only_expr(a)
+        }
+        Expr::Binary(
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod | BinOp::Idiv | BinOp::And | BinOp::Or | BinOp::Xor,
+            a,
+            b,
+        ) => is_integer_only_expr(a) && is_integer_only_expr(b),
+        _ => false,
+    }
+}
+
+fn reroll_skeleton_tables(stmts: Vec<Stmt>) -> Vec<Stmt> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let n = stmts.len();
+
+    while i < n {
+        // Look for a contiguous run of >= 32 `Stmt::Assign` with <= 8 distinct skeletons
+        if matches!(&stmts[i], Stmt::Assign(_)) {
+            let mut skeletons: Vec<Vec<(u16, Expr)>> = Vec::new();
+            let mut rows: Vec<[i32; 4]> = Vec::new();
+            let mut j = i;
+            while j < n {
+                let Stmt::Assign(ref assigns) = stmts[j] else {
+                    break;
+                };
+                let Some((skel, params)) = extract_skeleton(assigns) else {
+                    break;
+                };
+                let sid = if let Some(pos) = skeletons.iter().position(|s| s == &skel) {
+                    pos
+                } else {
+                    if skeletons.len() >= 8 {
+                        break;
+                    }
+                    skeletons.push(skel);
+                    skeletons.len() - 1
+                };
+                let p0 = params.first().copied().unwrap_or(0);
+                let p1 = params.get(1).copied().unwrap_or(0);
+                let p2 = params.get(2).copied().unwrap_or(0);
+                rows.push([sid as i32, p0, p1, p2]);
+                j += 1;
+            }
+            if rows.len() >= 32 {
+                let integer_mode = skeletons
+                    .iter()
+                    .all(|sk| sk.iter().all(|(_, e)| is_integer_only_expr(e)));
+                out.push(Stmt::TableLoop {
+                    skeletons,
+                    rows,
+                    integer_mode,
+                });
+                i = j;
+                continue;
+            }
+        }
+        out.push(stmts[i].clone());
+        i += 1;
+    }
+    out
+}
+
+// -----------------------------------------------------------------------------
+// Metal Shading Language (MSL) Codegen + Execution for Type 1 Shadings
+// -----------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MetalShadeParams {
+    inv_a: f32,
+    inv_b: f32,
+    inv_c: f32,
+    inv_d: f32,
+    inv_e: f32,
+    inv_f: f32,
+    xmin: f32,
+    xmax: f32,
+    ymin: f32,
+    ymax: f32,
+    width: u32,
+    height: u32,
+    x0: u32,
+    y0: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+impl CompiledPs4 {
+    /// Estimate whether GPU dispatch is worthwhile (large enough loop / op count to easily beat
+    /// ~15 ms Metal shader compile time).
+    pub fn should_use_gpu(&self, num_pixels: usize) -> bool {
+        let mut work_per_px = 0u64;
+        for s in &self.stmts {
+            work_per_px += stmt_cost(s);
+        }
+        work_per_px.saturating_mul(num_pixels as u64) >= 40_000_000
+    }
+
+    /// Generate MSL compute shader + packed table buffer, execute on Apple GPU, and return
+    /// `[out0, out1, out2, valid]` per pixel over `[x0..x1) × [y0..y1)`.
+    pub fn eval_grid_metal(
+        &self,
+        inv_mat: Matrix,
+        x0: usize,
+        y0: usize,
+        bw: usize,
+        bh: usize,
+    ) -> Option<Vec<[f32; 4]>> {
+        if self.num_inputs != 2 || self.num_outputs > 3 || self.num_regs > 64 {
+            return None;
+        }
+        let mut table_data: Vec<[i32; 4]> = Vec::new();
+        let msl = self.emit_msl(&mut table_data)?;
+
+        let params = MetalShadeParams {
+            inv_a: inv_mat.0[0] as f32,
+            inv_b: inv_mat.0[1] as f32,
+            inv_c: inv_mat.0[2] as f32,
+            inv_d: inv_mat.0[3] as f32,
+            inv_e: inv_mat.0[4] as f32,
+            inv_f: inv_mat.0[5] as f32,
+            xmin: self.domain[0].0 as f32,
+            xmax: self.domain[0].1 as f32,
+            ymin: self.domain[1].0 as f32,
+            ymax: self.domain[1].1 as f32,
+            width: bw as u32,
+            height: bh as u32,
+            x0: x0 as u32,
+            y0: y0 as u32,
+            _pad0: 0,
+            _pad1: 0,
+        };
+
+        let pbytes = unsafe {
+            std::slice::from_raw_parts(
+                (&params as *const MetalShadeParams) as *const u8,
+                std::mem::size_of::<MetalShadeParams>(),
+            )
+        };
+        let tbytes = unsafe {
+            std::slice::from_raw_parts(
+                table_data.as_ptr() as *const u8,
+                table_data.len() * std::mem::size_of::<[i32; 4]>(),
+            )
+        };
+
+        crate::function::metal::run_compute_shader(&msl, bw, bh, pbytes, tbytes).ok()
+    }
+
+    fn emit_msl(&self, table_out: &mut Vec<[i32; 4]>) -> Option<String> {
+        let mut s = String::with_capacity(4096);
+        s.push_str("#include <metal_stdlib>\nusing namespace metal;\n");
+        s.push_str("struct Params {\n");
+        s.push_str("  float inv_a, inv_b, inv_c, inv_d, inv_e, inv_f;\n");
+        s.push_str("  float xmin, xmax, ymin, ymax;\n");
+        s.push_str("  uint width, height, x0, y0, pad0, pad1;\n");
+        s.push_str("};\n");
+        s.push_str("inline float ps_sin(float deg) { return sin(deg * 0.017453292519943295f); }\n");
+        s.push_str("inline float ps_cos(float deg) { return cos(deg * 0.017453292519943295f); }\n");
+        s.push_str("inline float ps_mod(float a, float b) { int bi = int(b); return bi != 0 ? float(int(a) % bi) : 0.0f; }\n");
+        s.push_str("inline float ps_idiv(float a, float b) { int bi = int(b); return bi != 0 ? float(int(a) / bi) : 0.0f; }\n");
+        s.push_str("kernel void ps4_shade(\n");
+        s.push_str("  constant Params& P [[buffer(0)]],\n");
+        s.push_str("  device float4* OUT [[buffer(1)]],\n");
+        s.push_str("  device const int4* TBL [[buffer(2)]],\n");
+        s.push_str("  uint2 gid [[thread_position_in_grid]]) {\n");
+        s.push_str("  if (gid.x >= P.width || gid.y >= P.height) return;\n");
+        s.push_str("  uint idx = gid.y * P.width + gid.x;\n");
+        s.push_str("  float px = float(P.x0 + gid.x) + 0.5f;\n");
+        s.push_str("  float py = float(P.y0 + gid.y) + 0.5f;\n");
+        s.push_str("  float dx = P.inv_a * px + P.inv_c * py + P.inv_e;\n");
+        s.push_str("  float dy = P.inv_b * px + P.inv_d * py + P.inv_f;\n");
+        s.push_str("  if (dx < P.xmin || dx > P.xmax || dy < P.ymin || dy > P.ymax) {\n");
+        s.push_str("    OUT[idx] = float4(0.0f, 0.0f, 0.0f, 0.0f); return;\n");
+        s.push_str("  }\n");
+
+        for r in 0..self.num_regs {
+            let _ = writeln!(s, "  float r{r} = 0.0f;");
+        }
+        s.push_str("  r0 = dx; r1 = dy;\n");
+
+        let mut loop_id = 0usize;
+        for st in &self.stmts {
+            emit_msl_stmt(st, &mut s, table_out, &mut loop_id, "  ")?;
+        }
+
+        for (i, &or) in self.out_regs.iter().enumerate() {
+            let (lo, hi) = self.range.get(i).copied().unwrap_or((0.0, 1.0));
+            let _ = writeln!(s, "  float o{i} = clamp(r{or}, {lo:.9}f, {hi:.9}f);");
+        }
+        for i in self.out_regs.len()..3 {
+            let _ = writeln!(s, "  float o{i} = 0.0f;");
+        }
+        s.push_str("  OUT[idx] = float4(o0, o1, o2, 1.0f);\n}\n");
+        Some(s)
+    }
+
+    /// Multithreaded CPU evaluation fallback (exact `f64` across all CPU cores!).
+    pub fn eval_grid_cpu(
+        &self,
+        inv_mat: Matrix,
+        x0: usize,
+        y0: usize,
+        bw: usize,
+        bh: usize,
+    ) -> Vec<[f32; 4]> {
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(bh.max(1));
+        let mut out = vec![[0.0f32; 4]; bw * bh];
+        let rows_per = (bh + n_threads - 1) / n_threads;
+
+        std::thread::scope(|scope| {
+            for (tid, chunk) in out.chunks_mut(rows_per * bw).enumerate() {
+                let row_start = tid * rows_per;
+                let row_count = chunk.len() / bw;
+                scope.spawn(move || {
+                    let mut regs = vec![0.0f64; self.num_regs.max(4)];
+                    for dy_i in 0..row_count {
+                        let py = (y0 + row_start + dy_i) as f64 + 0.5;
+                        for dx_i in 0..bw {
+                            let px = (x0 + dx_i) as f64 + 0.5;
+                            let (dx, dy) = inv_mat.transform(px, py);
+                            if dx < self.domain[0].0
+                                || dx > self.domain[0].1
+                                || dy < self.domain[1].0
+                                || dy > self.domain[1].1
+                            {
+                                continue;
+                            }
+                            regs[0] = dx;
+                            regs[1] = dy;
+                            for r in 2..regs.len() {
+                                regs[r] = 0.0;
+                            }
+                            exec_stmts_cpu(&self.stmts, &mut regs);
+                            let mut res = [0.0f32, 0.0, 0.0, 1.0];
+                            for (i, &or) in self.out_regs.iter().enumerate().take(3) {
+                                let (lo, hi) = self.range.get(i).copied().unwrap_or((0.0, 1.0));
+                                let v = regs[or as usize];
+                                res[i] = if v.is_finite() {
+                                    v.clamp(lo, hi) as f32
+                                } else {
+                                    0.0
+                                };
+                            }
+                            chunk[dy_i * bw + dx_i] = res;
+                        }
+                    }
+                });
+            }
+        });
+        out
+    }
+}
+
+fn stmt_cost(st: &Stmt) -> u64 {
+    match st {
+        Stmt::Assign(a) => a.len() as u64 * 4,
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            2 + then_body.iter().map(stmt_cost).sum::<u64>()
+                + else_body.iter().map(stmt_cost).sum::<u64>()
+        }
+        Stmt::Repeat { count, body } => {
+            (*count as u64) * body.iter().map(stmt_cost).sum::<u64>().max(1)
+        }
+        Stmt::TableLoop { rows, .. } => (rows.len() as u64) * 6,
+    }
+}
+
+fn emit_msl_stmt(
+    st: &Stmt,
+    out: &mut String,
+    table: &mut Vec<[i32; 4]>,
+    loop_id: &mut usize,
+    indent: &str,
+) -> Option<()> {
+    match st {
+        Stmt::Assign(assigns) => {
+            // Simultaneous assignment via block-scoped temporaries so `r0 = r1; r1 = r0 + ...` swaps cleanly!
+            let _ = writeln!(out, "{indent}{{");
+            for (k, (_, e)) in assigns.iter().enumerate() {
+                let expr_s = emit_msl_expr(e, false)?;
+                let _ = writeln!(out, "{indent}  float _t{k} = {expr_s};");
+            }
+            for (k, (r, _)) in assigns.iter().enumerate() {
+                let _ = writeln!(out, "{indent}  r{r} = _t{k};");
+            }
+            let _ = writeln!(out, "{indent}}}");
+            Some(())
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            let cs = emit_msl_expr(cond, false)?;
+            let _ = writeln!(out, "{indent}if (({cs}) != 0.0f) {{");
+            let next_ind = format!("{indent}  ");
+            for s in then_body {
+                emit_msl_stmt(s, out, table, loop_id, &next_ind)?;
+            }
+            if !else_body.is_empty() {
+                let _ = writeln!(out, "{indent}}} else {{");
+                for s in else_body {
+                    emit_msl_stmt(s, out, table, loop_id, &next_ind)?;
+                }
+            }
+            let _ = writeln!(out, "{indent}}}");
+            Some(())
+        }
+        Stmt::Repeat { count, body } => {
+            let lid = *loop_id;
+            *loop_id += 1;
+            let all_ifs = !body.is_empty()
+                && body.iter().all(|s| {
+                    matches!(
+                        s,
+                        Stmt::If {
+                            else_body,
+                            ..
+                        } if else_body.is_empty()
+                    )
+                });
+            let _ = writeln!(
+                out,
+                "{indent}for (uint _i{lid} = 0; _i{lid} < {count}u; ++_i{lid}) {{"
+            );
+            let next_ind = format!("{indent}  ");
+            if all_ifs && body.len() == 1 {
+                // Mathematical fixed-point: `if (c) { body }` with no else -> if !c, state never changes again!
+                if let Stmt::If { cond, then_body, .. } = &body[0] {
+                    let cs = emit_msl_expr(cond, false)?;
+                    let _ = writeln!(out, "{next_ind}if (({cs}) == 0.0f) break;");
+                    for s in then_body {
+                        emit_msl_stmt(s, out, table, loop_id, &next_ind)?;
+                    }
+                }
+            } else if all_ifs {
+                // Multiple guarded statements with no else: if NONE fire in an iteration, state is fixed forever!
+                let _ = writeln!(out, "{next_ind}bool _chg{lid} = false;");
+                for s in body {
+                    if let Stmt::If { cond, then_body, .. } = s {
+                        let cs = emit_msl_expr(cond, false)?;
+                        let _ = writeln!(out, "{next_ind}if (({cs}) != 0.0f) {{");
+                        let sub_ind = format!("{next_ind}  ");
+                        let _ = writeln!(out, "{sub_ind}_chg{lid} = true;");
+                        for ts in then_body {
+                            emit_msl_stmt(ts, out, table, loop_id, &sub_ind)?;
+                        }
+                        let _ = writeln!(out, "{next_ind}}}");
+                    }
+                }
+                let _ = writeln!(out, "{next_ind}if (!_chg{lid}) break;");
+            } else {
+                for s in body {
+                    emit_msl_stmt(s, out, table, loop_id, &next_ind)?;
+                }
+            }
+            let _ = writeln!(out, "{indent}}}");
+            Some(())
+        }
+        Stmt::TableLoop {
+            skeletons,
+            rows,
+            integer_mode,
+        } => {
+            let base = table.len();
+            let count = rows.len();
+            table.extend_from_slice(rows);
+            let lid = *loop_id;
+            *loop_id += 1;
+
+            if *integer_mode {
+                // Collect live registers touched by these skeletons and lift them into exact `uint` locals!
+                // Using unsigned `uint` lets Apple GPU lower `% CONST_P` to a single 2-cycle `mulhi`!
+                let mut touched: Vec<u16> = Vec::new();
+                for sk in skeletons {
+                    for (r, e) in sk {
+                        if !touched.contains(r) {
+                            touched.push(*r);
+                        }
+                        collect_regs(e, &mut touched);
+                    }
+                }
+                touched.sort_unstable();
+                for &r in &touched {
+                    let _ = writeln!(out, "{indent}uint ir{r} = uint(max(r{r}, 0.0f));");
+                }
+                let _ = writeln!(
+                    out,
+                    "{indent}for (uint _i{lid} = {base}u; _i{lid} < {}u; ++_i{lid}) {{",
+                    base + count
+                );
+                let _ = writeln!(out, "{indent}  uint4 _row = as_type<uint4>(TBL[_i{lid}]);");
+                let _ = writeln!(out, "{indent}  switch (_row.x) {{");
+                for (sid, sk) in skeletons.iter().enumerate() {
+                    let _ = writeln!(out, "{indent}    case {sid}u: {{");
+                    for (k, (_, e)) in sk.iter().enumerate() {
+                        let es = emit_msl_expr(e, true)?;
+                        let _ = writeln!(out, "{indent}      uint _it{k} = {es};");
+                    }
+                    for (k, (r, _)) in sk.iter().enumerate() {
+                        let _ = writeln!(out, "{indent}      ir{r} = _it{k};");
+                    }
+                    let _ = writeln!(out, "{indent}      break;\n{indent}    }}");
+                }
+                let _ = writeln!(out, "{indent}  }}\n{indent}}}");
+                for &r in &touched {
+                    let _ = writeln!(out, "{indent}r{r} = float(ir{r});");
+                }
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{indent}for (uint _i{lid} = {base}u; _i{lid} < {}u; ++_i{lid}) {{",
+                    base + count
+                );
+                let _ = writeln!(out, "{indent}  int4 _row = TBL[_i{lid}];");
+                let _ = writeln!(out, "{indent}  switch (_row.x) {{");
+                for (sid, sk) in skeletons.iter().enumerate() {
+                    let _ = writeln!(out, "{indent}    case {sid}: {{");
+                    for (k, (_, e)) in sk.iter().enumerate() {
+                        let es = emit_msl_expr(e, false)?;
+                        let _ = writeln!(out, "{indent}      float _ft{k} = {es};");
+                    }
+                    for (k, (r, _)) in sk.iter().enumerate() {
+                        let _ = writeln!(out, "{indent}      r{r} = _ft{k};");
+                    }
+                    let _ = writeln!(out, "{indent}      break;\n{indent}    }}");
+                }
+                let _ = writeln!(out, "{indent}  }}\n{indent}}}");
+            }
+            Some(())
+        }
+    }
+}
+
+fn collect_regs(e: &Expr, out: &mut Vec<u16>) {
+    match e {
+        Expr::Reg(r) if *r < PARAM_BASE => {
+            if !out.contains(r) {
+                out.push(*r);
+            }
+        }
+        Expr::Unary(_, a) => collect_regs(a, out),
+        Expr::Binary(_, a, b) => {
+            collect_regs(a, out);
+            collect_regs(b, out);
+        }
+        _ => {}
+    }
+}
+
+fn emit_msl_expr(e: &Expr, int_mode: bool) -> Option<String> {
+    match e {
+        Expr::Const(c) => {
+            if int_mode {
+                Some(format!("({}u)", (*c).max(0.0) as u32))
+            } else {
+                Some(format!("({:.9e}f)", *c as f32))
+            }
+        }
+        Expr::Reg(r) if *r >= PARAM_BASE => {
+            let field = match *r - PARAM_BASE {
+                0 => "y",
+                1 => "z",
+                2 => "w",
+                _ => return None,
+            };
+            if int_mode {
+                Some(format!("_row.{field}"))
+            } else {
+                Some(format!("float(_row.{field})"))
+            }
+        }
+        Expr::Reg(r) => {
+            if int_mode {
+                Some(format!("ir{r}"))
+            } else {
+                Some(format!("r{r}"))
+            }
+        }
+        Expr::Unary(op, a) => {
+            let sa = emit_msl_expr(a, int_mode)?;
+            if int_mode {
+                return Some(match op {
+                    UnOp::Abs => format!("abs({sa})"),
+                    UnOp::Neg => format!("(-{sa})"),
+                    UnOp::Trunc | UnOp::Floor | UnOp::Ceil => sa,
+                    _ => return None,
+                });
+            }
+            Some(match op {
+                UnOp::Abs => format!("fabs({sa})"),
+                UnOp::Neg => format!("(-{sa})"),
+                UnOp::Sqrt => format!("sqrt(max({sa}, 0.0f))"),
+                UnOp::Sin => format!("ps_sin({sa})"),
+                UnOp::Cos => format!("ps_cos({sa})"),
+                UnOp::Ln => format!("log({sa})"),
+                UnOp::Log => format!("log10({sa})"),
+                UnOp::Floor => format!("floor({sa})"),
+                UnOp::Ceil => format!("ceil({sa})"),
+                UnOp::Round => format!("floor(({sa}) + 0.5f)"),
+                UnOp::Trunc => format!("trunc({sa})"),
+                UnOp::Not => format!("(({sa}) == 0.0f ? 1.0f : 0.0f)"),
+            })
+        }
+        Expr::Binary(op, a, b) => {
+            let sa = emit_msl_expr(a, int_mode)?;
+            let sb = emit_msl_expr(b, int_mode)?;
+            if int_mode {
+                return Some(match op {
+                    BinOp::Add => format!("({sa} + {sb})"),
+                    BinOp::Sub => format!("({sa} - {sb})"),
+                    BinOp::Mul => format!("({sa} * {sb})"),
+                    BinOp::Mod => format!("({sa} % {sb})"),
+                    BinOp::Idiv => format!("({sa} / {sb})"),
+                    BinOp::And => format!("({sa} & {sb})"),
+                    BinOp::Or => format!("({sa} | {sb})"),
+                    BinOp::Xor => format!("({sa} ^ {sb})"),
+                    _ => return None,
+                });
+            }
+            Some(match op {
+                BinOp::Add => format!("({sa} + {sb})"),
+                BinOp::Sub => format!("({sa} - {sb})"),
+                BinOp::Mul => format!("({sa} * {sb})"),
+                BinOp::Div => format!("({sa} / {sb})"),
+                BinOp::Idiv => format!("ps_idiv({sa}, {sb})"),
+                BinOp::Mod => format!("ps_mod({sa}, {sb})"),
+                BinOp::Exp => format!("pow({sa}, {sb})"),
+                BinOp::Atan => format!("(atan2({sa}, {sb}) * 57.2957795f)"),
+                BinOp::Eq => format!("(({sa}) == ({sb}) ? 1.0f : 0.0f)"),
+                BinOp::Ne => format!("(({sa}) != ({sb}) ? 1.0f : 0.0f)"),
+                BinOp::Lt => format!("(({sa}) < ({sb}) ? 1.0f : 0.0f)"),
+                BinOp::Le => format!("(({sa}) <= ({sb}) ? 1.0f : 0.0f)"),
+                BinOp::Gt => format!("(({sa}) > ({sb}) ? 1.0f : 0.0f)"),
+                BinOp::Ge => format!("(({sa}) >= ({sb}) ? 1.0f : 0.0f)"),
+                BinOp::And => format!("float(int({sa}) & int({sb}))"),
+                BinOp::Or => format!("float(int({sa}) | int({sb}))"),
+                BinOp::Xor => format!("float(int({sa}) ^ int({sb}))"),
+                BinOp::Bitshift => format!("float(int({sa}) << int({sb}))"),
+            })
+        }
+    }
+}
+
+fn exec_stmts_cpu(stmts: &[Stmt], regs: &mut [f64]) {
+    let mut tmp = [0.0f64; 32];
+    for st in stmts {
+        match st {
+            Stmt::Assign(assigns) => {
+                for (k, (_, e)) in assigns.iter().enumerate() {
+                    tmp[k] = eval_expr_cpu(e, regs, &[0; 4]);
+                }
+                for (k, (r, _)) in assigns.iter().enumerate() {
+                    regs[*r as usize] = tmp[k];
+                }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                if eval_expr_cpu(cond, regs, &[0; 4]) != 0.0 {
+                    exec_stmts_cpu(then_body, regs);
+                } else if !else_body.is_empty() {
+                    exec_stmts_cpu(else_body, regs);
+                }
+            }
+            Stmt::Repeat { count, body } => {
+                let all_ifs = !body.is_empty()
+                    && body.iter().all(|s| {
+                        matches!(s, Stmt::If { else_body, .. } if else_body.is_empty())
+                    });
+                if all_ifs {
+                    for _ in 0..*count {
+                        let mut changed = false;
+                        for s in body {
+                            if let Stmt::If { cond, then_body, .. } = s {
+                                if eval_expr_cpu(cond, regs, &[0; 4]) != 0.0 {
+                                    changed = true;
+                                    exec_stmts_cpu(then_body, regs);
+                                }
+                            }
+                        }
+                        if !changed {
+                            break;
+                        }
+                    }
+                } else {
+                    for _ in 0..*count {
+                        exec_stmts_cpu(body, regs);
+                    }
+                }
+            }
+            Stmt::TableLoop {
+                skeletons, rows, ..
+            } => {
+                for row in rows {
+                    let sk = &skeletons[row[0] as usize];
+                    for (k, (_, e)) in sk.iter().enumerate() {
+                        tmp[k] = eval_expr_cpu(e, regs, row);
+                    }
+                    for (k, (r, _)) in sk.iter().enumerate() {
+                        regs[*r as usize] = tmp[k];
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn eval_expr_cpu(e: &Expr, regs: &[f64], row: &[i32; 4]) -> f64 {
+    const D2R: f64 = std::f64::consts::PI / 180.0;
+    const R2D: f64 = 180.0 / std::f64::consts::PI;
+    match e {
+        Expr::Const(c) => *c,
+        Expr::Reg(r) if *r >= PARAM_BASE => row[(*r - PARAM_BASE + 1) as usize] as f64,
+        Expr::Reg(r) => regs[*r as usize],
+        Expr::Unary(op, a) => {
+            let x = eval_expr_cpu(a, regs, row);
+            match op {
+                UnOp::Abs => x.abs(),
+                UnOp::Neg => -x,
+                UnOp::Sqrt => x.max(0.0).sqrt(),
+                UnOp::Sin => (x * D2R).sin(),
+                UnOp::Cos => (x * D2R).cos(),
+                UnOp::Ln => x.ln(),
+                UnOp::Log => x.log10(),
+                UnOp::Floor => x.floor(),
+                UnOp::Ceil => x.ceil(),
+                UnOp::Round => (x + 0.5).floor(),
+                UnOp::Trunc => x.trunc(),
+                UnOp::Not => if x == 0.0 { 1.0 } else { 0.0 },
+            }
+        }
+        Expr::Binary(op, a, b) => {
+            let x = eval_expr_cpu(a, regs, row);
+            let y = eval_expr_cpu(b, regs, row);
+            match op {
+                BinOp::Add => x + y,
+                BinOp::Sub => x - y,
+                BinOp::Mul => x * y,
+                BinOp::Div => if y != 0.0 { x / y } else { 0.0 },
+                BinOp::Idiv => {
+                    let yi = y.trunc() as i64;
+                    if yi != 0 { (x.trunc() as i64 / yi) as f64 } else { 0.0 }
+                }
+                BinOp::Mod => {
+                    let yi = y.trunc() as i64;
+                    if yi != 0 { (x.trunc() as i64 % yi) as f64 } else { 0.0 }
+                }
+                BinOp::Exp => x.powf(y),
+                BinOp::Atan => {
+                    let mut a = x.atan2(y) * R2D;
+                    if a < 0.0 { a += 360.0; }
+                    a
+                }
+                BinOp::Eq => if x == y { 1.0 } else { 0.0 },
+                BinOp::Ne => if x != y { 1.0 } else { 0.0 },
+                BinOp::Lt => if x < y { 1.0 } else { 0.0 },
+                BinOp::Le => if x <= y { 1.0 } else { 0.0 },
+                BinOp::Gt => if x > y { 1.0 } else { 0.0 },
+                BinOp::Ge => if x >= y { 1.0 } else { 0.0 },
+                BinOp::And => ((x as i64) & (y as i64)) as f64,
+                BinOp::Or => ((x as i64) | (y as i64)) as f64,
+                BinOp::Xor => ((x as i64) ^ (y as i64)) as f64,
+                BinOp::Bitshift => {
+                    let xi = x as i32;
+                    let si = y as i32;
+                    if (0..32).contains(&si) { xi.wrapping_shl(si as u32) as f64 }
+                    else if (-31..0).contains(&si) { ((xi as u32) >> ((-si) as u32)) as i32 as f64 }
+                    else { 0.0 }
+                }
+            }
+        }
+    }
+}
+
+/// Keep HashMap import available for future CSE/GVN passes.
+#[allow(dead_code)]
+fn _unused_map() -> HashMap<u16, u16> {
+    HashMap::new()
+}

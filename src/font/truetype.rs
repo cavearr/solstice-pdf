@@ -1,0 +1,652 @@
+// Copyright (c) 2026 Carlos Venegas Arrabé <carlos@magnitude.es> (https://x.com/cavearr)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use std::collections::HashMap;
+
+use crate::error::{PdfError, Result};
+use crate::render::path::Path;
+use crate::render::state::Matrix;
+
+/// Pure-Rust TrueType / OpenType (`sfnt` & `ttcf` collection) parser.
+/// Extracts exact quadratic Bézier glyph outlines and horizontal advance widths (in 1/1000 em).
+
+#[derive(Clone)]
+pub struct TrueTypeFont {
+    data: Vec<u8>,
+    pub units_per_em: f64,
+    num_glyphs: usize,
+    index_to_loc_format: i16,
+    num_hmetrics: usize,
+    loca_off: usize,
+    glyf_off: usize,
+    hmtx_off: usize,
+    /// Unicode codepoint -> GID (from cmap 3,1 / 3,10 / 0,3 / 0,4 / 1,0).
+    unicode_cmap: HashMap<u32, u16>,
+    /// Single-byte MacRoman / platform 1,0 cmap if present.
+    mac_cmap: HashMap<u8, u16>,
+    /// Optional CFF table offset if OpenType-CFF (`OTTO`).
+    pub cff_range: Option<(usize, usize)>,
+}
+
+impl TrueTypeFont {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        Self::parse_face(data, 0)
+    }
+
+    /// Parse a face inside a `.ttc` TrueType Collection matching `ps_name_substr` (or face 0).
+    pub fn parse_ttc_matching(data: &[u8], want_bold: bool, want_italic: bool) -> Result<Self> {
+        if data.len() < 12 || &data[0..4] != b"ttcf" {
+            return Self::parse_face(data, 0);
+        }
+        let num_fonts = read_u32(data, 8) as usize;
+        if num_fonts == 0 || 12 + num_fonts * 4 > data.len() {
+            return Err(PdfError::Syntax("ttc: invalid header".into()));
+        }
+        let mut best_off = read_u32(data, 12) as usize;
+        let mut best_score = -1i32;
+
+        for i in 0..num_fonts.min(64) {
+            let off = read_u32(data, 12 + i * 4) as usize;
+            if let Some((ps_name, is_bold, is_italic)) = read_face_style(data, off) {
+                let mut score = 0i32;
+                if is_bold == want_bold {
+                    score += 4;
+                }
+                if is_italic == want_italic {
+                    score += 4;
+                }
+                // Prefer non-light/non-condensed standard faces
+                let low = ps_name.to_ascii_lowercase();
+                if !low.contains("light") && !low.contains("oblique") && !low.contains("narrow") && !low.contains("condensed") {
+                    score += 1;
+                }
+                if want_italic && (low.contains("oblique") || low.contains("italic")) {
+                    score += 2;
+                }
+                if score > best_score {
+                    best_score = score;
+                    best_off = off;
+                }
+            }
+        }
+        Self::parse_face(data, best_off)
+    }
+
+    pub fn parse_face(data: &[u8], sfnt_offset: usize) -> Result<Self> {
+        if sfnt_offset + 12 > data.len() {
+            return Err(PdfError::Syntax("ttf: truncated header".into()));
+        }
+        let num_tables = read_u16(data, sfnt_offset + 4) as usize;
+        let mut tables: HashMap<[u8; 4], (usize, usize)> = HashMap::new();
+        for i in 0..num_tables.min(128) {
+            let off = sfnt_offset + 12 + i * 16;
+            if off + 16 > data.len() {
+                break;
+            }
+            let tag = [data[off], data[off + 1], data[off + 2], data[off + 3]];
+            let toff = read_u32(data, off + 8) as usize;
+            let tlen = read_u32(data, off + 12) as usize;
+            if toff < data.len() {
+                tables.insert(tag, (toff, tlen.min(data.len() - toff)));
+            }
+        }
+
+        let (head_off, head_len) = tables
+            .get(b"head")
+            .copied()
+            .ok_or_else(|| PdfError::Syntax("ttf: missing head".into()))?;
+        if head_len < 54 {
+            return Err(PdfError::Syntax("ttf: short head".into()));
+        }
+        let units_per_em = (read_u16(data, head_off + 18) as f64).max(16.0);
+        let index_to_loc_format = read_i16(data, head_off + 50);
+
+        let num_glyphs = tables
+            .get(b"maxp")
+            .filter(|&&(_, l)| l >= 6)
+            .map(|&(o, _)| read_u16(data, o + 4) as usize)
+            .unwrap_or(0);
+
+        let num_hmetrics = tables
+            .get(b"hhea")
+            .filter(|&&(_, l)| l >= 36)
+            .map(|&(o, _)| read_u16(data, o + 34) as usize)
+            .unwrap_or(0);
+
+        let loca_off = tables.get(b"loca").map(|&(o, _)| o).unwrap_or(usize::MAX);
+        let glyf_off = tables.get(b"glyf").map(|&(o, _)| o).unwrap_or(usize::MAX);
+        let hmtx_off = tables.get(b"hmtx").map(|&(o, _)| o).unwrap_or(usize::MAX);
+        let cff_range = tables.get(b"CFF ").copied();
+
+        let mut unicode_cmap = HashMap::new();
+        let mut mac_cmap = HashMap::new();
+        if let Some(&(cmap_off, cmap_len)) = tables.get(b"cmap") {
+            parse_cmap(&data[cmap_off..cmap_off + cmap_len], &mut unicode_cmap, &mut mac_cmap);
+        }
+
+        Ok(Self {
+            data: data.to_vec(),
+            units_per_em,
+            num_glyphs,
+            index_to_loc_format,
+            num_hmetrics,
+            loca_off,
+            glyf_off,
+            hmtx_off,
+            unicode_cmap,
+            mac_cmap,
+            cff_range,
+        })
+    }
+
+    pub fn gid_for_unicode(&self, cp: u32) -> Option<u16> {
+        self.unicode_cmap.get(&cp).copied()
+    }
+
+    pub fn gid_for_mac(&self, code: u8) -> Option<u16> {
+        self.mac_cmap.get(&code).copied()
+    }
+
+    /// Horizontal advance width scaled to 1000-unit PDF glyph space.
+    pub fn advance_width_1000(&self, gid: u16) -> Option<f64> {
+        if self.hmtx_off == usize::MAX || self.num_hmetrics == 0 {
+            return None;
+        }
+        let idx = (gid as usize).min(self.num_hmetrics - 1);
+        let off = self.hmtx_off + idx * 4;
+        if off + 2 > self.data.len() {
+            return None;
+        }
+        let adv = read_u16(&self.data, off) as f64;
+        Some(adv * 1000.0 / self.units_per_em)
+    }
+
+    /// Extract glyph outline scaled to 1000-unit PDF glyph space (divide by 1000 to get em-space).
+    pub fn glyph_outline_1000(&self, gid: u16) -> Path {
+        let mut path = Path::new();
+        if self.loca_off == usize::MAX || self.glyf_off == usize::MAX {
+            return path;
+        }
+        let scale = 1000.0 / self.units_per_em;
+        let m = Matrix([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+        self.build_glyph(gid, m, 0, &mut path);
+        path
+    }
+
+    fn glyph_data_range(&self, gid: u16) -> Option<(usize, usize)> {
+        let gi = gid as usize;
+        if gi >= self.num_glyphs {
+            return None;
+        }
+        let (off0, off1) = if self.index_to_loc_format == 0 {
+            let p = self.loca_off + gi * 2;
+            if p + 4 > self.data.len() {
+                return None;
+            }
+            (
+                (read_u16(&self.data, p) as usize) * 2,
+                (read_u16(&self.data, p + 2) as usize) * 2,
+            )
+        } else {
+            let p = self.loca_off + gi * 4;
+            if p + 8 > self.data.len() {
+                return None;
+            }
+            (
+                read_u32(&self.data, p) as usize,
+                read_u32(&self.data, p + 4) as usize,
+            )
+        };
+        if off1 <= off0 {
+            return None;
+        }
+        let start = self.glyf_off.checked_add(off0)?;
+        let end = self.glyf_off.checked_add(off1)?;
+        if end > self.data.len() {
+            return None;
+        }
+        Some((start, end))
+    }
+
+    fn build_glyph(&self, gid: u16, mat: Matrix, depth: usize, out: &mut Path) {
+        if depth > 16 {
+            return;
+        }
+        let Some((start, end)) = self.glyph_data_range(gid) else {
+            return;
+        };
+        let g = &self.data[start..end];
+        if g.len() < 10 {
+            return;
+        }
+        let num_contours = read_i16(g, 0);
+        if num_contours >= 0 {
+            self.parse_simple_glyph(g, num_contours as usize, mat, out);
+        } else {
+            self.parse_compound_glyph(g, mat, depth, out);
+        }
+    }
+
+    fn parse_simple_glyph(&self, g: &[u8], num_contours: usize, mat: Matrix, out: &mut Path) {
+        if num_contours == 0 || 10 + num_contours * 2 + 2 > g.len() {
+            return;
+        }
+        let mut end_pts = Vec::with_capacity(num_contours);
+        for i in 0..num_contours {
+            end_pts.push(read_u16(g, 10 + i * 2) as usize);
+        }
+        let npts = end_pts.last().copied().unwrap_or(0) + 1;
+        if npts > 65536 {
+            return;
+        }
+        let ins_len_off = 10 + num_contours * 2;
+        let ins_len = read_u16(g, ins_len_off) as usize;
+        let mut pos = ins_len_off + 2 + ins_len;
+        if pos > g.len() {
+            return;
+        }
+
+        // Read flags
+        let mut flags = Vec::with_capacity(npts);
+        while flags.len() < npts && pos < g.len() {
+            let f = g[pos];
+            pos += 1;
+            flags.push(f);
+            if (f & 0x08) != 0 && pos < g.len() {
+                let rep = g[pos] as usize;
+                pos += 1;
+                let take = rep.min(npts - flags.len());
+                flags.resize(flags.len() + take, f);
+            }
+        }
+        if flags.len() < npts {
+            return;
+        }
+
+        // Read X coordinates
+        let mut xs = Vec::with_capacity(npts);
+        let mut cur_x = 0i32;
+        for &f in &flags {
+            let dx = if (f & 0x02) != 0 {
+                if pos >= g.len() {
+                    return;
+                }
+                let v = g[pos] as i32;
+                pos += 1;
+                if (f & 0x10) != 0 { v } else { -v }
+            } else if (f & 0x10) != 0 {
+                0
+            } else {
+                if pos + 2 > g.len() {
+                    return;
+                }
+                let v = read_i16(g, pos) as i32;
+                pos += 2;
+                v
+            };
+            cur_x += dx;
+            xs.push(cur_x as f64);
+        }
+
+        // Read Y coordinates
+        let mut ys = Vec::with_capacity(npts);
+        let mut cur_y = 0i32;
+        for &f in &flags {
+            let dy = if (f & 0x04) != 0 {
+                if pos >= g.len() {
+                    return;
+                }
+                let v = g[pos] as i32;
+                pos += 1;
+                if (f & 0x20) != 0 { v } else { -v }
+            } else if (f & 0x20) != 0 {
+                0
+            } else {
+                if pos + 2 > g.len() {
+                    return;
+                }
+                let v = read_i16(g, pos) as i32;
+                pos += 2;
+                v
+            };
+            cur_y += dy;
+            ys.push(cur_y as f64);
+        }
+
+        // Emit contours with TrueType implicit on-curve midpoints between consecutive off-curve points
+        let mut start_idx = 0usize;
+        for &end_idx in &end_pts {
+            if end_idx >= npts || end_idx < start_idx {
+                break;
+            }
+            let cnt = end_idx - start_idx + 1;
+            if cnt < 2 {
+                start_idx = end_idx + 1;
+                continue;
+            }
+            let pt = |k: usize| {
+                let idx = start_idx + (k % cnt);
+                let (tx, ty) = mat.transform(xs[idx], ys[idx]);
+                (tx, ty, (flags[idx] & 1) != 0)
+            };
+
+            let p0 = pt(0);
+            let p_last = pt(cnt - 1);
+            let (first_x, first_y, start_k) = if p0.2 {
+                (p0.0, p0.1, 1usize)
+            } else if p_last.2 {
+                (p_last.0, p_last.1, 0usize)
+            } else {
+                (0.5 * (p_last.0 + p0.0), 0.5 * (p_last.1 + p0.1), 0usize)
+            };
+
+            out.move_to(first_x, first_y);
+            let mut k = start_k;
+            let limit = start_k + cnt;
+            while k < limit {
+                let p = pt(k);
+                if p.2 {
+                    out.line_to(p.0, p.1);
+                    k += 1;
+                } else {
+                    let next = pt(k + 1);
+                    if next.2 {
+                        out.quad_to(p.0, p.1, next.0, next.1);
+                        k += 2;
+                    } else {
+                        let mx = 0.5 * (p.0 + next.0);
+                        let my = 0.5 * (p.1 + next.1);
+                        out.quad_to(p.0, p.1, mx, my);
+                        k += 1;
+                    }
+                }
+            }
+            out.close();
+            start_idx = end_idx + 1;
+        }
+    }
+
+    fn parse_compound_glyph(&self, g: &[u8], mat: Matrix, depth: usize, out: &mut Path) {
+        let mut pos = 10usize;
+        loop {
+            if pos + 4 > g.len() {
+                break;
+            }
+            let flags = read_u16(g, pos);
+            let sub_gid = read_u16(g, pos + 2);
+            pos += 4;
+
+            let (arg1, arg2) = if (flags & 0x0001) != 0 {
+                if pos + 4 > g.len() {
+                    break;
+                }
+                let a1 = read_i16(g, pos) as f64;
+                let a2 = read_i16(g, pos + 2) as f64;
+                pos += 4;
+                (a1, a2)
+            } else {
+                if pos + 2 > g.len() {
+                    break;
+                }
+                let a1 = (g[pos] as i8) as f64;
+                let a2 = (g[pos + 1] as i8) as f64;
+                pos += 2;
+                (a1, a2)
+            };
+
+            let (mut a, mut b, mut c, mut d) = (1.0, 0.0, 0.0, 1.0);
+            if (flags & 0x0008) != 0 {
+                if pos + 2 > g.len() {
+                    break;
+                }
+                let s = (read_i16(g, pos) as f64) / 16384.0;
+                pos += 2;
+                a = s;
+                d = s;
+            } else if (flags & 0x0040) != 0 {
+                if pos + 4 > g.len() {
+                    break;
+                }
+                a = (read_i16(g, pos) as f64) / 16384.0;
+                d = (read_i16(g, pos + 2) as f64) / 16384.0;
+                pos += 4;
+            } else if (flags & 0x0080) != 0 {
+                if pos + 8 > g.len() {
+                    break;
+                }
+                a = (read_i16(g, pos) as f64) / 16384.0;
+                b = (read_i16(g, pos + 2) as f64) / 16384.0;
+                c = (read_i16(g, pos + 4) as f64) / 16384.0;
+                d = (read_i16(g, pos + 6) as f64) / 16384.0;
+                pos += 8;
+            }
+
+            let (e, f) = if (flags & 0x0002) != 0 {
+                (arg1, arg2)
+            } else {
+                (0.0, 0.0)
+            };
+            let sub_mat = mat.concat(Matrix([a, b, c, d, e, f]));
+            self.build_glyph(sub_gid, sub_mat, depth + 1, out);
+
+            if (flags & 0x0020) == 0 {
+                break;
+            }
+        }
+    }
+}
+
+fn read_face_style(data: &[u8], sfnt_off: usize) -> Option<(String, bool, bool)> {
+    if sfnt_off + 12 > data.len() {
+        return None;
+    }
+    let ntables = read_u16(data, sfnt_off + 4) as usize;
+    let mut name_off = None;
+    let mut head_off = None;
+    for i in 0..ntables.min(128) {
+        let p = sfnt_off + 12 + i * 16;
+        if p + 16 > data.len() {
+            break;
+        }
+        let tag = &data[p..p + 4];
+        let off = read_u32(data, p + 8) as usize;
+        if tag == b"name" {
+            name_off = Some(off);
+        } else if tag == b"head" {
+            head_off = Some(off);
+        }
+    }
+    let mac_style = head_off
+        .filter(|&o| o + 46 <= data.len())
+        .map(|o| read_u16(data, o + 44))
+        .unwrap_or(0);
+    let is_bold = (mac_style & 1) != 0;
+    let is_italic = (mac_style & 2) != 0;
+
+    let mut ps_name = String::new();
+    if let Some(noff) = name_off {
+        if noff + 6 <= data.len() {
+            let count = read_u16(data, noff + 2) as usize;
+            let str_off = noff + read_u16(data, noff + 4) as usize;
+            for i in 0..count.min(256) {
+                let rec = noff + 6 + i * 12;
+                if rec + 12 > data.len() {
+                    break;
+                }
+                let pid = read_u16(data, rec);
+                let nid = read_u16(data, rec + 6);
+                let slen = read_u16(data, rec + 8) as usize;
+                let soff = str_off + read_u16(data, rec + 10) as usize;
+                if nid == 6 && soff + slen <= data.len() {
+                    if pid == 1 {
+                        ps_name = String::from_utf8_lossy(&data[soff..soff + slen]).into_owned();
+                        break;
+                    } else if pid == 3 && slen >= 2 {
+                        let chars: Vec<u16> = (0..slen / 2)
+                            .map(|k| read_u16(data, soff + k * 2))
+                            .collect();
+                        ps_name = String::from_utf16_lossy(&chars);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Some((ps_name, is_bold, is_italic))
+}
+
+fn parse_cmap(cmap: &[u8], unicode: &mut HashMap<u32, u16>, mac: &mut HashMap<u8, u16>) {
+    if cmap.len() < 4 {
+        return;
+    }
+    let nsub = read_u16(cmap, 2) as usize;
+    let mut best_uni: Option<(u8, usize)> = None;
+    let mut mac_sub: Option<usize> = None;
+
+    for i in 0..nsub.min(64) {
+        let rec = 4 + i * 8;
+        if rec + 8 > cmap.len() {
+            break;
+        }
+        let pid = read_u16(cmap, rec);
+        let eid = read_u16(cmap, rec + 2);
+        let off = read_u32(cmap, rec + 4) as usize;
+        if off + 4 > cmap.len() {
+            continue;
+        }
+        let prio = match (pid, eid) {
+            (3, 10) => 4,
+            (0, 4) => 3,
+            (3, 1) => 2,
+            (0, 3) => 1,
+            (1, 0) => {
+                mac_sub = Some(off);
+                0
+            }
+            _ => 0,
+        };
+        if prio > 0 && best_uni.map(|(p, _)| prio > p).unwrap_or(true) {
+            best_uni = Some((prio, off));
+        }
+    }
+
+    if let Some((_, off)) = best_uni {
+        parse_cmap_subtable(&cmap[off..], unicode);
+    }
+    if let Some(off) = mac_sub {
+        let sub = &cmap[off..];
+        if sub.len() >= 262 && read_u16(sub, 0) == 0 {
+            for c in 0..256usize {
+                mac.insert(c as u8, sub[6 + c] as u16);
+            }
+        }
+    }
+}
+
+fn parse_cmap_subtable(sub: &[u8], out: &mut HashMap<u32, u16>) {
+    if sub.len() < 4 {
+        return;
+    }
+    let fmt = read_u16(sub, 0);
+    match fmt {
+        0 => {
+            if sub.len() >= 262 {
+                for c in 0..256usize {
+                    out.insert(c as u32, sub[6 + c] as u16);
+                }
+            }
+        }
+        4 => {
+            if sub.len() < 14 {
+                return;
+            }
+            let seg_count = (read_u16(sub, 6) / 2) as usize;
+            let end_off = 14;
+            let start_off = end_off + seg_count * 2 + 2;
+            let delta_off = start_off + seg_count * 2;
+            let range_off = delta_off + seg_count * 2;
+            if range_off + seg_count * 2 > sub.len() {
+                return;
+            }
+            for s in 0..seg_count {
+                let end_c = read_u16(sub, end_off + s * 2) as u32;
+                let start_c = read_u16(sub, start_off + s * 2) as u32;
+                if start_c == 0xffff && end_c == 0xffff {
+                    break;
+                }
+                let delta = read_i16(sub, delta_off + s * 2) as i32;
+                let ro_pos = range_off + s * 2;
+                let ro = read_u16(sub, ro_pos) as usize;
+                for cp in start_c..=end_c {
+                    let gid = if ro == 0 {
+                        ((cp as i32 + delta) & 0xffff) as u16
+                    } else {
+                        let gpos = ro_pos + ro + ((cp - start_c) as usize) * 2;
+                        if gpos + 2 <= sub.len() {
+                            let raw = read_u16(sub, gpos);
+                            if raw != 0 {
+                                ((raw as i32 + delta) & 0xffff) as u16
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        }
+                    };
+                    if gid != 0 {
+                        out.insert(cp, gid);
+                    }
+                }
+            }
+        }
+        6 => {
+            if sub.len() < 10 {
+                return;
+            }
+            let first = read_u16(sub, 6) as u32;
+            let count = read_u16(sub, 8) as usize;
+            for i in 0..count {
+                let p = 10 + i * 2;
+                if p + 2 > sub.len() {
+                    break;
+                }
+                out.insert(first + i as u32, read_u16(sub, p));
+            }
+        }
+        12 => {
+            if sub.len() < 16 {
+                return;
+            }
+            let ngroups = read_u32(sub, 12) as usize;
+            for g in 0..ngroups.min(131072) {
+                let p = 16 + g * 12;
+                if p + 12 > sub.len() {
+                    break;
+                }
+                let sc = read_u32(sub, p);
+                let ec = read_u32(sub, p + 4);
+                let sg = read_u32(sub, p + 8);
+                let count = ec.saturating_sub(sc).min(65536);
+                for d in 0..=count {
+                    out.insert(sc + d, (sg + d) as u16);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[inline]
+fn read_u16(d: &[u8], off: usize) -> u16 {
+    u16::from_be_bytes([d[off], d[off + 1]])
+}
+
+#[inline]
+fn read_i16(d: &[u8], off: usize) -> i16 {
+    i16::from_be_bytes([d[off], d[off + 1]])
+}
+
+#[inline]
+fn read_u32(d: &[u8], off: usize) -> u32 {
+    u32::from_be_bytes([d[off], d[off + 1], d[off + 2], d[off + 3]])
+}

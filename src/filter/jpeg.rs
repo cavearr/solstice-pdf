@@ -1,0 +1,858 @@
+// Copyright (c) 2026 Carlos Venegas Arrabé <carlos@magnitude.es> (https://x.com/cavearr)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use crate::error::{PdfError, Result};
+
+/// Pure-Rust JPEG (DCTDecode) decoder supporting:
+/// - Baseline DCT (SOF0) and Extended Sequential (SOF1)
+/// - Progressive DCT (SOF2) with spectral selection & successive approximation (DC & AC)
+/// - 1 (Gray), 3 (YCbCr -> RGB), and 4 (CMYK) components
+/// - Restart intervals (DRI / RSTm)
+/// - Safe error handling on missing DHT tables (`jpeg_sin_huffman`) and huge dimensions.
+
+const ZIGZAG: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+#[derive(Clone)]
+struct HuffTable {
+    counts: [u16; 17],
+    first_code: [u32; 17],
+    first_sym: [u16; 17],
+    symbols: Vec<u8>,
+}
+
+impl HuffTable {
+    fn from_dht(bits: &[u8; 16], syms: &[u8]) -> Self {
+        let mut counts = [0u16; 17];
+        let mut first_code = [0u32; 17];
+        let mut first_sym = [0u16; 17];
+        let mut code = 0u32;
+        let mut sym_i = 0u16;
+        for l in 1..=16 {
+            counts[l] = bits[l - 1] as u16;
+            first_code[l] = code;
+            first_sym[l] = sym_i;
+            sym_i += counts[l];
+            code = (code + counts[l] as u32) << 1;
+        }
+        Self {
+            counts,
+            first_code,
+            first_sym,
+            symbols: syms.to_vec(),
+        }
+    }
+
+    fn decode(&self, br: &mut JpegBitReader<'_>) -> Result<u8> {
+        let mut code = 0u32;
+        for l in 1..=16 {
+            let bit = br.read_bit()?;
+            code = (code << 1) | bit;
+            let cnt = self.counts[l] as u32;
+            if cnt > 0 && code >= self.first_code[l] && code - self.first_code[l] < cnt {
+                let idx = self.first_sym[l] as usize + (code - self.first_code[l]) as usize;
+                return self
+                    .symbols
+                    .get(idx)
+                    .copied()
+                    .ok_or_else(|| PdfError::Syntax("jpeg: huffman symbol OOB".into()));
+            }
+        }
+        Err(PdfError::Syntax("jpeg: invalid huffman code".into()))
+    }
+}
+
+struct JpegBitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u32,
+    bits: u32,
+    hit_marker: Option<u8>,
+}
+
+impl<'a> JpegBitReader<'a> {
+    fn new(data: &'a [u8], pos: usize) -> Self {
+        Self {
+            data,
+            pos,
+            buf: 0,
+            bits: 0,
+            hit_marker: None,
+        }
+    }
+
+    #[inline]
+    fn next_byte(&mut self) -> u8 {
+        if self.hit_marker.is_some() || self.pos >= self.data.len() {
+            return 0;
+        }
+        let b = self.data[self.pos];
+        self.pos += 1;
+        if b == 0xff {
+            while self.pos < self.data.len() && self.data[self.pos] == 0xff {
+                self.pos += 1;
+            }
+            if self.pos < self.data.len() {
+                let next = self.data[self.pos];
+                if next == 0x00 {
+                    self.pos += 1; // byte-stuffed 0xFF
+                    return 0xff;
+                } else {
+                    // Encountered marker: rewind before 0xFF so outer loop sees it
+                    self.pos = self.pos.saturating_sub(1);
+                    self.hit_marker = Some(next);
+                    return 0;
+                }
+            }
+        }
+        b
+    }
+
+    #[inline]
+    fn read_bit(&mut self) -> Result<u32> {
+        if self.bits == 0 {
+            let b = self.next_byte();
+            self.buf = b as u32;
+            self.bits = 8;
+        }
+        self.bits -= 1;
+        Ok((self.buf >> self.bits) & 1)
+    }
+
+    #[inline]
+    fn read_bits(&mut self, n: u32) -> Result<u32> {
+        if n == 0 {
+            return Ok(0);
+        }
+        while self.bits < n {
+            let b = self.next_byte();
+            self.buf = (self.buf << 8) | (b as u32);
+            self.bits += 8;
+        }
+        self.bits -= n;
+        Ok((self.buf >> self.bits) & ((1u32 << n) - 1))
+    }
+
+    #[inline]
+    fn receive_extend(&mut self, n: u32) -> Result<i32> {
+        if n == 0 {
+            return Ok(0);
+        }
+        let v = self.read_bits(n)? as i32;
+        let vt = 1i32 << (n - 1);
+        if v < vt {
+            Ok(v + ((-1i32) << n) + 1)
+        } else {
+            Ok(v)
+        }
+    }
+
+    fn reset_restart(&mut self) {
+        self.buf = 0;
+        self.bits = 0;
+        if let Some(m) = self.hit_marker.take() {
+            if (0xd0..=0xd7).contains(&m) && self.pos + 2 <= self.data.len() {
+                self.pos += 2;
+            }
+        } else {
+            // Skip ahead to RST marker if present
+            while self.pos + 1 < self.data.len() {
+                if self.data[self.pos] == 0xff && (0xd0..=0xd7).contains(&self.data[self.pos + 1])
+                {
+                    self.pos += 2;
+                    break;
+                }
+                self.pos += 1;
+            }
+        }
+    }
+
+    fn sync_to_next_marker(&mut self) -> usize {
+        if self.hit_marker.is_some() {
+            return self.pos;
+        }
+        while self.pos + 1 < self.data.len() {
+            if self.data[self.pos] == 0xff && self.data[self.pos + 1] != 0x00 && self.data[self.pos + 1] != 0xff {
+                return self.pos;
+            }
+            self.pos += 1;
+        }
+        self.data.len()
+    }
+}
+
+#[derive(Clone)]
+struct Component {
+    id: u8,
+    h_samp: usize,
+    v_samp: usize,
+    q_id: usize,
+    dc_id: usize,
+    ac_id: usize,
+    dc_pred: i32,
+    blocks_w: usize,
+    blocks_h: usize,
+    coeffs: Vec<[i32; 64]>,
+}
+
+pub fn decode_jpeg(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
+    if input.len() < 4 {
+        return Err(PdfError::Syntax("jpeg: too short".into()));
+    }
+    let mut pos = 0usize;
+    // Find SOI (0xFF 0xD8)
+    while pos + 1 < input.len() && !(input[pos] == 0xff && input[pos + 1] == 0xd8) {
+        pos += 1;
+    }
+    if pos + 2 > input.len() {
+        return Err(PdfError::Syntax("jpeg: missing SOI".into()));
+    }
+    pos += 2;
+
+    let mut qtables: [Option<[i32; 64]>; 4] = [None, None, None, None];
+    let mut dc_tables: [Option<HuffTable>; 4] = [None, None, None, None];
+    let mut ac_tables: [Option<HuffTable>; 4] = [None, None, None, None];
+
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut progressive = false;
+    let mut comps: Vec<Component> = Vec::new();
+    let mut max_h = 1usize;
+    let mut max_v = 1usize;
+    let mut restart_interval = 0usize;
+    let mut adobe_transform: Option<u8> = None;
+
+    while pos + 1 < input.len() {
+        // Find next 0xFF marker
+        if input[pos] != 0xff {
+            pos += 1;
+            continue;
+        }
+        while pos < input.len() && input[pos] == 0xff {
+            pos += 1;
+        }
+        if pos >= input.len() {
+            break;
+        }
+        let marker = input[pos];
+        pos += 1;
+
+        if marker == 0xd9 {
+            break; // EOI
+        }
+        if marker == 0x00 || marker == 0xd8 || (0xd0..=0xd7).contains(&marker) {
+            continue;
+        }
+
+        if pos + 2 > input.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([input[pos], input[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > input.len() {
+            return Err(PdfError::Syntax("jpeg: truncated segment".into()));
+        }
+        let seg = &input[pos + 2..pos + seg_len];
+        pos += seg_len;
+
+        match marker {
+            0xee => {
+                // APP14 Adobe marker
+                if seg.len() >= 12 && &seg[..5] == b"Adobe" {
+                    adobe_transform = Some(seg[11]);
+                }
+            }
+            0xdb => {
+                // DQT
+                let mut i = 0;
+                while i < seg.len() {
+                    let pq_tq = seg[i];
+                    i += 1;
+                    let prec = (pq_tq >> 4) as usize;
+                    let tq = (pq_tq & 0x0f) as usize;
+                    if tq >= 4 {
+                        return Err(PdfError::Syntax("jpeg: invalid DQT id".into()));
+                    }
+                    let mut qt = [0i32; 64];
+                    if prec == 0 {
+                        if i + 64 > seg.len() {
+                            return Err(PdfError::Syntax("jpeg: truncated DQT".into()));
+                        }
+                        for k in 0..64 {
+                            qt[ZIGZAG[k]] = seg[i + k] as i32;
+                        }
+                        i += 64;
+                    } else {
+                        if i + 128 > seg.len() {
+                            return Err(PdfError::Syntax("jpeg: truncated 16-bit DQT".into()));
+                        }
+                        for k in 0..64 {
+                            qt[ZIGZAG[k]] = u16::from_be_bytes([seg[i + k * 2], seg[i + k * 2 + 1]]) as i32;
+                        }
+                        i += 128;
+                    }
+                    qtables[tq] = Some(qt);
+                }
+            }
+            0xc4 => {
+                // DHT
+                let mut i = 0;
+                while i < seg.len() {
+                    let tc_th = seg[i];
+                    i += 1;
+                    let tc = tc_th >> 4;
+                    let th = (tc_th & 0x0f) as usize;
+                    if th >= 4 || i + 16 > seg.len() {
+                        return Err(PdfError::Syntax("jpeg: invalid DHT".into()));
+                    }
+                    let mut bits = [0u8; 16];
+                    bits.copy_from_slice(&seg[i..i + 16]);
+                    i += 16;
+                    let nsyms: usize = bits.iter().map(|&b| b as usize).sum();
+                    if i + nsyms > seg.len() {
+                        return Err(PdfError::Syntax("jpeg: truncated DHT symbols".into()));
+                    }
+                    let ht = HuffTable::from_dht(&bits, &seg[i..i + nsyms]);
+                    i += nsyms;
+                    if tc == 0 {
+                        dc_tables[th] = Some(ht);
+                    } else {
+                        ac_tables[th] = Some(ht);
+                    }
+                }
+            }
+            0xdd => {
+                // DRI
+                if seg.len() >= 2 {
+                    restart_interval = u16::from_be_bytes([seg[0], seg[1]]) as usize;
+                }
+            }
+            0xc0 | 0xc1 | 0xc2 => {
+                // SOF0 / SOF1 (sequential) or SOF2 (progressive)
+                if seg.len() < 6 {
+                    return Err(PdfError::Syntax("jpeg: truncated SOF".into()));
+                }
+                progressive = marker == 0xc2;
+                let precision = seg[0];
+                if precision != 8 {
+                    return Err(PdfError::Unsupported(format!("jpeg: precision {precision}")));
+                }
+                height = u16::from_be_bytes([seg[1], seg[2]]) as usize;
+                width = u16::from_be_bytes([seg[3], seg[4]]) as usize;
+                let nf = seg[5] as usize;
+                if width == 0 || height == 0 || nf == 0 || nf > 4 || seg.len() < 6 + nf * 3 {
+                    return Err(PdfError::Syntax("jpeg: invalid SOF dimensions".into()));
+                }
+                let out_bytes = width.saturating_mul(height).saturating_mul(nf);
+                if out_bytes > max_out {
+                    return Err(PdfError::Limit("jpeg: decoded image exceeds limit".into()));
+                }
+                comps.clear();
+                max_h = 1;
+                max_v = 1;
+                for c in 0..nf {
+                    let cid = seg[6 + c * 3];
+                    let hv = seg[6 + c * 3 + 1];
+                    let hs = ((hv >> 4) as usize).max(1);
+                    let vs = ((hv & 0x0f) as usize).max(1);
+                    let qid = (seg[6 + c * 3 + 2] as usize).min(3);
+                    max_h = max_h.max(hs);
+                    max_v = max_v.max(vs);
+                    comps.push(Component {
+                        id: cid,
+                        h_samp: hs,
+                        v_samp: vs,
+                        q_id: qid,
+                        dc_id: 0,
+                        ac_id: 0,
+                        dc_pred: 0,
+                        blocks_w: 0,
+                        blocks_h: 0,
+                        coeffs: Vec::new(),
+                    });
+                }
+                let mcu_w = (width + max_h * 8 - 1) / (max_h * 8);
+                let mcu_h = (height + max_v * 8 - 1) / (max_v * 8);
+                for comp in &mut comps {
+                    comp.blocks_w = mcu_w * comp.h_samp;
+                    comp.blocks_h = mcu_h * comp.v_samp;
+                    let nblocks = comp.blocks_w.saturating_mul(comp.blocks_h);
+                    if nblocks > 4_000_000 {
+                        return Err(PdfError::Limit("jpeg: too many blocks".into()));
+                    }
+                    comp.coeffs = vec![[0i32; 64]; nblocks];
+                }
+            }
+            0xda => {
+                // SOS (Start of Scan)
+                if comps.is_empty() || seg.is_empty() {
+                    return Err(PdfError::Syntax("jpeg: SOS before SOF".into()));
+                }
+                let ns = seg[0] as usize;
+                if seg.len() < 1 + ns * 2 + 3 {
+                    return Err(PdfError::Syntax("jpeg: truncated SOS".into()));
+                }
+                let mut scan_comps = Vec::with_capacity(ns);
+                for s in 0..ns {
+                    let cs = seg[1 + s * 2];
+                    let td_ta = seg[1 + s * 2 + 1];
+                    let td = ((td_ta >> 4) as usize).min(3);
+                    let ta = ((td_ta & 0x0f) as usize).min(3);
+                    let idx = comps
+                        .iter()
+                        .position(|c| c.id == cs)
+                        .ok_or_else(|| PdfError::Syntax("jpeg: unknown SOS component".into()))?;
+                    comps[idx].dc_id = td;
+                    comps[idx].ac_id = ta;
+                    comps[idx].dc_pred = 0;
+                    scan_comps.push(idx);
+                }
+                let ss = seg[1 + ns * 2] as usize;
+                let se = seg[1 + ns * 2 + 1] as usize;
+                let ah_al = seg[1 + ns * 2 + 2];
+                let ah = (ah_al >> 4) as u32;
+                let al = (ah_al & 0x0f) as u32;
+
+                let mut br = JpegBitReader::new(input, pos);
+                let mcu_w = (width + max_h * 8 - 1) / (max_h * 8);
+                let mcu_h = (height + max_v * 8 - 1) / (max_v * 8);
+
+                if !progressive {
+                    // Sequential baseline scan
+                    let mut mcu_idx = 0usize;
+                    for my in 0..mcu_h {
+                        for mx in 0..mcu_w {
+                            if restart_interval > 0 && mcu_idx > 0 && mcu_idx % restart_interval == 0
+                            {
+                                br.reset_restart();
+                                for &ci in &scan_comps {
+                                    comps[ci].dc_pred = 0;
+                                }
+                            }
+                            for &ci in &scan_comps {
+                                let dc_ht = dc_tables[comps[ci].dc_id]
+                                    .as_ref()
+                                    .ok_or_else(|| PdfError::Syntax("jpeg: missing DC DHT".into()))?;
+                                let ac_ht = ac_tables[comps[ci].ac_id]
+                                    .as_ref()
+                                    .ok_or_else(|| PdfError::Syntax("jpeg: missing AC DHT".into()))?;
+                                let hs = comps[ci].h_samp;
+                                let vs = comps[ci].v_samp;
+                                let bw = comps[ci].blocks_w;
+                                for vy in 0..vs {
+                                    for hx in 0..hs {
+                                        let bidx = (my * vs + vy) * bw + (mx * hs + hx);
+                                        let mut block = [0i32; 64];
+                                        let t = dc_ht.decode(&mut br)? as u32;
+                                        if t > 15 {
+                                            return Err(PdfError::Syntax("jpeg: bad DC cat".into()));
+                                        }
+                                        let diff = br.receive_extend(t)?;
+                                        comps[ci].dc_pred += diff;
+                                        block[0] = comps[ci].dc_pred;
+
+                                        let mut k = 1usize;
+                                        while k < 64 {
+                                            let rs = ac_ht.decode(&mut br)?;
+                                            let r = (rs >> 4) as usize;
+                                            let s = (rs & 0x0f) as u32;
+                                            if s == 0 {
+                                                if r == 15 {
+                                                    k += 16;
+                                                } else {
+                                                    break; // EOB
+                                                }
+                                            } else {
+                                                k += r;
+                                                if k >= 64 {
+                                                    break;
+                                                }
+                                                block[ZIGZAG[k]] = br.receive_extend(s)?;
+                                                k += 1;
+                                            }
+                                        }
+                                        comps[ci].coeffs[bidx] = block;
+                                    }
+                                }
+                            }
+                            mcu_idx += 1;
+                        }
+                    }
+                } else {
+                    // Progressive scan (SOF2)
+                    decode_progressive_scan(
+                        &mut br,
+                        &mut comps,
+                        &scan_comps,
+                        &dc_tables,
+                        &ac_tables,
+                        ss,
+                        se,
+                        ah,
+                        al,
+                        mcu_w,
+                        mcu_h,
+                        width,
+                        height,
+                        max_h,
+                        max_v,
+                        restart_interval,
+                    )?;
+                }
+
+                pos = br.sync_to_next_marker();
+            }
+            _ => {}
+        }
+    }
+
+    if width == 0 || height == 0 || comps.is_empty() {
+        return Err(PdfError::Syntax("jpeg: no image data".into()));
+    }
+
+    // Dequantize + IDCT every 8×8 block
+    let mut planes: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(comps.len());
+    for comp in &comps {
+        let qt = qtables[comp.q_id]
+            .as_ref()
+            .ok_or_else(|| PdfError::Syntax("jpeg: missing DQT".into()))?;
+        let pw = comp.blocks_w * 8;
+        let ph = comp.blocks_h * 8;
+        let mut plane = vec![0u8; pw * ph];
+        for by in 0..comp.blocks_h {
+            for bx in 0..comp.blocks_w {
+                let mut deq = [0i32; 64];
+                let src = &comp.coeffs[by * comp.blocks_w + bx];
+                for i in 0..64 {
+                    deq[i] = src[i] * qt[i];
+                }
+                let pix = idct_8x8(&deq);
+                for y in 0..8 {
+                    let dst_off = (by * 8 + y) * pw + bx * 8;
+                    plane[dst_off..dst_off + 8].copy_from_slice(&pix[y * 8..y * 8 + 8]);
+                }
+            }
+        }
+        planes.push((pw, ph, plane));
+    }
+
+    let nf = comps.len();
+    let mut out = Vec::with_capacity(width * height * nf);
+    // In PDF, 3-component JPEG is YCbCr unless Adobe APP14 transform == 0
+    let is_ycbcr = nf == 3 && adobe_transform != Some(0);
+
+    for y in 0..height {
+        for x in 0..width {
+            if nf == 1 {
+                let (pw, _, ref p0) = planes[0];
+                out.push(p0[y * pw + x]);
+            } else if nf == 3 {
+                let mut v = [0.0f32; 3];
+                for c in 0..3 {
+                    let sx = (x * comps[c].h_samp) / max_h;
+                    let sy = (y * comps[c].v_samp) / max_v;
+                    let (pw, _, ref pl) = planes[c];
+                    v[c] = pl[sy * pw + sx] as f32;
+                }
+                if is_ycbcr {
+                    let yy = v[0];
+                    let cb = v[1] - 128.0;
+                    let cr = v[2] - 128.0;
+                    let r = (yy + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
+                    let g = (yy - 0.344136 * cb - 0.714136 * cr).round().clamp(0.0, 255.0) as u8;
+                    let b = (yy + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
+                    out.push(r);
+                    out.push(g);
+                    out.push(b);
+                } else {
+                    out.push(v[0] as u8);
+                    out.push(v[1] as u8);
+                    out.push(v[2] as u8);
+                }
+            } else {
+                // 4 components (CMYK or YCCK)
+                let mut v = [0u8; 4];
+                for c in 0..4 {
+                    let sx = (x * comps[c].h_samp) / max_h;
+                    let sy = (y * comps[c].v_samp) / max_v;
+                    let (pw, _, ref pl) = planes[c];
+                    v[c] = pl[sy * pw + sx];
+                }
+                if adobe_transform == Some(2) {
+                    let yy = v[0] as f32;
+                    let cb = v[1] as f32 - 128.0;
+                    let cr = v[2] as f32 - 128.0;
+                    let c = (255.0 - (yy + 1.402 * cr)).round().clamp(0.0, 255.0) as u8;
+                    let m = (255.0 - (yy - 0.344136 * cb - 0.714136 * cr))
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    let yv = (255.0 - (yy + 1.772 * cb)).round().clamp(0.0, 255.0) as u8;
+                    out.extend_from_slice(&[c, m, yv, v[3]]);
+                } else {
+                    out.extend_from_slice(&v);
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_progressive_scan(
+    br: &mut JpegBitReader<'_>,
+    comps: &mut [Component],
+    scan_comps: &[usize],
+    dc_tables: &[Option<HuffTable>; 4],
+    ac_tables: &[Option<HuffTable>; 4],
+    ss: usize,
+    se: usize,
+    ah: u32,
+    al: u32,
+    mcu_w: usize,
+    mcu_h: usize,
+    width: usize,
+    height: usize,
+    max_h: usize,
+    max_v: usize,
+    restart_interval: usize,
+) -> Result<()> {
+    let is_dc = ss == 0 && se == 0;
+    let mut eob_run = 0usize;
+    let mut mcu_idx = 0usize;
+
+    if scan_comps.len() == 1 && !is_dc {
+        // Non-interleaved AC scan over a single component's actual blocks
+        let ci = scan_comps[0];
+        let ac_ht = ac_tables[comps[ci].ac_id]
+            .as_ref()
+            .ok_or_else(|| PdfError::Syntax("jpeg: missing progressive AC DHT".into()))?;
+        let comp_w = (width * comps[ci].h_samp + max_h - 1) / max_h;
+        let comp_h = (height * comps[ci].v_samp + max_v - 1) / max_v;
+        let nbw = (comp_w + 7) / 8;
+        let nbh = (comp_h + 7) / 8;
+        let bw = comps[ci].blocks_w;
+
+        for by in 0..nbh {
+            for bx in 0..nbw {
+                if restart_interval > 0 && mcu_idx > 0 && mcu_idx % restart_interval == 0 {
+                    br.reset_restart();
+                    eob_run = 0;
+                }
+                let bidx = by * bw + bx;
+                decode_prog_ac_block(
+                    br,
+                    &mut comps[ci].coeffs[bidx],
+                    ac_ht,
+                    ss,
+                    se,
+                    ah,
+                    al,
+                    &mut eob_run,
+                )?;
+                mcu_idx += 1;
+            }
+        }
+        return Ok(());
+    }
+
+    // Interleaved (or single-component) DC scan
+    for my in 0..mcu_h {
+        for mx in 0..mcu_w {
+            if restart_interval > 0 && mcu_idx > 0 && mcu_idx % restart_interval == 0 {
+                br.reset_restart();
+                for &ci in scan_comps {
+                    comps[ci].dc_pred = 0;
+                }
+                eob_run = 0;
+            }
+            for &ci in scan_comps {
+                let hs = if scan_comps.len() == 1 { 1 } else { comps[ci].h_samp };
+                let vs = if scan_comps.len() == 1 { 1 } else { comps[ci].v_samp };
+                let bw = comps[ci].blocks_w;
+                for vy in 0..vs {
+                    for hx in 0..hs {
+                        let bidx = (my * vs + vy) * bw + (mx * hs + hx);
+                        if bidx >= comps[ci].coeffs.len() {
+                            continue;
+                        }
+                        if is_dc {
+                            if ah == 0 {
+                                let dc_ht = dc_tables[comps[ci].dc_id].as_ref().ok_or_else(|| {
+                                    PdfError::Syntax("jpeg: missing progressive DC DHT".into())
+                                })?;
+                                let t = dc_ht.decode(br)? as u32;
+                                let diff = br.receive_extend(t)?;
+                                comps[ci].dc_pred += diff;
+                                comps[ci].coeffs[bidx][0] = comps[ci].dc_pred << al;
+                            } else {
+                                // DC successive approximation refinement: 1 bit!
+                                let bit = br.read_bit()? as i32;
+                                comps[ci].coeffs[bidx][0] |= bit << al;
+                            }
+                        } else {
+                            let ac_ht = ac_tables[comps[ci].ac_id].as_ref().ok_or_else(|| {
+                                PdfError::Syntax("jpeg: missing progressive AC DHT".into())
+                            })?;
+                            decode_prog_ac_block(
+                                br,
+                                &mut comps[ci].coeffs[bidx],
+                                ac_ht,
+                                ss,
+                                se,
+                                ah,
+                                al,
+                                &mut eob_run,
+                            )?;
+                        }
+                    }
+                }
+            }
+            mcu_idx += 1;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_prog_ac_block(
+    br: &mut JpegBitReader<'_>,
+    block: &mut [i32; 64],
+    ac_ht: &HuffTable,
+    ss: usize,
+    se: usize,
+    ah: u32,
+    al: u32,
+    eob_run: &mut usize,
+) -> Result<()> {
+    let se = se.min(63);
+    if ah == 0 {
+        if *eob_run > 0 {
+            *eob_run -= 1;
+            return Ok(());
+        }
+        let mut k = ss;
+        while k <= se {
+            let rs = ac_ht.decode(br)?;
+            let r = (rs >> 4) as usize;
+            let s = (rs & 0x0f) as u32;
+            if s == 0 {
+                if r == 15 {
+                    k += 16;
+                } else {
+                    let extra = if r > 0 { br.read_bits(r as u32)? as usize } else { 0 };
+                    *eob_run = ((1usize << r) + extra).saturating_sub(1);
+                    break;
+                }
+            } else {
+                k += r;
+                if k > se {
+                    break;
+                }
+                let val = br.receive_extend(s)?;
+                block[ZIGZAG[k]] = val << al;
+                k += 1;
+            }
+        }
+    } else {
+        // AC successive approximation refinement
+        let p1 = 1i32 << al;
+        let m1 = -p1;
+        let mut k = ss;
+        if *eob_run == 0 {
+            while k <= se {
+                let rs = ac_ht.decode(br)?;
+                let mut r = (rs >> 4) as usize;
+                let s = (rs & 0x0f) as u32;
+                let mut val = 0i32;
+                if s != 0 {
+                    let bit = br.read_bit()?;
+                    val = if bit != 0 { p1 } else { m1 };
+                } else if r != 15 {
+                    let extra = if r > 0 { br.read_bits(r as u32)? as usize } else { 0 };
+                    *eob_run = (1usize << r) + extra;
+                    break;
+                }
+                // Advance past `r` zero coefficients, refining non-zero ones along the way
+                loop {
+                    if k > se {
+                        break;
+                    }
+                    let c = &mut block[ZIGZAG[k]];
+                    if *c != 0 {
+                        if br.read_bit()? != 0 {
+                            if *c > 0 {
+                                *c += p1;
+                            } else {
+                                *c += m1;
+                            }
+                        }
+                    } else if r == 0 {
+                        *c = val;
+                        k += 1;
+                        break;
+                    } else {
+                        r -= 1;
+                    }
+                    k += 1;
+                }
+            }
+        }
+        if *eob_run > 0 {
+            while k <= se {
+                let c = &mut block[ZIGZAG[k]];
+                if *c != 0 && br.read_bit()? != 0 {
+                    if *c > 0 {
+                        *c += p1;
+                    } else {
+                        *c += m1;
+                    }
+                }
+                k += 1;
+            }
+            *eob_run -= 1;
+        }
+    }
+    Ok(())
+}
+
+/// Exact separable 8×8 Inverse DCT (floating-point reference, fast and artifact-free).
+fn idct_8x8(block: &[i32; 64]) -> [u8; 64] {
+    // Precomputed cosine basis C[u][x] = alpha(u) * cos((2x+1)*u*pi/16) * 0.5
+    const C: [[f32; 8]; 8] = [
+        [0.35355338, 0.35355338, 0.35355338, 0.35355338, 0.35355338, 0.35355338, 0.35355338, 0.35355338],
+        [0.49039263, 0.41573480, 0.27778512, 0.09754516, -0.09754516, -0.27778512, -0.41573480, -0.49039263],
+        [0.46193975, 0.19134171, -0.19134171, -0.46193975, -0.46193975, -0.19134171, 0.19134171, 0.46193975],
+        [0.41573480, -0.09754516, -0.49039263, -0.27778512, 0.27778512, 0.49039263, 0.09754516, -0.41573480],
+        [0.35355338, -0.35355338, -0.35355338, 0.35355338, 0.35355338, -0.35355338, -0.35355338, 0.35355338],
+        [0.27778512, -0.49039263, 0.09754516, 0.41573480, -0.41573480, -0.09754516, 0.49039263, -0.27778512],
+        [0.19134171, -0.46193975, 0.46193975, -0.19134171, -0.19134171, 0.46193975, -0.46193975, 0.19134171],
+        [0.09754516, -0.27778512, 0.41573480, -0.49039263, 0.49039263, -0.41573480, 0.27778512, -0.09754516],
+    ];
+
+    let mut tmp = [0.0f32; 64];
+    for row in 0..8 {
+        let off = row * 8;
+        for x in 0..8 {
+            let mut sum = 0.0f32;
+            for u in 0..8 {
+                sum += (block[off + u] as f32) * C[u][x];
+            }
+            tmp[off + x] = sum;
+        }
+    }
+
+    let mut out = [0u8; 64];
+    for col in 0..8 {
+        for y in 0..8 {
+            let mut sum = 0.0f32;
+            for v in 0..8 {
+                sum += tmp[v * 8 + col] * C[v][y];
+            }
+            out[y * 8 + col] = (sum + 128.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}

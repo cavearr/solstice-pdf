@@ -1,0 +1,702 @@
+// Copyright (c) 2026 Carlos Venegas Arrabé <carlos@magnitude.es> (https://x.com/cavearr)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/// ISO 32000 §11.3–§11.6 Transparency, Blend Modes, Isolated/Non-Isolated/Knockout Groups & Soft Masks.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl BlendMode {
+    pub fn from_name(name: &[u8]) -> Self {
+        match name {
+            b"Normal" | b"Compatible" => BlendMode::Normal,
+            b"Multiply" => BlendMode::Multiply,
+            b"Screen" => BlendMode::Screen,
+            b"Overlay" => BlendMode::Overlay,
+            b"Darken" => BlendMode::Darken,
+            b"Lighten" => BlendMode::Lighten,
+            b"ColorDodge" => BlendMode::ColorDodge,
+            b"ColorBurn" => BlendMode::ColorBurn,
+            b"HardLight" => BlendMode::HardLight,
+            b"SoftLight" => BlendMode::SoftLight,
+            b"Difference" => BlendMode::Difference,
+            b"Exclusion" => BlendMode::Exclusion,
+            b"Hue" => BlendMode::Hue,
+            b"Saturation" => BlendMode::Saturation,
+            b"Color" => BlendMode::Color,
+            b"Luminosity" => BlendMode::Luminosity,
+            _ => BlendMode::Normal,
+        }
+    }
+}
+
+#[inline(always)]
+fn blend_channel(mode: BlendMode, b: f32, s: f32) -> f32 {
+    match mode {
+        BlendMode::Normal => s,
+        BlendMode::Multiply => b * s,
+        BlendMode::Screen => b + s - b * s,
+        BlendMode::Overlay => {
+            if b <= 0.5 {
+                2.0 * b * s
+            } else {
+                1.0 - 2.0 * (1.0 - b) * (1.0 - s)
+            }
+        }
+        BlendMode::Darken => b.min(s),
+        BlendMode::Lighten => b.max(s),
+        BlendMode::ColorDodge => {
+            if b == 0.0 {
+                0.0
+            } else if s >= 1.0 {
+                1.0
+            } else {
+                (b / (1.0 - s)).min(1.0)
+            }
+        }
+        BlendMode::ColorBurn => {
+            if b >= 1.0 {
+                1.0
+            } else if s <= 0.0 {
+                0.0
+            } else {
+                1.0 - ((1.0 - b) / s).min(1.0)
+            }
+        }
+        BlendMode::HardLight => {
+            if s <= 0.5 {
+                2.0 * b * s
+            } else {
+                1.0 - 2.0 * (1.0 - b) * (1.0 - s)
+            }
+        }
+        BlendMode::SoftLight => {
+            if s <= 0.5 {
+                b - (1.0 - 2.0 * s) * b * (1.0 - b)
+            } else {
+                let d = if b <= 0.25 {
+                    ((16.0 * b - 12.0) * b + 4.0) * b
+                } else {
+                    b.sqrt()
+                };
+                b + (2.0 * s - 1.0) * (d - b)
+            }
+        }
+        BlendMode::Difference => (b - s).abs(),
+        BlendMode::Exclusion => b + s - 2.0 * b * s,
+        _ => s,
+    }
+}
+
+#[inline]
+fn lum(c: [f32; 3]) -> f32 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+#[inline]
+fn sat(c: [f32; 3]) -> f32 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
+#[inline]
+fn clip_color(mut c: [f32; 3]) -> [f32; 3] {
+    let l = lum(c);
+    let n = c[0].min(c[1]).min(c[2]);
+    let x = c[0].max(c[1]).max(c[2]);
+    if n < 0.0 {
+        let d = l - n;
+        if d > 1e-6 {
+            for ch in &mut c {
+                *ch = l + ((*ch - l) * l) / d;
+            }
+        }
+    }
+    if x > 1.0 {
+        let d = x - l;
+        if d > 1e-6 {
+            for ch in &mut c {
+                *ch = l + ((*ch - l) * (1.0 - l)) / d;
+            }
+        }
+    }
+    c
+}
+
+#[inline]
+fn set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - lum(c);
+    clip_color([c[0] + d, c[1] + d, c[2] + d])
+}
+
+#[inline]
+fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
+    let mut idx = [0usize, 1, 2];
+    if c[idx[0]] > c[idx[1]] {
+        idx.swap(0, 1);
+    }
+    if c[idx[1]] > c[idx[2]] {
+        idx.swap(1, 2);
+    }
+    if c[idx[0]] > c[idx[1]] {
+        idx.swap(0, 1);
+    }
+    let mut out = [0.0f32; 3];
+    let min_v = c[idx[0]];
+    let mid_v = c[idx[1]];
+    let max_v = c[idx[2]];
+    if max_v > min_v {
+        out[idx[1]] = ((mid_v - min_v) * s) / (max_v - min_v);
+        out[idx[2]] = s;
+    }
+    out
+}
+
+#[inline]
+pub fn blend_rgb(mode: BlendMode, b: [f32; 3], s: [f32; 3]) -> [f32; 3] {
+    match mode {
+        BlendMode::Normal => s,
+        BlendMode::Hue => set_lum(set_sat(s, sat(b)), lum(b)),
+        BlendMode::Saturation => set_lum(set_sat(b, sat(s)), lum(b)),
+        BlendMode::Color => set_lum(s, lum(b)),
+        BlendMode::Luminosity => set_lum(b, lum(s)),
+        _ => [
+            blend_channel(mode, b[0], s[0]),
+            blend_channel(mode, b[1], s[1]),
+            blend_channel(mode, b[2], s[2]),
+        ],
+    }
+}
+
+/// Soft mask buffer (one `f32` alpha in `0..=1` per pixel).
+#[derive(Clone)]
+pub struct SoftMask {
+    pub width: usize,
+    pub height: usize,
+    pub alpha: Vec<f32>,
+}
+
+/// Floating-point RGBA surface supporting PDF 1.4 isolated, non-isolated, and knockout transparency groups.
+pub struct Surface {
+    pub width: usize,
+    pub height: usize,
+    /// Straight-alpha `[r, g, b, a]` per pixel (empty while in Direct RGB8 fast-canvas mode).
+    pub pixels: Vec<[f32; 4]>,
+    /// Direct opaque RGB8 fast-canvas (`width * height * 3` bytes, 5.3× smaller than `[f32; 4]`,
+    /// zero-copy `to_pixmap()`!). Automatically promotes to `pixels` (`f32`) if non-Normal blend,
+    /// soft mask, knockout, or non-isolated transparency is used.
+    pub rgb8: Option<Vec<u8>>,
+    /// Initial backdrop snapshot for non-isolated and/or knockout groups.
+    pub initial_backdrop: Option<Vec<[f32; 4]>>,
+    /// Accumulated group shape `f_g` (for knockout & non-isolated backdrop removal).
+    pub group_shape: Option<Vec<f32>>,
+    /// Accumulated group alpha `alpha_g` (for non-isolated backdrop removal).
+    pub group_alpha: Option<Vec<f32>>,
+    pub isolated: bool,
+    pub knockout: bool,
+    /// Deferred uniform background fill (avoids double-writing when page starts with a full-page rect!).
+    pub pending_bg: Option<[f32; 4]>,
+}
+
+/// Fast fill of a packed RGB8 byte slice with `[r, g, b]` using a 24-byte tiled pattern (or `fill` if gray).
+#[inline]
+pub fn fill_rgb8_slice(buf: &mut [u8], r: u8, g: u8, b: u8) {
+    if r == g && g == b {
+        buf.fill(r);
+        return;
+    }
+    let pat: [u8; 24] = [
+        r, g, b, r, g, b, r, g, b, r, g, b, r, g, b, r, g, b, r, g, b, r, g, b,
+    ];
+    let mut chunks = buf.chunks_exact_mut(24);
+    for c in &mut chunks {
+        c.copy_from_slice(&pat);
+    }
+    for px in chunks.into_remainder().chunks_exact_mut(3) {
+        px[0] = r;
+        px[1] = g;
+        px[2] = b;
+    }
+}
+
+/// Fast opaque-destination alpha blend of `[sr, sg, sb]` with `a_s in (0..=1)` onto `dst: &mut [u8; 3]`.
+#[inline(always)]
+pub fn blend_rgb8_pixel(dst: &mut [u8], sr: f32, sg: f32, sb: f32, a_s: f32) {
+    if a_s >= 0.99999 {
+        dst[0] = (sr * 255.0 + 0.5) as u8;
+        dst[1] = (sg * 255.0 + 0.5) as u8;
+        dst[2] = (sb * 255.0 + 0.5) as u8;
+    } else {
+        let inv = 1.0 - a_s;
+        let a255 = a_s * 255.0;
+        dst[0] = (dst[0] as f32 * inv + sr * a255 + 0.5) as u8;
+        dst[1] = (dst[1] as f32 * inv + sg * a255 + 0.5) as u8;
+        dst[2] = (dst[2] as f32 * inv + sb * a255 + 0.5) as u8;
+    }
+}
+
+impl Surface {
+    pub fn new_opaque_white(width: usize, height: usize) -> Self {
+        Self::new_opaque_white_rgb8(width, height)
+    }
+
+    /// Create a Direct Opaque RGB8 fast-canvas (`3 bytes/px`, zero-copy `to_pixmap()`, deferred bg fill!).
+    pub fn new_opaque_white_rgb8(width: usize, height: usize) -> Self {
+        Self::new_opaque_white_rgb8_reused(width, height, Vec::new())
+    }
+
+    /// Reuse an existing RGB8 page buffer across consecutive pages (zero `mmap`/page-fault overhead!).
+    pub fn new_opaque_white_rgb8_reused(width: usize, height: usize, mut rgb8: Vec<u8>) -> Self {
+        let byte_len = width.saturating_mul(height).saturating_mul(3);
+        rgb8.clear();
+        if rgb8.capacity() < byte_len {
+            rgb8.reserve_exact(byte_len - rgb8.capacity());
+        }
+        unsafe {
+            rgb8.set_len(byte_len);
+        }
+        Self {
+            width,
+            height,
+            pixels: Vec::new(),
+            rgb8: Some(rgb8),
+            initial_backdrop: None,
+            group_shape: None,
+            group_alpha: None,
+            isolated: true,
+            knockout: false,
+            pending_bg: Some([1.0, 1.0, 1.0, 1.0]),
+        }
+    }
+
+    pub fn new_opaque_white_with_buf(width: usize, height: usize, mut pixels: Vec<[f32; 4]>) -> Self {
+        let n = width.saturating_mul(height);
+        pixels.clear();
+        if pixels.capacity() < n {
+            pixels.reserve_exact(n - pixels.capacity());
+        }
+        unsafe {
+            pixels.set_len(n);
+        }
+        Self {
+            width,
+            height,
+            pixels,
+            rgb8: None,
+            initial_backdrop: None,
+            group_shape: None,
+            group_alpha: None,
+            isolated: true,
+            knockout: false,
+            pending_bg: Some([1.0, 1.0, 1.0, 1.0]),
+        }
+    }
+
+    /// Materialize any deferred uniform background fill into the active pixel buffer (`rgb8` or `pixels`).
+    #[inline(always)]
+    pub fn ensure_bg(&mut self) {
+        let Some(bg) = self.pending_bg.take() else {
+            return;
+        };
+        if let Some(ref mut rgb) = self.rgb8 {
+            let r = (bg[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let g = (bg[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let b = (bg[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let n_px = self.width * self.height;
+            if n_px >= 65_536 {
+                let n_threads = crate::pool::num_threads();
+                let px_per = (n_px + n_threads - 1) / n_threads;
+                let n_chunks = (n_px + px_per - 1) / px_per;
+                let base_ptr = rgb.as_mut_ptr() as usize;
+                crate::pool::parallel_for(n_chunks, |tid| {
+                    let start_px = tid * px_per;
+                    let cnt_px = (n_px - start_px).min(px_per);
+                    unsafe {
+                        let s = std::slice::from_raw_parts_mut(
+                            (base_ptr as *mut u8).add(start_px * 3),
+                            cnt_px * 3,
+                        );
+                        fill_rgb8_slice(s, r, g, b);
+                    }
+                });
+            } else {
+                fill_rgb8_slice(rgb, r, g, b);
+            }
+            return;
+        }
+        let n = self.pixels.len();
+        if n >= 65_536 {
+            let n_threads = crate::pool::num_threads();
+            let chunk_len = (n + n_threads - 1) / n_threads;
+            let n_chunks = (n + chunk_len - 1) / chunk_len;
+            let base_ptr = self.pixels.as_mut_ptr() as usize;
+            crate::pool::parallel_for(n_chunks, |tid| {
+                let start = tid * chunk_len;
+                let cnt = (n - start).min(chunk_len);
+                unsafe {
+                    let s = std::slice::from_raw_parts_mut(
+                        (base_ptr as *mut [f32; 4]).add(start),
+                        cnt,
+                    );
+                    s.fill(bg);
+                }
+            });
+        } else {
+            self.pixels.fill(bg);
+        }
+    }
+
+    /// Promote Direct RGB8 fast-canvas into full `[f32; 4]` RGBA mode (no-op if already `f32`).
+    #[inline]
+    pub fn promote_to_f32(&mut self) {
+        let Some(rgb) = self.rgb8.take() else {
+            self.ensure_bg();
+            return;
+        };
+        let n = self.width * self.height;
+        self.pixels = Vec::with_capacity(n);
+        unsafe {
+            self.pixels.set_len(n);
+        }
+        if let Some(bg) = self.pending_bg.take() {
+            if n >= 65_536 {
+                let n_threads = crate::pool::num_threads();
+                let chunk_len = (n + n_threads - 1) / n_threads;
+                let n_chunks = (n + chunk_len - 1) / chunk_len;
+                let base_ptr = self.pixels.as_mut_ptr() as usize;
+                crate::pool::parallel_for(n_chunks, |tid| {
+                    let start = tid * chunk_len;
+                    let cnt = (n - start).min(chunk_len);
+                    unsafe {
+                        let s = std::slice::from_raw_parts_mut(
+                            (base_ptr as *mut [f32; 4]).add(start),
+                            cnt,
+                        );
+                        s.fill(bg);
+                    }
+                });
+            } else {
+                self.pixels.fill(bg);
+            }
+            return;
+        }
+        const INV255: f32 = 1.0 / 255.0;
+        if n >= 65_536 {
+            let n_threads = crate::pool::num_threads();
+            let px_per = (n + n_threads - 1) / n_threads;
+            let n_chunks = (n + px_per - 1) / px_per;
+            let dst_ptr = self.pixels.as_mut_ptr() as usize;
+            let src_ref = rgb.as_slice();
+            crate::pool::parallel_for(n_chunks, |tid| {
+                let start = tid * px_per;
+                let cnt = (n - start).min(px_per);
+                let src = &src_ref[start * 3..(start + cnt) * 3];
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut((dst_ptr as *mut [f32; 4]).add(start), cnt)
+                };
+                for (d, s) in dst.iter_mut().zip(src.chunks_exact(3)) {
+                    *d = [
+                        s[0] as f32 * INV255,
+                        s[1] as f32 * INV255,
+                        s[2] as f32 * INV255,
+                        1.0,
+                    ];
+                }
+            });
+        } else {
+            for (d, s) in self.pixels.iter_mut().zip(rgb.chunks_exact(3)) {
+                *d = [
+                    s[0] as f32 * INV255,
+                    s[1] as f32 * INV255,
+                    s[2] as f32 * INV255,
+                    1.0,
+                ];
+            }
+        }
+    }
+
+    pub fn new_group(parent: &Surface, isolated: bool, knockout: bool) -> Self {
+        let n = parent.width * parent.height;
+        let pixels = if isolated {
+            vec![[0.0, 0.0, 0.0, 0.0]; n]
+        } else {
+            parent.pixels.clone()
+        };
+        let initial_backdrop = if !isolated || knockout {
+            Some(if isolated {
+                vec![[0.0, 0.0, 0.0, 0.0]; n]
+            } else {
+                parent.pixels.clone()
+            })
+        } else {
+            None
+        };
+        let group_shape = if knockout || !isolated {
+            Some(vec![0.0f32; n])
+        } else {
+            None
+        };
+        let group_alpha = if !isolated {
+            Some(vec![0.0f32; n])
+        } else {
+            None
+        };
+        Self {
+            width: parent.width,
+            height: parent.height,
+            pixels,
+            rgb8: None,
+            initial_backdrop,
+            group_shape,
+            group_alpha,
+            isolated,
+            knockout,
+            pending_bg: None,
+        }
+    }
+
+    /// Composite a single object pixel `(src_rgb, src_shape, src_opacity)` at index `idx`.
+    /// Follows ISO 32000 §11.3.4 / §11.4.6 (including knockout groups!).
+    #[inline(always)]
+    pub fn composite_pixel(
+        &mut self,
+        idx: usize,
+        src_rgb: [f32; 3],
+        shape: f32,
+        opacity: f32,
+        mode: BlendMode,
+        smask: Option<&SoftMask>,
+    ) {
+        let mut f_s = shape.clamp(0.0, 1.0);
+        if f_s <= 0.0 {
+            return;
+        }
+        let mut q_s = opacity.clamp(0.0, 1.0);
+        if let Some(sm) = smask {
+            q_s *= sm.alpha[idx];
+        }
+        let a_s = f_s * q_s;
+        if a_s <= 0.0 && !self.knockout {
+            return;
+        }
+
+        // Fast direct RGB8 path for opaque isolated normal-blend root canvas!
+        if self.rgb8.is_some() {
+            if mode == BlendMode::Normal && !self.knockout && self.isolated {
+                self.ensure_bg();
+                if let Some(ref mut rgb) = self.rgb8 {
+                    let off = idx * 3;
+                    blend_rgb8_pixel(&mut rgb[off..off + 3], src_rgb[0], src_rgb[1], src_rgb[2], a_s);
+                }
+                return;
+            }
+            self.promote_to_f32();
+        }
+
+        if self.knockout {
+            // ISO 32000 §11.4.6 Knockout Group compositing:
+            // Blend object against the group's INITIAL backdrop C_0, then replace previous
+            // group content weighted by f_s!
+            let b0 = self
+                .initial_backdrop
+                .as_ref()
+                .map(|v| v[idx])
+                .unwrap_or([0.0, 0.0, 0.0, 0.0]);
+            let prev = self.pixels[idx];
+            let blended = blend_rgb(mode, [b0[0], b0[1], b0[2]], src_rgb);
+            // Source color blended with initial backdrop:
+            // C_t = (1 - a_0) * C_s + a_0 * B(C_0, C_s)
+            let a_0 = b0[3];
+            let c_t = [
+                (1.0 - a_0) * src_rgb[0] + a_0 * blended[0],
+                (1.0 - a_0) * src_rgb[1] + a_0 * blended[1],
+                (1.0 - a_0) * src_rgb[2] + a_0 * blended[2],
+            ];
+            // Combine object with initial backdrop using object opacity q_s (producing temporary backdrop+obj):
+            // a_t = a_0 + q_s - a_0 * q_s
+            let a_t = a_0 + q_s - a_0 * q_s;
+            let p_t = [
+                (1.0 - q_s) * a_0 * b0[0] + q_s * c_t[0],
+                (1.0 - q_s) * a_0 * b0[1] + q_s * c_t[1],
+                (1.0 - q_s) * a_0 * b0[2] + q_s * c_t[2],
+            ];
+            // Now interpolate between previous group state and (b0 + obj) by shape f_s:
+            let a_r = (1.0 - f_s) * prev[3] + f_s * a_t;
+            if a_r > 1e-6 {
+                let pr = [
+                    (1.0 - f_s) * prev[3] * prev[0] + f_s * p_t[0],
+                    (1.0 - f_s) * prev[3] * prev[1] + f_s * p_t[1],
+                    (1.0 - f_s) * prev[3] * prev[2] + f_s * p_t[2],
+                ];
+                self.pixels[idx] = [
+                    (pr[0] / a_r).clamp(0.0, 1.0),
+                    (pr[1] / a_r).clamp(0.0, 1.0),
+                    (pr[2] / a_r).clamp(0.0, 1.0),
+                    a_r.clamp(0.0, 1.0),
+                ];
+            } else {
+                self.pixels[idx] = [0.0, 0.0, 0.0, 0.0];
+            }
+            if let Some(gs) = self.group_shape.as_mut() {
+                gs[idx] = gs[idx] + f_s - gs[idx] * f_s;
+            }
+            if let Some(ga) = self.group_alpha.as_mut() {
+                ga[idx] = (1.0 - f_s) * ga[idx] + f_s * q_s;
+            }
+            return;
+        }
+
+        // Standard (non-knockout) PDF compositing
+        let dst = self.pixels[idx];
+        let a_b = dst[3];
+        let a_r = a_b + a_s - a_b * a_s;
+        if a_r <= 1e-7 {
+            return;
+        }
+        let blended = if mode == BlendMode::Normal || a_b <= 1e-7 {
+            src_rgb
+        } else {
+            blend_rgb(mode, [dst[0], dst[1], dst[2]], src_rgb)
+        };
+        let inv_ar = 1.0 / a_r;
+        let k_b = (1.0 - a_s) * a_b;
+        let k_s_plain = (1.0 - a_b) * a_s;
+        let k_s_blend = a_b * a_s;
+        self.pixels[idx] = [
+            ((k_b * dst[0] + k_s_plain * src_rgb[0] + k_s_blend * blended[0]) * inv_ar)
+                .clamp(0.0, 1.0),
+            ((k_b * dst[1] + k_s_plain * src_rgb[1] + k_s_blend * blended[1]) * inv_ar)
+                .clamp(0.0, 1.0),
+            ((k_b * dst[2] + k_s_plain * src_rgb[2] + k_s_blend * blended[2]) * inv_ar)
+                .clamp(0.0, 1.0),
+            a_r.clamp(0.0, 1.0),
+        ];
+
+        if let Some(gs) = self.group_shape.as_mut() {
+            f_s = f_s.clamp(0.0, 1.0);
+            gs[idx] = gs[idx] + f_s - gs[idx] * f_s;
+        }
+        if let Some(ga) = self.group_alpha.as_mut() {
+            ga[idx] = ga[idx] + a_s - ga[idx] * a_s;
+        }
+    }
+
+    /// Composite a completed child group surface back onto `self` (ISO 32000 §11.4.4–§11.4.5).
+    pub fn composite_group(
+        &mut self,
+        child: &Surface,
+        group_opacity: f32,
+        mode: BlendMode,
+        smask: Option<&SoftMask>,
+    ) {
+        let n = self.width * self.height;
+        if child.isolated {
+            for idx in 0..n {
+                let cp = child.pixels[idx];
+                if cp[3] > 0.0 {
+                    // For an isolated group, cp[3] is group alpha; compose using shape=1 or alpha=cp[3]
+                    self.composite_pixel(idx, [cp[0], cp[1], cp[2]], cp[3], group_opacity, mode, smask);
+                }
+            }
+        } else {
+            // Non-isolated group: remove initial backdrop contribution per ISO 32000 §11.4.5:
+            // C_g = C_n + (C_n - C_0) * (a_0 / a_g - a_0)
+            let b0_buf = child.initial_backdrop.as_ref().unwrap();
+            let ga_buf = child.group_alpha.as_ref().unwrap();
+            for idx in 0..n {
+                let a_g = ga_buf[idx];
+                if a_g <= 1e-6 {
+                    continue;
+                }
+                let cn = child.pixels[idx];
+                let b0 = b0_buf[idx];
+                let a_0 = b0[3];
+                let factor = (a_0 / a_g) - a_0;
+                let cg = [
+                    (cn[0] + (cn[0] - b0[0]) * factor).clamp(0.0, 1.0),
+                    (cn[1] + (cn[1] - b0[1]) * factor).clamp(0.0, 1.0),
+                    (cn[2] + (cn[2] - b0[2]) * factor).clamp(0.0, 1.0),
+                ];
+                self.composite_pixel(idx, cg, a_g, group_opacity, mode, smask);
+            }
+        }
+    }
+
+    /// Convert to packed RGB8 `Pixmap` (ZERO-COPY 0.00ms when in Direct RGB8 fast-canvas mode!).
+    pub fn to_pixmap(&mut self) -> crate::Pixmap {
+        self.ensure_bg();
+        if let Some(rgb) = self.rgb8.take() {
+            return crate::Pixmap {
+                width: self.width,
+                height: self.height,
+                rgb,
+            };
+        }
+        let n = self.width * self.height;
+        let mut rgb = Vec::with_capacity(n * 3);
+        unsafe {
+            rgb.set_len(n * 3);
+        }
+        if n >= 262_144 {
+            let n_threads = crate::pool::num_threads();
+            let px_per = (n + n_threads - 1) / n_threads;
+            let n_chunks = (n + px_per - 1) / px_per;
+            let src_all = &self.pixels;
+            let dst_ptr = rgb.as_mut_ptr() as usize;
+            crate::pool::parallel_for(n_chunks, |tid| {
+                let start = tid * px_per;
+                let cnt = (n - start).min(px_per);
+                let src_chunk = &src_all[start..start + cnt];
+                let dst_chunk = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (dst_ptr as *mut u8).add(start * 3),
+                        cnt * 3,
+                    )
+                };
+                for (p, out) in src_chunk.iter().zip(dst_chunk.chunks_exact_mut(3)) {
+                    let a = p[3].clamp(0.0, 1.0);
+                    let inv_a = 1.0 - a;
+                    let r = (p[0] * a + inv_a).clamp(0.0, 1.0);
+                    let g = (p[1] * a + inv_a).clamp(0.0, 1.0);
+                    let b = (p[2] * a + inv_a).clamp(0.0, 1.0);
+                    out[0] = (r * 255.0 + 0.5) as u8;
+                    out[1] = (g * 255.0 + 0.5) as u8;
+                    out[2] = (b * 255.0 + 0.5) as u8;
+                }
+            });
+        } else {
+            for (p, out) in self.pixels.iter().zip(rgb.chunks_exact_mut(3)) {
+                let a = p[3].clamp(0.0, 1.0);
+                let inv_a = 1.0 - a;
+                let r = (p[0] * a + inv_a).clamp(0.0, 1.0);
+                let g = (p[1] * a + inv_a).clamp(0.0, 1.0);
+                let b = (p[2] * a + inv_a).clamp(0.0, 1.0);
+                out[0] = (r * 255.0 + 0.5) as u8;
+                out[1] = (g * 255.0 + 0.5) as u8;
+                out[2] = (b * 255.0 + 0.5) as u8;
+            }
+        }
+        crate::Pixmap {
+            width: self.width,
+            height: self.height,
+            rgb,
+        }
+    }
+}

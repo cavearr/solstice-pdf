@@ -1,0 +1,690 @@
+// Copyright (c) 2026 Carlos Venegas Arrabé <carlos@magnitude.es> (https://x.com/cavearr)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use std::collections::HashMap;
+
+use crate::error::{PdfError, Result};
+use crate::render::path::Path;
+
+/// Pure-Rust CFF / Type 1C (`FontFile3`) parser and Type 2 CharString interpreter.
+/// Strictly bounds-checked against malformed INDEX offsets (no OOB reads!).
+
+#[derive(Clone)]
+pub struct CffFont {
+    pub charstrings: Vec<Vec<u8>>,
+    pub global_subrs: Vec<Vec<u8>>,
+    pub local_subrs: Vec<Vec<u8>>,
+    pub default_width_x: f64,
+    pub nominal_width_x: f64,
+    /// Glyph name -> GID (from charset + standard strings).
+    pub name_to_gid: HashMap<String, usize>,
+    /// FontMatrix scale (default 0.001 -> units in 1000-em space).
+    pub font_matrix: [f64; 6],
+}
+
+impl CffFont {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        if data.len() < 4 {
+            return Err(PdfError::Syntax("cff: too short".into()));
+        }
+        let hdr_size = data[2] as usize;
+        if hdr_size > data.len() {
+            return Err(PdfError::Syntax("cff: bad header size".into()));
+        }
+        let mut pos = hdr_size;
+
+        // 1. Name INDEX
+        let (_, next) = parse_index(data, pos)?;
+        pos = next;
+        // 2. Top DICT INDEX
+        let (top_dicts, next) = parse_index(data, pos)?;
+        pos = next;
+        // 3. String INDEX
+        let (strings, next) = parse_index(data, pos)?;
+        pos = next;
+        // 4. Global Subr INDEX
+        let (global_subrs, _) = parse_index(data, pos)?;
+
+        let top_bytes = top_dicts
+            .first()
+            .ok_or_else(|| PdfError::Syntax("cff: empty Top DICT".into()))?;
+        let top = parse_dict(top_bytes);
+
+        let cs_off = top.get_int(17).unwrap_or(0) as usize;
+        let charset_off = top.get_int(15).unwrap_or(0) as usize;
+        let font_matrix = top
+            .get_floats(0x0c07)
+            .filter(|v| v.len() >= 6)
+            .map(|v| [v[0], v[1], v[2], v[3], v[4], v[5]])
+            .unwrap_or([0.001, 0.0, 0.0, 0.001, 0.0, 0.0]);
+
+        let (charstrings, _) = if cs_off > 0 && cs_off < data.len() {
+            parse_index(data, cs_off)?
+        } else {
+            return Err(PdfError::Syntax("cff: missing CharStrings".into()));
+        };
+
+        // Private DICT (op 18: [size, offset])
+        let mut local_subrs = Vec::new();
+        let mut default_width_x = 0.0;
+        let mut nominal_width_x = 0.0;
+        if let Some(priv_vals) = top.get_floats(18) {
+            if priv_vals.len() >= 2 {
+                let psize = priv_vals[0].max(0.0) as usize;
+                let poff = priv_vals[1].max(0.0) as usize;
+                if poff < data.len() && poff.saturating_add(psize) <= data.len() {
+                    let pdict = parse_dict(&data[poff..poff + psize]);
+                    default_width_x = pdict.get_float(20).unwrap_or(0.0);
+                    nominal_width_x = pdict.get_float(21).unwrap_or(0.0);
+                    if let Some(sub_rel) = pdict.get_int(19) {
+                        let sub_off = poff.saturating_add(sub_rel.max(0) as usize);
+                        if sub_off < data.len() {
+                            if let Ok((subs, _)) = parse_index(data, sub_off) {
+                                local_subrs = subs;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Parse charset (GID -> SID -> glyph name)
+        let mut name_to_gid = HashMap::new();
+        name_to_gid.insert(".notdef".to_string(), 0);
+        let ng = charstrings.len();
+        if charset_off > 2 && charset_off < data.len() && ng > 1 {
+            let fmt = data[charset_off];
+            let mut p = charset_off + 1;
+            let mut gid = 1usize;
+            match fmt {
+                0 => {
+                    while gid < ng && p + 2 <= data.len() {
+                        let sid = u16::from_be_bytes([data[p], data[p + 1]]) as usize;
+                        p += 2;
+                        if let Some(name) = cff_string(sid, &strings) {
+                            name_to_gid.insert(name, gid);
+                        }
+                        gid += 1;
+                    }
+                }
+                1 => {
+                    while gid < ng && p + 3 <= data.len() {
+                        let first = u16::from_be_bytes([data[p], data[p + 1]]) as usize;
+                        let nleft = data[p + 2] as usize;
+                        p += 3;
+                        for k in 0..=nleft {
+                            if gid >= ng {
+                                break;
+                            }
+                            if let Some(name) = cff_string(first + k, &strings) {
+                                name_to_gid.insert(name, gid);
+                            }
+                            gid += 1;
+                        }
+                    }
+                }
+                2 => {
+                    while gid < ng && p + 4 <= data.len() {
+                        let first = u16::from_be_bytes([data[p], data[p + 1]]) as usize;
+                        let nleft = u16::from_be_bytes([data[p + 2], data[p + 3]]) as usize;
+                        p += 4;
+                        for k in 0..=nleft {
+                            if gid >= ng {
+                                break;
+                            }
+                            if let Some(name) = cff_string(first + k, &strings) {
+                                name_to_gid.insert(name, gid);
+                            }
+                            gid += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Ok(Self {
+            charstrings,
+            global_subrs,
+            local_subrs,
+            default_width_x,
+            nominal_width_x,
+            name_to_gid,
+            font_matrix,
+        })
+    }
+
+    pub fn glyph_outline_1000(&self, gid: usize) -> (Path, f64) {
+        let Some(cs) = self.charstrings.get(gid) else {
+            return (Path::new(), self.default_width_x);
+        };
+        let mut runner = Type2Runner {
+            font: self,
+            stack: Vec::with_capacity(64),
+            path: Path::new(),
+            x: 0.0,
+            y: 0.0,
+            has_width: false,
+            width: self.default_width_x,
+            num_stems: 0,
+            open: false,
+        };
+        runner.exec(cs, 0);
+        if runner.open {
+            runner.path.close();
+        }
+        (runner.path, runner.width)
+    }
+}
+
+fn parse_index(data: &[u8], pos: usize) -> Result<(Vec<Vec<u8>>, usize)> {
+    if pos + 2 > data.len() {
+        return Err(PdfError::Syntax("cff: truncated INDEX".into()));
+    }
+    let count = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+    if count == 0 {
+        return Ok((Vec::new(), pos + 2));
+    }
+    if pos + 3 > data.len() {
+        return Err(PdfError::Syntax("cff: missing offSize".into()));
+    }
+    let off_size = data[pos + 2] as usize;
+    if !(1..=4).contains(&off_size) {
+        return Err(PdfError::Syntax("cff: bad offSize".into()));
+    }
+    let offsets_start = pos + 3;
+    let offsets_bytes = (count + 1)
+        .checked_mul(off_size)
+        .ok_or_else(|| PdfError::Limit("cff: INDEX overflow".into()))?;
+    let data_base = offsets_start
+        .checked_add(offsets_bytes)
+        .ok_or_else(|| PdfError::Limit("cff: INDEX base overflow".into()))?;
+    if data_base > data.len() {
+        return Err(PdfError::Syntax("cff: INDEX offsets truncated".into()));
+    }
+
+    let read_off = |i: usize| -> usize {
+        let p = offsets_start + i * off_size;
+        let mut v = 0usize;
+        for b in 0..off_size {
+            v = (v << 8) | (data[p + b] as usize);
+        }
+        v
+    };
+
+    let mut items = Vec::with_capacity(count.min(65536));
+    let mut max_end = data_base;
+    for i in 0..count {
+        let o0 = read_off(i);
+        let o1 = read_off(i + 1);
+        // Strictly validate monotonic offsets >= 1 (protects against BoquitaPDF's CFF OOB bug!)
+        if o0 < 1 || o1 < o0 {
+            return Err(PdfError::Syntax("cff: non-monotonic INDEX offsets".into()));
+        }
+        let s = data_base
+            .checked_add(o0 - 1)
+            .ok_or_else(|| PdfError::Limit("cff: item start overflow".into()))?;
+        let e = data_base
+            .checked_add(o1 - 1)
+            .ok_or_else(|| PdfError::Limit("cff: item end overflow".into()))?;
+        if e > data.len() {
+            return Err(PdfError::Syntax("cff: INDEX item out of bounds".into()));
+        }
+        items.push(data[s..e].to_vec());
+        if e > max_end {
+            max_end = e;
+        }
+    }
+    Ok((items, max_end))
+}
+
+struct CffDict {
+    entries: HashMap<u16, Vec<f64>>,
+}
+
+impl CffDict {
+    fn get_int(&self, op: u16) -> Option<i64> {
+        self.entries.get(&op)?.first().map(|&v| v as i64)
+    }
+    fn get_float(&self, op: u16) -> Option<f64> {
+        self.entries.get(&op)?.first().copied()
+    }
+    fn get_floats(&self, op: u16) -> Option<&[f64]> {
+        self.entries.get(&op).map(|v| v.as_slice())
+    }
+}
+
+fn parse_dict(data: &[u8]) -> CffDict {
+    let mut entries = HashMap::new();
+    let mut args = Vec::new();
+    let mut i = 0usize;
+    while i < data.len() {
+        let b0 = data[i];
+        if b0 <= 21 {
+            i += 1;
+            let op = if b0 == 12 && i < data.len() {
+                let b1 = data[i];
+                i += 1;
+                0x0c00 | (b1 as u16)
+            } else {
+                b0 as u16
+            };
+            entries.insert(op, std::mem::take(&mut args));
+        } else if b0 == 28 && i + 2 < data.len() {
+            let v = i16::from_be_bytes([data[i + 1], data[i + 2]]) as f64;
+            args.push(v);
+            i += 3;
+        } else if b0 == 29 && i + 4 < data.len() {
+            let v = i32::from_be_bytes([data[i + 1], data[i + 2], data[i + 3], data[i + 4]]) as f64;
+            args.push(v);
+            i += 5;
+        } else if b0 == 30 {
+            i += 1;
+            let (v, next) = parse_cff_real(data, i);
+            args.push(v);
+            i = next;
+        } else if (32..=246).contains(&b0) {
+            args.push((b0 as i32 - 139) as f64);
+            i += 1;
+        } else if (247..=250).contains(&b0) && i + 1 < data.len() {
+            let b1 = data[i + 1] as i32;
+            args.push(((b0 as i32 - 247) * 256 + b1 + 108) as f64);
+            i += 2;
+        } else if (251..=254).contains(&b0) && i + 1 < data.len() {
+            let b1 = data[i + 1] as i32;
+            args.push((-(b0 as i32 - 251) * 256 - b1 - 108) as f64);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    CffDict { entries }
+}
+
+fn parse_cff_real(data: &[u8], mut i: usize) -> (f64, usize) {
+    let mut s = String::new();
+    while i < data.len() {
+        let byte = data[i];
+        i += 1;
+        for nib in [byte >> 4, byte & 0x0f] {
+            match nib {
+                0..=9 => s.push((b'0' + nib) as char),
+                0xa => s.push('.'),
+                0xb => s.push('E'),
+                0xc => s.push_str("E-"),
+                0xe => s.push('-'),
+                0xf => return (s.parse::<f64>().unwrap_or(0.0), i),
+                _ => {}
+            }
+        }
+    }
+    (s.parse::<f64>().unwrap_or(0.0), i)
+}
+
+fn cff_string(sid: usize, custom: &[Vec<u8>]) -> Option<String> {
+    const STD_STRINGS: &[&str] = &[
+        ".notdef", "space", "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand",
+        "quoteright", "parenleft", "parenright", "asterisk", "plus", "comma", "hyphen", "period",
+        "slash", "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+        "colon", "semicolon", "less", "equal", "greater", "question", "at", "A", "B", "C", "D",
+        "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V",
+        "W", "X", "Y", "Z", "bracketleft", "backslash", "bracketright", "asciicircum", "underscore",
+        "quoteleft", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
+        "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "braceleft", "bar", "braceright",
+        "asciitilde",
+    ];
+    if sid < STD_STRINGS.len() {
+        return Some(STD_STRINGS[sid].to_string());
+    }
+    if sid >= 391 {
+        return custom
+            .get(sid - 391)
+            .map(|b| String::from_utf8_lossy(b).into_owned());
+    }
+    None
+}
+
+struct Type2Runner<'a> {
+    font: &'a CffFont,
+    stack: Vec<f64>,
+    path: Path,
+    x: f64,
+    y: f64,
+    has_width: bool,
+    width: f64,
+    num_stems: usize,
+    open: bool,
+}
+
+impl<'a> Type2Runner<'a> {
+    fn check_width(&mut self, expected_even: bool) {
+        if !self.has_width {
+            let odd = (self.stack.len() % 2) == 1;
+            if odd == expected_even {
+                self.width = self.font.nominal_width_x + self.stack.remove(0);
+            }
+            self.has_width = true;
+        }
+    }
+
+    fn subr_bias(n: usize) -> i32 {
+        if n < 1240 {
+            107
+        } else if n < 33900 {
+            1131
+        } else {
+            32768
+        }
+    }
+
+    fn exec(&mut self, cs: &[u8], depth: usize) {
+        if depth > 16 {
+            return;
+        }
+        let mut i = 0usize;
+        while i < cs.len() {
+            let b0 = cs[i];
+            i += 1;
+            match b0 {
+                1 | 3 | 18 | 23 => {
+                    // hstem / vstem / hstemhm / vstemhm
+                    self.check_width(true);
+                    self.num_stems += self.stack.len() / 2;
+                    self.stack.clear();
+                }
+                19 | 20 => {
+                    // hintmask / cntrmask
+                    self.check_width(true);
+                    self.num_stems += self.stack.len() / 2;
+                    self.stack.clear();
+                    let mask_bytes = (self.num_stems + 7) / 8;
+                    i = i.saturating_add(mask_bytes).min(cs.len());
+                }
+                4 => {
+                    // vmoveto
+                    self.check_width(false);
+                    if let Some(&dy) = self.stack.first() {
+                        if self.open {
+                            self.path.close();
+                        }
+                        self.y += dy;
+                        self.path.move_to(self.x, self.y);
+                        self.open = true;
+                    }
+                    self.stack.clear();
+                }
+                22 => {
+                    // hmoveto
+                    self.check_width(false);
+                    if let Some(&dx) = self.stack.first() {
+                        if self.open {
+                            self.path.close();
+                        }
+                        self.x += dx;
+                        self.path.move_to(self.x, self.y);
+                        self.open = true;
+                    }
+                    self.stack.clear();
+                }
+                21 => {
+                    // rmoveto
+                    self.check_width(true);
+                    if self.stack.len() >= 2 {
+                        if self.open {
+                            self.path.close();
+                        }
+                        self.x += self.stack[0];
+                        self.y += self.stack[1];
+                        self.path.move_to(self.x, self.y);
+                        self.open = true;
+                    }
+                    self.stack.clear();
+                }
+                5 => {
+                    // rlineto
+                    let mut k = 0;
+                    while k + 1 < self.stack.len() {
+                        self.x += self.stack[k];
+                        self.y += self.stack[k + 1];
+                        self.path.line_to(self.x, self.y);
+                        k += 2;
+                    }
+                    self.stack.clear();
+                }
+                6 => {
+                    // hlineto (alternating dx, dy, ...)
+                    let mut horiz = true;
+                    for &d in &self.stack {
+                        if horiz {
+                            self.x += d;
+                        } else {
+                            self.y += d;
+                        }
+                        self.path.line_to(self.x, self.y);
+                        horiz = !horiz;
+                    }
+                    self.stack.clear();
+                }
+                7 => {
+                    // vlineto (alternating dy, dx, ...)
+                    let mut horiz = false;
+                    for &d in &self.stack {
+                        if horiz {
+                            self.x += d;
+                        } else {
+                            self.y += d;
+                        }
+                        self.path.line_to(self.x, self.y);
+                        horiz = !horiz;
+                    }
+                    self.stack.clear();
+                }
+                8 => {
+                    // rrcurveto
+                    let mut k = 0;
+                    while k + 5 < self.stack.len() {
+                        let x1 = self.x + self.stack[k];
+                        let y1 = self.y + self.stack[k + 1];
+                        let x2 = x1 + self.stack[k + 2];
+                        let y2 = y1 + self.stack[k + 3];
+                        let x3 = x2 + self.stack[k + 4];
+                        let y3 = y2 + self.stack[k + 5];
+                        self.path.cubic_to(x1, y1, x2, y2, x3, y3);
+                        self.x = x3;
+                        self.y = y3;
+                        k += 6;
+                    }
+                    self.stack.clear();
+                }
+                24 => {
+                    // rcurveline
+                    let mut k = 0;
+                    while k + 7 < self.stack.len() {
+                        let x1 = self.x + self.stack[k];
+                        let y1 = self.y + self.stack[k + 1];
+                        let x2 = x1 + self.stack[k + 2];
+                        let y2 = y1 + self.stack[k + 3];
+                        let x3 = x2 + self.stack[k + 4];
+                        let y3 = y2 + self.stack[k + 5];
+                        self.path.cubic_to(x1, y1, x2, y2, x3, y3);
+                        self.x = x3;
+                        self.y = y3;
+                        k += 6;
+                    }
+                    if k + 1 < self.stack.len() {
+                        self.x += self.stack[k];
+                        self.y += self.stack[k + 1];
+                        self.path.line_to(self.x, self.y);
+                    }
+                    self.stack.clear();
+                }
+                25 => {
+                    // rlinecurve
+                    let mut k = 0;
+                    while k + 7 < self.stack.len() {
+                        self.x += self.stack[k];
+                        self.y += self.stack[k + 1];
+                        self.path.line_to(self.x, self.y);
+                        k += 2;
+                    }
+                    if k + 5 < self.stack.len() {
+                        let x1 = self.x + self.stack[k];
+                        let y1 = self.y + self.stack[k + 1];
+                        let x2 = x1 + self.stack[k + 2];
+                        let y2 = y1 + self.stack[k + 3];
+                        let x3 = x2 + self.stack[k + 4];
+                        let y3 = y2 + self.stack[k + 5];
+                        self.path.cubic_to(x1, y1, x2, y2, x3, y3);
+                        self.x = x3;
+                        self.y = y3;
+                    }
+                    self.stack.clear();
+                }
+                26 => {
+                    // vvcurveto
+                    let mut k = 0;
+                    let mut dx1 = 0.0;
+                    if self.stack.len() % 4 == 1 {
+                        dx1 = self.stack[0];
+                        k = 1;
+                    }
+                    while k + 3 < self.stack.len() {
+                        let x1 = self.x + dx1;
+                        let y1 = self.y + self.stack[k];
+                        let x2 = x1 + self.stack[k + 1];
+                        let y2 = y1 + self.stack[k + 2];
+                        let x3 = x2;
+                        let y3 = y2 + self.stack[k + 3];
+                        self.path.cubic_to(x1, y1, x2, y2, x3, y3);
+                        self.x = x3;
+                        self.y = y3;
+                        dx1 = 0.0;
+                        k += 4;
+                    }
+                    self.stack.clear();
+                }
+                27 => {
+                    // hhcurveto
+                    let mut k = 0;
+                    let mut dy1 = 0.0;
+                    if self.stack.len() % 4 == 1 {
+                        dy1 = self.stack[0];
+                        k = 1;
+                    }
+                    while k + 3 < self.stack.len() {
+                        let x1 = self.x + self.stack[k];
+                        let y1 = self.y + dy1;
+                        let x2 = x1 + self.stack[k + 1];
+                        let y2 = y1 + self.stack[k + 2];
+                        let x3 = x2 + self.stack[k + 3];
+                        let y3 = y2;
+                        self.path.cubic_to(x1, y1, x2, y2, x3, y3);
+                        self.x = x3;
+                        self.y = y3;
+                        dy1 = 0.0;
+                        k += 4;
+                    }
+                    self.stack.clear();
+                }
+                30 | 31 => {
+                    // vhcurveto (30) / hvcurveto (31)
+                    let mut horiz = b0 == 31;
+                    let mut k = 0;
+                    while k + 3 < self.stack.len() {
+                        let rem = self.stack.len() - k;
+                        let extra = if rem == 5 { self.stack[k + 4] } else { 0.0 };
+                        let (x1, y1, x2, y2, x3, y3) = if horiz {
+                            let x1 = self.x + self.stack[k];
+                            let y1 = self.y;
+                            let x2 = x1 + self.stack[k + 1];
+                            let y2 = y1 + self.stack[k + 2];
+                            let x3 = x2 + extra;
+                            let y3 = y2 + self.stack[k + 3];
+                            (x1, y1, x2, y2, x3, y3)
+                        } else {
+                            let x1 = self.x;
+                            let y1 = self.y + self.stack[k];
+                            let x2 = x1 + self.stack[k + 1];
+                            let y2 = y1 + self.stack[k + 2];
+                            let x3 = x2 + self.stack[k + 3];
+                            let y3 = y2 + extra;
+                            (x1, y1, x2, y2, x3, y3)
+                        };
+                        self.path.cubic_to(x1, y1, x2, y2, x3, y3);
+                        self.x = x3;
+                        self.y = y3;
+                        horiz = !horiz;
+                        k += if rem == 5 { 5 } else { 4 };
+                    }
+                    self.stack.clear();
+                }
+                10 => {
+                    // callsubr
+                    if let Some(v) = self.stack.pop() {
+                        let idx = (v as i32) + Self::subr_bias(self.font.local_subrs.len());
+                        if idx >= 0 && (idx as usize) < self.font.local_subrs.len() {
+                            let sub = &self.font.local_subrs[idx as usize];
+                            self.exec(sub, depth + 1);
+                        }
+                    }
+                }
+                29 => {
+                    // callgsubr
+                    if let Some(v) = self.stack.pop() {
+                        let idx = (v as i32) + Self::subr_bias(self.font.global_subrs.len());
+                        if idx >= 0 && (idx as usize) < self.font.global_subrs.len() {
+                            let sub = &self.font.global_subrs[idx as usize];
+                            self.exec(sub, depth + 1);
+                        }
+                    }
+                }
+                11 => return, // return
+                14 => {
+                    // endchar
+                    if !self.has_width && !self.stack.is_empty() {
+                        self.width = self.font.nominal_width_x + self.stack[0];
+                        self.has_width = true;
+                    }
+                    return;
+                }
+                12 => {
+                    if i < cs.len() {
+                        let _esc = cs[i];
+                        i += 1;
+                    }
+                }
+                28 => {
+                    if i + 2 <= cs.len() {
+                        let v = i16::from_be_bytes([cs[i], cs[i + 1]]) as f64;
+                        self.stack.push(v);
+                        i += 2;
+                    }
+                }
+                255 => {
+                    if i + 4 <= cs.len() {
+                        let v = i32::from_be_bytes([cs[i], cs[i + 1], cs[i + 2], cs[i + 3]]) as f64
+                            / 65536.0;
+                        self.stack.push(v);
+                        i += 4;
+                    }
+                }
+                32..=246 => self.stack.push((b0 as i32 - 139) as f64),
+                247..=250 => {
+                    if i < cs.len() {
+                        let b1 = cs[i] as i32;
+                        i += 1;
+                        self.stack.push(((b0 as i32 - 247) * 256 + b1 + 108) as f64);
+                    }
+                }
+                251..=254 => {
+                    if i < cs.len() {
+                        let b1 = cs[i] as i32;
+                        i += 1;
+                        self.stack.push((-(b0 as i32 - 251) * 256 - b1 - 108) as f64);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}

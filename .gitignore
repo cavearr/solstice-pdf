@@ -1,0 +1,5 @@
+/target
+/out
+/scripts
+*.ppm
+.DS_Store

@@ -1,0 +1,499 @@
+// Copyright (c) 2026 Carlos Venegas Arrabé <carlos@magnitude.es> (https://x.com/cavearr)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use std::collections::HashMap;
+
+use crate::error::{PdfError, Result};
+use crate::render::path::Path;
+
+/// Pure-Rust Type 1 (`FontFile`) parser: cleartext + eexec decryption + Type 1 CharString interpreter.
+
+#[derive(Clone)]
+pub struct Type1Font {
+    pub charstrings: HashMap<String, Vec<u8>>,
+    pub subrs: Vec<Vec<u8>>,
+    pub encoding: [Option<String>; 256],
+}
+
+impl Type1Font {
+    pub fn parse(data: &[u8], len1: usize, len2: usize) -> Result<Self> {
+        let mut encoding: [Option<String>; 256] = std::array::from_fn(|_| None);
+
+        // Locate cleartext/eexec boundary
+        let (cleartext, eexec_raw) = if len1 > 0 && len1 < data.len() {
+            let e2 = if len2 > 0 {
+                (len1 + len2).min(data.len())
+            } else {
+                data.len()
+            };
+            (&data[..len1], &data[len1..e2])
+        } else if let Some(pos) = find_bytes(data, b"eexec") {
+            let mut start = pos + 5;
+            while start < data.len() && matches!(data[start], b' ' | b'\t' | b'\r' | b'\n') {
+                start += 1;
+            }
+            (&data[..pos], &data[start..])
+        } else {
+            return Err(PdfError::Syntax("type1: missing eexec".into()));
+        };
+
+        // Parse custom /Encoding entries in cleartext (`dup CODE /Name put`)
+        parse_t1_encoding(cleartext, &mut encoding);
+
+        // Detect ASCII hex vs binary eexec
+        let eexec_bytes = maybe_decode_hex_eexec(eexec_raw);
+        let decrypted = t1_decrypt(&eexec_bytes, 55665, 4);
+
+        // Parse /lenIV (default 4), /Subrs, and /CharStrings from decrypted eexec section
+        let len_iv = find_len_iv(&decrypted).unwrap_or(4);
+        let subrs = parse_t1_subrs(&decrypted, len_iv);
+        let charstrings = parse_t1_charstrings(&decrypted, len_iv);
+
+        Ok(Self {
+            charstrings,
+            subrs,
+            encoding,
+        })
+    }
+
+    pub fn glyph_outline_1000(&self, name: &str) -> (Path, f64) {
+        let Some(cs) = self.charstrings.get(name) else {
+            return (Path::new(), 500.0);
+        };
+        let mut runner = Type1Runner {
+            font: self,
+            stack: Vec::with_capacity(32),
+            ps_stack: Vec::with_capacity(16),
+            path: Path::new(),
+            x: 0.0,
+            y: 0.0,
+            width: 500.0,
+        };
+        runner.exec(cs, 0);
+        (runner.path, runner.width)
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn maybe_decode_hex_eexec(raw: &[u8]) -> Vec<u8> {
+    // Trim leading whitespace
+    let mut start = 0;
+    while start < raw.len() && matches!(raw[start], b' ' | b'\t' | b'\r' | b'\n') {
+        start += 1;
+    }
+    let s = &raw[start..];
+    // Per Type 1 spec: if first 4 bytes are ASCII hex digits, eexec is ASCII-hex encoded
+    let is_hex = s.len() >= 4
+        && s[..4]
+            .iter()
+            .all(|b| b.is_ascii_hexdigit() || matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+    if !is_hex {
+        return s.to_vec();
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let mut hi: Option<u8> = None;
+    for &b in s {
+        let nib = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => continue,
+        };
+        if let Some(h) = hi.take() {
+            out.push((h << 4) | nib);
+        } else {
+            hi = Some(nib);
+        }
+    }
+    out
+}
+
+fn t1_decrypt(data: &[u8], mut r: u16, skip: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len().saturating_sub(skip));
+    for (idx, &cipher) in data.iter().enumerate() {
+        let plain = cipher ^ ((r >> 8) as u8);
+        r = (cipher as u16)
+            .wrapping_add(r)
+            .wrapping_mul(52845)
+            .wrapping_add(22719);
+        if idx >= skip {
+            out.push(plain);
+        }
+    }
+    out
+}
+
+fn parse_t1_encoding(data: &[u8], enc: &mut [Option<String>; 256]) {
+    let text = String::from_utf8_lossy(data);
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let mut i = 0;
+    while i + 3 < tokens.len() {
+        if tokens[i] == "dup" && tokens[i + 3] == "put" {
+            if let Ok(code) = tokens[i + 1].parse::<usize>() {
+                if code < 256 && tokens[i + 2].starts_with('/') {
+                    enc[code] = Some(tokens[i + 2][1..].to_string());
+                }
+            }
+            i += 4;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn find_len_iv(data: &[u8]) -> Option<usize> {
+    let pos = find_bytes(data, b"/lenIV")?;
+    let mut i = pos + 6;
+    while i < data.len() && data[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    while i < data.len() && data[i].is_ascii_digit() {
+        i += 1;
+    }
+    std::str::from_utf8(&data[start..i]).ok()?.parse().ok()
+}
+
+fn parse_t1_subrs(data: &[u8], len_iv: usize) -> Vec<Vec<u8>> {
+    let mut subrs = Vec::new();
+    let Some(mut pos) = find_bytes(data, b"/Subrs") else {
+        return subrs;
+    };
+    pos += 6;
+    let end_limit = find_bytes(&data[pos..], b"/CharStrings")
+        .map(|off| pos + off)
+        .unwrap_or(data.len());
+    while pos < end_limit {
+        if data[pos..end_limit].starts_with(b"dup ") || data[pos..end_limit].starts_with(b"dup\t") {
+            pos += 4;
+            while pos < end_limit && data[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            let s1 = pos;
+            while pos < end_limit && data[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            let idx: usize = std::str::from_utf8(&data[s1..pos])
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(usize::MAX);
+            while pos < end_limit && data[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            let s2 = pos;
+            while pos < end_limit && data[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            let blen: usize = std::str::from_utf8(&data[s2..pos])
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            // Skip RD or -| and single space
+            while pos < end_limit && data[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            while pos < end_limit && !data[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos < end_limit {
+                pos += 1;
+            }
+            if idx < 4096 && pos + blen <= end_limit {
+                if idx >= subrs.len() {
+                    subrs.resize(idx + 1, Vec::new());
+                }
+                subrs[idx] = t1_decrypt(&data[pos..pos + blen], 4330, len_iv);
+                pos += blen;
+            }
+        } else {
+            pos += 1;
+        }
+    }
+    subrs
+}
+
+fn parse_t1_charstrings(data: &[u8], len_iv: usize) -> HashMap<String, Vec<u8>> {
+    let mut map = HashMap::new();
+    let Some(mut pos) = find_bytes(data, b"/CharStrings") else {
+        return map;
+    };
+    pos += 12;
+    if let Some(b) = find_bytes(&data[pos..], b"begin") {
+        pos += b + 5;
+    }
+    while pos < data.len() {
+        while pos < data.len() && data[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= data.len() || data[pos..].starts_with(b"end") {
+            break;
+        }
+        if data[pos] != b'/' {
+            pos += 1;
+            continue;
+        }
+        pos += 1;
+        let name_start = pos;
+        while pos < data.len() && !data[pos].is_ascii_whitespace() && data[pos] != b'/' {
+            pos += 1;
+        }
+        let name = String::from_utf8_lossy(&data[name_start..pos]).into_owned();
+        while pos < data.len() && data[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let len_start = pos;
+        while pos < data.len() && data[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        let Ok(blen) = std::str::from_utf8(&data[len_start..pos])
+            .unwrap_or("")
+            .parse::<usize>()
+        else {
+            continue;
+        };
+        // Skip RD / -| and 1 whitespace separator
+        while pos < data.len() && data[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        while pos < data.len() && !data[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < data.len() {
+            pos += 1;
+        }
+        if pos + blen <= data.len() {
+            let dec = t1_decrypt(&data[pos..pos + blen], 4330, len_iv);
+            map.insert(name, dec);
+            pos += blen;
+        } else {
+            break;
+        }
+    }
+    map
+}
+
+struct Type1Runner<'a> {
+    font: &'a Type1Font,
+    stack: Vec<f64>,
+    ps_stack: Vec<f64>,
+    path: Path,
+    x: f64,
+    y: f64,
+    width: f64,
+}
+
+impl<'a> Type1Runner<'a> {
+    fn exec(&mut self, cs: &[u8], depth: usize) {
+        if depth > 16 {
+            return;
+        }
+        let mut i = 0usize;
+        while i < cs.len() {
+            let b0 = cs[i];
+            i += 1;
+            match b0 {
+                1 | 3 => self.stack.clear(), // hstem / vstem
+                4 => {
+                    // vmoveto
+                    if let Some(&dy) = self.stack.last() {
+                        self.y += dy;
+                        self.path.move_to(self.x, self.y);
+                    }
+                    self.stack.clear();
+                }
+                5 => {
+                    // rlineto
+                    if self.stack.len() >= 2 {
+                        self.x += self.stack[0];
+                        self.y += self.stack[1];
+                        self.path.line_to(self.x, self.y);
+                    }
+                    self.stack.clear();
+                }
+                6 => {
+                    // hlineto
+                    if let Some(&dx) = self.stack.first() {
+                        self.x += dx;
+                        self.path.line_to(self.x, self.y);
+                    }
+                    self.stack.clear();
+                }
+                7 => {
+                    // vlineto
+                    if let Some(&dy) = self.stack.first() {
+                        self.y += dy;
+                        self.path.line_to(self.x, self.y);
+                    }
+                    self.stack.clear();
+                }
+                8 => {
+                    // rrcurveto
+                    if self.stack.len() >= 6 {
+                        let x1 = self.x + self.stack[0];
+                        let y1 = self.y + self.stack[1];
+                        let x2 = x1 + self.stack[2];
+                        let y2 = y1 + self.stack[3];
+                        let x3 = x2 + self.stack[4];
+                        let y3 = y2 + self.stack[5];
+                        self.path.cubic_to(x1, y1, x2, y2, x3, y3);
+                        self.x = x3;
+                        self.y = y3;
+                    }
+                    self.stack.clear();
+                }
+                9 => {
+                    self.path.close();
+                    self.stack.clear();
+                }
+                10 => {
+                    // callsubr
+                    if let Some(v) = self.stack.pop() {
+                        let idx = v as usize;
+                        if idx < self.font.subrs.len() {
+                            let sub = &self.font.subrs[idx];
+                            self.exec(sub, depth + 1);
+                        }
+                    }
+                }
+                11 => return, // return
+                12 => {
+                    if i >= cs.len() {
+                        break;
+                    }
+                    let esc = cs[i];
+                    i += 1;
+                    match esc {
+                        0 | 1 | 2 => self.stack.clear(), // dotsection / vstem3 / hstem3
+                        7 => {
+                            // sbw
+                            if self.stack.len() >= 4 {
+                                self.x = self.stack[0];
+                                self.y = self.stack[1];
+                                self.width = self.stack[2];
+                            }
+                            self.stack.clear();
+                        }
+                        12 => {
+                            // div
+                            if self.stack.len() >= 2 {
+                                let b = self.stack.pop().unwrap();
+                                let a = self.stack.pop().unwrap();
+                                self.stack.push(if b != 0.0 { a / b } else { 0.0 });
+                            }
+                        }
+                        16 => {
+                            // callothersubr
+                            if self.stack.len() >= 2 {
+                                let _idx = self.stack.pop().unwrap() as i32;
+                                let n = (self.stack.pop().unwrap() as usize).min(self.stack.len());
+                                for _ in 0..n {
+                                    if let Some(v) = self.stack.pop() {
+                                        self.ps_stack.push(v);
+                                    }
+                                }
+                            }
+                        }
+                        17 => {
+                            // pop
+                            if let Some(v) = self.ps_stack.pop() {
+                                self.stack.push(v);
+                            }
+                        }
+                        33 => {
+                            // setcurrentpoint
+                            if self.stack.len() >= 2 {
+                                self.x = self.stack[0];
+                                self.y = self.stack[1];
+                            }
+                            self.stack.clear();
+                        }
+                        _ => self.stack.clear(),
+                    }
+                }
+                13 => {
+                    // hsbw
+                    if self.stack.len() >= 2 {
+                        self.x = self.stack[0];
+                        self.y = 0.0;
+                        self.width = self.stack[1];
+                    }
+                    self.stack.clear();
+                }
+                14 => return, // endchar
+                21 => {
+                    // rmoveto
+                    if self.stack.len() >= 2 {
+                        self.x += self.stack[0];
+                        self.y += self.stack[1];
+                        self.path.move_to(self.x, self.y);
+                    }
+                    self.stack.clear();
+                }
+                22 => {
+                    // hmoveto
+                    if let Some(&dx) = self.stack.first() {
+                        self.x += dx;
+                        self.path.move_to(self.x, self.y);
+                    }
+                    self.stack.clear();
+                }
+                30 => {
+                    // vhcurveto
+                    if self.stack.len() >= 4 {
+                        let x1 = self.x;
+                        let y1 = self.y + self.stack[0];
+                        let x2 = x1 + self.stack[1];
+                        let y2 = y1 + self.stack[2];
+                        let x3 = x2 + self.stack[3];
+                        let y3 = y2;
+                        self.path.cubic_to(x1, y1, x2, y2, x3, y3);
+                        self.x = x3;
+                        self.y = y3;
+                    }
+                    self.stack.clear();
+                }
+                31 => {
+                    // hvcurveto
+                    if self.stack.len() >= 4 {
+                        let x1 = self.x + self.stack[0];
+                        let y1 = self.y;
+                        let x2 = x1 + self.stack[1];
+                        let y2 = y1 + self.stack[2];
+                        let x3 = x2;
+                        let y3 = y2 + self.stack[3];
+                        self.path.cubic_to(x1, y1, x2, y2, x3, y3);
+                        self.x = x3;
+                        self.y = y3;
+                    }
+                    self.stack.clear();
+                }
+                32..=246 => self.stack.push((b0 as i32 - 139) as f64),
+                247..=250 => {
+                    if i < cs.len() {
+                        let b1 = cs[i] as i32;
+                        i += 1;
+                        self.stack.push(((b0 as i32 - 247) * 256 + b1 + 108) as f64);
+                    }
+                }
+                251..=254 => {
+                    if i < cs.len() {
+                        let b1 = cs[i] as i32;
+                        i += 1;
+                        self.stack.push((-(b0 as i32 - 251) * 256 - b1 - 108) as f64);
+                    }
+                }
+                255 => {
+                    if i + 4 <= cs.len() {
+                        let v = i32::from_be_bytes([cs[i], cs[i + 1], cs[i + 2], cs[i + 3]]) as f64;
+                        self.stack.push(v);
+                        i += 4;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
