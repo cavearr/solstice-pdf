@@ -1904,7 +1904,10 @@ impl<'a> Interpreter<'a> {
                 .concat(Matrix([fs * hs, 0.0, 0.0, fs, 0.0, rise]));
 
             if let Some((ref t3_st, t3_mat, ref t3_res)) = g.type3_stream {
-                if self.hidden_depth == 0 && self.form_depth < MAX_FORM_DEPTH {
+                if self.hidden_depth == 0
+                    && (do_fill || do_stroke)
+                    && self.form_depth < MAX_FORM_DEPTH
+                {
                     let saved_state = self.state.clone();
                     let saved_path = std::mem::take(&mut self.path);
                     let saved_clip = self.pending_clip.take();
@@ -2970,7 +2973,11 @@ impl<'a> Interpreter<'a> {
             None => parent_res.clone(),
         };
         let body = self.doc.decode_stream(st, 64 * 1024 * 1024)?;
-        self.execute_stream(&body, &form_res)
+        let saved_base = self.base_ctm;
+        self.base_ctm = self.state.ctm;
+        let res = self.execute_stream(&body, &form_res);
+        self.base_ctm = saved_base;
+        res
     }
 
     fn draw_image_xobject(&mut self, st: &PdfStream, resources: &PdfObj) {
