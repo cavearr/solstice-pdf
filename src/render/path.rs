@@ -281,17 +281,83 @@ fn flatten_cubic(
     flatten_cubic(mid, m123, m23, p3, tol2, depth + 1, out);
 }
 
-/// Zero-allocation reusable dasher: clears and reuses `Subpath` point vectors in `out`!
+/// Liang-Barsky parametric clipping of segment `(p0, p1)` against axis-aligned `bbox = [x0, y0, x1, y1]`.
+/// Returns `Some((t0, t1))` with `0 <= t0 <= t1 <= 1`, or `None` if completely outside.
+#[inline]
+fn clip_segment_to_bbox(
+    p0: (f64, f64),
+    p1: (f64, f64),
+    bbox: [f64; 4],
+) -> Option<(f64, f64)> {
+    let dx = p1.0 - p0.0;
+    let dy = p1.1 - p0.1;
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+    let checks = [
+        (-dx, p0.0 - bbox[0]),
+        (dx, bbox[2] - p0.0),
+        (-dy, p0.1 - bbox[1]),
+        (dy, bbox[3] - p0.1),
+    ];
+    for &(p, q) in &checks {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    Some((t0, t1))
+}
+
+/// Locate `(index, dash_remaining, is_on)` at an arbitrary arc-length offset `phase` along `pat`.
+#[inline]
+fn locate_dash_state(pat: &[f64], period: f64, phase: f64) -> (usize, f64, bool) {
+    let mut rem = phase.rem_euclid(period);
+    if !rem.is_finite() {
+        rem = 0.0;
+    }
+    let mut idx = 0usize;
+    while idx + 1 < pat.len() && rem >= pat[idx] {
+        rem -= pat[idx];
+        idx += 1;
+    }
+    let dash_rem = (pat[idx] - rem).max(0.0);
+    (idx, dash_rem, (idx & 1) == 0)
+}
+
+/// Zero-allocation reusable dasher with exact Liang-Barsky viewport clipping and O(1) modular
+/// phase skipping for off-screen segment spans (handles 10^9 pt off-page lines in O(1) memory!).
+/// Returns `(used_out, duty)`:
+/// - `used_out == true`: caller should stroke `out` (which may be empty if clipped out), `duty == 1.0`.
+/// - `used_out == false`: caller should stroke the original `subpaths` attenuated by `duty` (subpixel period limit or no dashes).
 pub fn dash_subpaths_into(
     subpaths: &[Subpath],
     dash_array: &[f64],
     dash_phase: f64,
     scale: f64,
+    clip_bbox: Option<[f64; 4]>,
     out: &mut Vec<Subpath>,
-) -> f32 {
+) -> (bool, f32) {
     if dash_array.is_empty() {
         out.clear();
-        return 1.0;
+        return (false, 1.0);
     }
     let mut pat_buf = [0.0f64; 32];
     let mut pat_len = 0usize;
@@ -323,53 +389,46 @@ pub fn dash_subpaths_into(
     let period: f64 = pat.iter().sum();
     if period <= 0.0 || !period.is_finite() {
         out.clear();
-        return 1.0;
+        return (false, 1.0);
     }
     let on_sum: f64 = pat.iter().step_by(2).sum();
     let duty = (on_sum / period).clamp(0.0, 1.0) as f32;
     if period < 0.05 {
         out.clear();
-        return duty;
+        return (false, duty);
     }
 
-    let mut init_phase = (dash_phase * scale) % period;
-    if init_phase < 0.0 {
-        init_phase += period;
-    }
+    let init_phase = (dash_phase * scale).rem_euclid(period);
+    let init_phase = if init_phase.is_finite() { init_phase } else { 0.0 };
 
     let mut used = 0usize;
-    let mut push_dash = |pts_src: &[(f64, f64)], closed: bool, out: &mut Vec<Subpath>| {
-        if used < out.len() {
-            out[used].pts.clear();
-            out[used].pts.extend_from_slice(pts_src);
-            out[used].closed = closed;
+    const MAX_DASHES: usize = 2_000_000;
+    let push_dash = |pts_src: &[(f64, f64)], closed: bool, out: &mut Vec<Subpath>, used: &mut usize| {
+        if *used >= MAX_DASHES {
+            return;
+        }
+        if *used < out.len() {
+            out[*used].pts.clear();
+            out[*used].pts.extend_from_slice(pts_src);
+            out[*used].closed = closed;
         } else {
             out.push(Subpath {
                 pts: pts_src.to_vec(),
                 closed,
             });
         }
-        used += 1;
+        *used += 1;
     };
 
     let mut cur_pts: Vec<(f64, f64)> = Vec::with_capacity(16);
 
     for sp in subpaths {
         if sp.pts.len() < 2 {
-            push_dash(&sp.pts, sp.closed, out);
+            push_dash(&sp.pts, sp.closed, out, &mut used);
             continue;
         }
-        let mut idx = 0usize;
-        let mut rem = init_phase;
-        while idx < pat.len() && rem >= pat[idx] {
-            rem -= pat[idx];
-            idx += 1;
-            if idx == pat.len() {
-                idx = 0;
-            }
-        }
-        let mut dash_rem = pat[idx] - rem;
-        let mut is_on = (idx % 2) == 0;
+        let mut arc_phase = init_phase;
+        let (mut idx, mut dash_rem, mut is_on) = locate_dash_state(pat, period, arc_phase);
         let seg_count = if sp.closed { sp.pts.len() } else { sp.pts.len() - 1 };
         cur_pts.clear();
 
@@ -378,16 +437,55 @@ pub fn dash_subpaths_into(
             let p1 = sp.pts[(s + 1) % sp.pts.len()];
             let dx = p1.0 - p0.0;
             let dy = p1.1 - p0.1;
-            let seg_len = (dx * dx + dy * dy).sqrt();
-            if seg_len < 1e-12 {
+            let seg_len = dx.hypot(dy);
+            if seg_len < 1e-12 || !seg_len.is_finite() {
                 continue;
             }
+
+            // Compute visible parameter interval [t_start, t_end] against clip_bbox
+            let (t_start, t_end) = if let Some(bb) = clip_bbox {
+                match clip_segment_to_bbox(p0, p1, bb) {
+                    Some((ta, tb)) => (ta, tb),
+                    None => {
+                        // Entire segment is off-screen: flush open dash and advance phase in O(1)!
+                        if !cur_pts.is_empty() {
+                            push_dash(&cur_pts, false, out, &mut used);
+                            cur_pts.clear();
+                        }
+                        arc_phase = (arc_phase + seg_len).rem_euclid(period);
+                        let st = locate_dash_state(pat, period, arc_phase);
+                        idx = st.0;
+                        dash_rem = st.1;
+                        is_on = st.2;
+                        continue;
+                    }
+                }
+            } else {
+                (0.0, 1.0)
+            };
+
             let inv_len = 1.0 / seg_len;
             let ux = dx * inv_len;
             let uy = dy * inv_len;
-            let mut dist = 0.0;
-            while dist < seg_len - 1e-12 {
-                let left = seg_len - dist;
+
+            let dist_start = t_start * seg_len;
+            let dist_end = t_end * seg_len;
+
+            // Skip off-screen prefix in O(1) while preserving exact dash phase
+            if dist_start > 1e-12 {
+                if !cur_pts.is_empty() {
+                    push_dash(&cur_pts, false, out, &mut used);
+                    cur_pts.clear();
+                }
+                let st = locate_dash_state(pat, period, arc_phase + dist_start);
+                idx = st.0;
+                dash_rem = st.1;
+                is_on = st.2;
+            }
+
+            let mut dist = dist_start;
+            while dist < dist_end - 1e-12 && used < MAX_DASHES {
+                let left = dist_end - dist;
                 let step = left.min(dash_rem);
                 let a = (p0.0 + ux * dist, p0.1 + uy * dist);
                 let b = (p0.0 + ux * (dist + step), p0.1 + uy * (dist + step));
@@ -401,7 +499,7 @@ pub fn dash_subpaths_into(
                 dash_rem -= step;
                 if dash_rem <= 1e-12 {
                     if is_on && !cur_pts.is_empty() {
-                        push_dash(&cur_pts, false, out);
+                        push_dash(&cur_pts, false, out, &mut used);
                         cur_pts.clear();
                     }
                     idx = (idx + 1) % pat.len();
@@ -416,154 +514,45 @@ pub fn dash_subpaths_into(
                     }
                 }
             }
+
+            // Advance exact phase to end of full unclipped segment in O(1)
+            arc_phase = (arc_phase + seg_len).rem_euclid(period);
+            if t_end < 1.0 - 1e-12 {
+                if !cur_pts.is_empty() {
+                    push_dash(&cur_pts, false, out, &mut used);
+                    cur_pts.clear();
+                }
+                let st = locate_dash_state(pat, period, arc_phase);
+                idx = st.0;
+                dash_rem = st.1;
+                is_on = st.2;
+            }
         }
         if !cur_pts.is_empty() {
-            push_dash(&cur_pts, false, out);
+            push_dash(&cur_pts, false, out, &mut used);
             cur_pts.clear();
         }
     }
     out.truncate(used);
-    1.0
+    (true, 1.0)
 }
 
-/// Apply dash pattern in user space before transforming, or in device space.
+/// Apply dash pattern in device space with optional viewport clipping.
 /// Returns `(dashed_subpaths, duty_cycle_attenuation)`.
-/// If the dash period in device pixels is subpixel (`< 0.05 px`), returns the exact analytical
-/// duty cycle `sum(on) / period` without emitting trillions of micro-dashes (`guiones`!).
 pub fn dash_subpaths(
     subpaths: &[Subpath],
     dash_array: &[f64],
     dash_phase: f64,
     scale: f64,
+    clip_bbox: Option<[f64; 4]>,
 ) -> (Vec<Subpath>, f32) {
-    if dash_array.is_empty() {
-        return (subpaths.to_vec(), 1.0);
-    }
-
-    // Build repeated even-length pattern in device pixels
-    let mut pat = Vec::with_capacity(if dash_array.len() % 2 == 1 {
-        dash_array.len() * 2
-    } else {
-        dash_array.len()
-    });
-    for &v in dash_array {
-        pat.push((v.max(0.0)) * scale);
-    }
-    if pat.len() % 2 == 1 {
-        let copy = pat.clone();
-        pat.extend_from_slice(&copy);
-    }
-
-    let period: f64 = pat.iter().sum();
-    if period <= 0.0 || !period.is_finite() {
-        return (subpaths.to_vec(), 1.0);
-    }
-
-    let on_sum: f64 = pat.iter().step_by(2).sum();
-    let duty = (on_sum / period).clamp(0.0, 1.0) as f32;
-
-    // Exact analytical limit for ultra-subpixel dash periods (period < 0.05 px):
-    // In `guiones`, period is ~2e-6 pt (~1.4e-7 px) while witness bands are 1..5 px!
-    if period < 0.05 {
-        return (subpaths.to_vec(), duty);
-    }
-
-    // Normalize phase into [0, period)
-    let mut init_phase = (dash_phase * scale) % period;
-    if init_phase < 0.0 {
-        init_phase += period;
-    }
-
     let mut out = Vec::new();
-
-    for sp in subpaths {
-        if sp.pts.len() < 2 {
-            out.push(sp.clone());
-            continue;
-        }
-        // Locate initial dash index and remaining length in that dash/gap
-        let mut idx = 0usize;
-        let mut rem = init_phase;
-        while idx < pat.len() && rem >= pat[idx] {
-            rem -= pat[idx];
-            idx += 1;
-            if idx == pat.len() {
-                idx = 0;
-            }
-        }
-        let mut dash_rem = pat[idx] - rem;
-        let mut is_on = (idx % 2) == 0;
-
-        let seg_count = if sp.closed {
-            sp.pts.len()
-        } else {
-            sp.pts.len() - 1
-        };
-
-        let mut cur_dash: Option<Vec<(f64, f64)>> = None;
-
-        for s in 0..seg_count {
-            let p0 = sp.pts[s];
-            let p1 = sp.pts[(s + 1) % sp.pts.len()];
-            let dx = p1.0 - p0.0;
-            let dy = p1.1 - p0.1;
-            let seg_len = (dx * dx + dy * dy).sqrt();
-            if seg_len < 1e-12 {
-                continue;
-            }
-            let inv_len = 1.0 / seg_len;
-            let ux = dx * inv_len;
-            let uy = dy * inv_len;
-
-            let mut dist = 0.0;
-            while dist < seg_len - 1e-12 {
-                let left = seg_len - dist;
-                let step = left.min(dash_rem);
-                let a = (p0.0 + ux * dist, p0.1 + uy * dist);
-                let b = (p0.0 + ux * (dist + step), p0.1 + uy * (dist + step));
-
-                if is_on {
-                    match cur_dash.as_mut() {
-                        Some(v) => v.push(b),
-                        None => cur_dash = Some(vec![a, b]),
-                    }
-                }
-
-                dist += step;
-                dash_rem -= step;
-                if dash_rem <= 1e-12 {
-                    if is_on {
-                        if let Some(v) = cur_dash.take() {
-                            out.push(Subpath {
-                                pts: v,
-                                closed: false,
-                            });
-                        }
-                    }
-                    idx = (idx + 1) % pat.len();
-                    is_on = (idx % 2) == 0;
-                    dash_rem = pat[idx];
-                    // Skip zero-length entries to prevent infinite loop
-                    let mut guard = 0;
-                    while dash_rem <= 1e-12 && guard < pat.len() {
-                        idx = (idx + 1) % pat.len();
-                        is_on = (idx % 2) == 0;
-                        dash_rem = pat[idx];
-                        guard += 1;
-                    }
-                }
-            }
-        }
-
-        if let Some(v) = cur_dash {
-            out.push(Subpath {
-                pts: v,
-                closed: false,
-            });
-        }
+    let (used_out, duty) = dash_subpaths_into(subpaths, dash_array, dash_phase, scale, clip_bbox, &mut out);
+    if used_out {
+        (out, duty)
+    } else {
+        (subpaths.to_vec(), duty)
     }
-
-    (out, 1.0)
 }
 
 /// Zero-allocation callback-based stroke expander: reuses scratch buffers across all subpaths

@@ -146,27 +146,34 @@ fn set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
     clip_color([c[0] + d, c[1] + d, c[2] + d])
 }
 
+/// ISO 32000-1 §11.3.5 `SetSat(C, s)`: scales the middle component proportionally
+/// between the minimum (set to 0) and maximum (set to `s`) channels.
 #[inline]
 fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
-    let mut idx = [0usize, 1, 2];
-    if c[idx[0]] > c[idx[1]] {
-        idx.swap(0, 1);
+    let (r, g, b) = (c[0], c[1], c[2]);
+    let (i_min, i_mid, i_max) = if r <= g {
+        if g <= b {
+            (0, 1, 2)
+        } else if r <= b {
+            (0, 2, 1)
+        } else {
+            (2, 0, 1)
+        }
+    } else if r <= b {
+        (1, 0, 2)
+    } else if g <= b {
+        (1, 2, 0)
+    } else {
+        (2, 1, 0)
+    };
+    let span = c[i_max] - c[i_min];
+    if span <= 0.0 {
+        return [0.0; 3];
     }
-    if c[idx[1]] > c[idx[2]] {
-        idx.swap(1, 2);
-    }
-    if c[idx[0]] > c[idx[1]] {
-        idx.swap(0, 1);
-    }
-    let mut out = [0.0f32; 3];
-    let min_v = c[idx[0]];
-    let mid_v = c[idx[1]];
-    let max_v = c[idx[2]];
-    if max_v > min_v {
-        out[idx[1]] = ((mid_v - min_v) * s) / (max_v - min_v);
-        out[idx[2]] = s;
-    }
-    out
+    let mut result = [0.0f32; 3];
+    result[i_mid] = (c[i_mid] - c[i_min]) * s / span;
+    result[i_max] = s;
+    result
 }
 
 #[inline]
@@ -266,12 +273,7 @@ impl Surface {
     pub fn new_opaque_white_rgb8_reused(width: usize, height: usize, mut rgb8: Vec<u8>) -> Self {
         let byte_len = width.saturating_mul(height).saturating_mul(3);
         rgb8.clear();
-        if rgb8.capacity() < byte_len {
-            rgb8.reserve_exact(byte_len - rgb8.capacity());
-        }
-        unsafe {
-            rgb8.set_len(byte_len);
-        }
+        rgb8.resize(byte_len, 255);
         Self {
             width,
             height,
@@ -282,19 +284,14 @@ impl Surface {
             group_alpha: None,
             isolated: true,
             knockout: false,
-            pending_bg: Some([1.0, 1.0, 1.0, 1.0]),
+            pending_bg: None,
         }
     }
 
     pub fn new_opaque_white_with_buf(width: usize, height: usize, mut pixels: Vec<[f32; 4]>) -> Self {
         let n = width.saturating_mul(height);
         pixels.clear();
-        if pixels.capacity() < n {
-            pixels.reserve_exact(n - pixels.capacity());
-        }
-        unsafe {
-            pixels.set_len(n);
-        }
+        pixels.resize(n, [1.0, 1.0, 1.0, 1.0]);
         Self {
             width,
             height,
@@ -305,7 +302,7 @@ impl Surface {
             group_alpha: None,
             isolated: true,
             knockout: false,
-            pending_bg: Some([1.0, 1.0, 1.0, 1.0]),
+            pending_bg: None,
         }
     }
 

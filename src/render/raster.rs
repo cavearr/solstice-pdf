@@ -2174,7 +2174,7 @@ pub fn stroke_path_ops_parallel_analytical(
     let fy1 = by1 as f64;
 
     // Precompute exact analytical duty cycle once (handles period < 0.05 or empty dash cleanly)
-    let (_, duty) = dash_subpaths(&[], dash_array, dash_phase, scale);
+    let (_, duty) = dash_subpaths(&[], dash_array, dash_phase, scale, None);
     if duty <= 0.0 {
         return None;
     }
@@ -2236,17 +2236,20 @@ pub fn stroke_path_ops_parallel_analytical(
                         emit,
                     );
                 } else {
-                    crate::render::path::dash_subpaths_into(
+                    let margin = (lw_px * miter_limit.max(2.0)).clamp(4.0, 1024.0);
+                    let dash_clip = Some([fx0 - margin, fy0 - margin, fx1 + margin, fy1 + margin]);
+                    let (used_out, _) = crate::render::path::dash_subpaths_into(
                         &sub_scratch,
                         dash_array,
                         dash_phase,
                         scale,
+                        dash_clip,
                         &mut dash_scratch,
                     );
-                    let target = if dash_scratch.is_empty() {
-                        &sub_scratch
-                    } else {
+                    let target = if used_out {
                         &dash_scratch
+                    } else {
+                        &sub_scratch
                     };
                     crate::render::path::stroke_subpaths_into_edges(
                         target,
@@ -2350,11 +2353,20 @@ pub fn accumulate_stroke_ops_batch(
     if dash_array.is_empty() {
         stroke_subpaths_into_edges(sub_scratch, lw_px, line_cap, line_join, miter_limit, emit);
     } else {
-        dash_subpaths_into(sub_scratch, dash_array, dash_phase, scale, dash_scratch);
-        let target = if dash_scratch.is_empty() {
-            sub_scratch.as_slice()
-        } else {
+        let margin = (lw_px * miter_limit.max(2.0)).clamp(4.0, 1024.0);
+        let dash_clip = Some([fx0 - margin, fy0 - margin, fx1 + margin, fy1 + margin]);
+        let (used_out, _) = dash_subpaths_into(
+            sub_scratch,
+            dash_array,
+            dash_phase,
+            scale,
+            dash_clip,
+            dash_scratch,
+        );
+        let target = if used_out {
             dash_scratch.as_slice()
+        } else {
+            sub_scratch.as_slice()
         };
         stroke_subpaths_into_edges(target, lw_px, line_cap, line_join, miter_limit, &mut emit);
     }

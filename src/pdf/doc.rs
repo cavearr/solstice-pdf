@@ -271,6 +271,9 @@ impl Document {
     }
 
     fn get_object_inner(&self, obj_num: u32, seen: &mut HashSet<u32>) -> Result<Arc<PdfObj>> {
+        if seen.len() >= MAX_RESOLVE_DEPTH {
+            return Err(PdfError::Limit("indirect object resolution depth exceeded".into()));
+        }
         if let Some(cached) = self.obj_cache.read().unwrap().get(&obj_num) {
             return Ok(Arc::clone(cached));
         }
@@ -286,7 +289,7 @@ impl Document {
                 }
                 let mut lex = Lexer::new(data, off);
                 let (parsed_num, parsed_gen, mut o) = lex.parse_indirect_obj(|rn, _rg| {
-                    if rn == obj_num || seen.contains(&rn) {
+                    if rn == obj_num || seen.contains(&rn) || seen.len() >= MAX_RESOLVE_DEPTH {
                         return None;
                     }
                     let mut sub_seen = seen.clone();
@@ -350,7 +353,7 @@ impl Document {
         }
         let mut lex = Lexer::new(data, off);
         let (_, _, obj) = lex.parse_indirect_obj(|rn, _| {
-            if rn == objstm_num || seen.contains(&rn) {
+            if rn == objstm_num || seen.contains(&rn) || seen.len() >= MAX_RESOLVE_DEPTH {
                 return None;
             }
             let mut sub_seen = seen.clone();

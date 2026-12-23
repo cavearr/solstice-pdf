@@ -2216,11 +2216,25 @@ impl<'a> Interpreter<'a> {
         }
 
         let subs = flatten_path(&self.path, self.state.ctm, 0.15);
-        let (dashed, duty) = dash_subpaths(&subs, &self.state.dash_array, self.state.dash_phase, scale);
-        if duty <= 0.0 {
+        let lw_px = (self.state.line_width * scale).max(1e-6);
+        let cb = self.clip_bbox();
+        let margin = (lw_px * self.state.miter_limit.max(2.0)).clamp(4.0, 1024.0);
+        let dash_clip = Some([
+            cb[0] as f64 - margin,
+            cb[1] as f64 - margin,
+            cb[2] as f64 + margin,
+            cb[3] as f64 + margin,
+        ]);
+        let (dashed, duty) = dash_subpaths(
+            &subs,
+            &self.state.dash_array,
+            self.state.dash_phase,
+            scale,
+            dash_clip,
+        );
+        if duty <= 0.0 || dashed.is_empty() {
             return;
         }
-        let lw_px = (self.state.line_width * scale).max(1e-6);
 
         // Fast analytical oriented-band rasterizer for 2-point butt/square-cap strokes (`guiones`: 150× faster & <0.15 dif!)
         if (self.state.line_cap == 0 || self.state.line_cap == 2)
@@ -5278,7 +5292,7 @@ impl<'a> Interpreter<'a> {
                 let scale = self.state.ctm.avg_scale();
                 let lw_px = (self.state.line_width * scale).max(1e-6);
                 let (_, duty) =
-                    dash_subpaths(&[], &self.state.dash_array, self.state.dash_phase, scale);
+                    dash_subpaths(&[], &self.state.dash_array, self.state.dash_phase, scale, None);
 
                 let ctm = self.state.ctm;
                 let dash_array = &self.state.dash_array;
