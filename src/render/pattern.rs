@@ -1,20 +1,22 @@
 // Copyright (c) 2026 Carlos Venegas Arrabé <carlos@magnitude.es> (https://x.com/cavearr)
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::color::ColorSpace;
 use crate::error::Result;
 use crate::pdf::doc::Document;
 use crate::pdf::lexer::{parse_f64_pdf, parse_i64_strict, Lexer};
 use crate::pdf::object::{dict_get, PdfObj};
-use crate::render::blend::Surface;
+use crate::render::blend::{BlendMode, Surface};
 use crate::render::content::Interpreter;
-use crate::render::raster::CoverageMask;
+use crate::render::path::{flatten_path, stroke_to_polygons, Path, PathOp, Subpath};
+use crate::render::raster::{rasterize_subpaths, CoverageMask, FillRule};
 use crate::render::shading::paint_shading;
 use crate::render::state::{GraphicsState, Matrix};
 
 const MAX_DIRECT_TILES: u64 = 1024;
+const PREFILTER_CELL_RES: usize = 96;
 
 /// Paint a Pattern (PatternType 1 Tiling or PatternType 2 Shading) onto `interp.surface`
 /// restricted to `mask`, using the page's base CTM (ISO 32000 §8.7.3.1: pattern space is
@@ -90,7 +92,6 @@ pub fn paint_pattern(
                 return Ok(());
             }
 
-            // Check if this pattern references nested sub-patterns (or requires huge tile count)
             let pat_res = match dict_get(&st.dict, b"Resources") {
                 Some(r) => interp.doc.resolve(r).unwrap_or_else(|_| resources.clone()),
                 None => resources.clone(),
@@ -115,17 +116,23 @@ pub fn paint_pattern(
                     let pmax_x = corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
                     let pmin_y = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
                     let pmax_y = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
-                    let nx = (((pmax_x - bb[0]) / xstep).ceil() - ((pmin_x - bb[2]) / xstep).floor() + 1.0).max(0.0);
-                    let ny = (((pmax_y - bb[1]) / ystep).ceil() - ((pmin_y - bb[3]) / ystep).floor() + 1.0).max(0.0);
+                    let nx = (((pmax_x - bb[0]) / xstep).ceil()
+                        - ((pmin_x - bb[2]) / xstep).floor()
+                        + 1.0)
+                        .max(0.0);
+                    let ny = (((pmax_y - bb[1]) / ystep).ceil()
+                        - ((pmin_y - bb[3]) / ystep).floor()
+                        + 1.0)
+                        .max(0.0);
                     nx * ny > MAX_DIRECT_TILES as f64
                 }
                 None => true,
             };
 
-            // Use general Hierarchical Pixel-Space Evaluator for recursive / massive tiling patterns!
+            // General Pyramid/Mipmap Tiling Pattern Engine for recursive or massive tiling patterns
+            // (supports arbitrary curves, polygons, strokes, rotations, NonZero/EvenOdd, and nested DAGs).
             if (has_sub_patterns || tile_count_huge) && paint_type == 1 && pat_obj_num != 0 {
-                if try_paint_hierarchical_pattern(interp, pat_obj_num, full_pat_ctm, mask, opacity)
-                {
+                if render_pattern_pyramid(interp, pat_obj_num, full_pat_ctm, mask, opacity) {
                     return Ok(());
                 }
             }
@@ -248,181 +255,624 @@ pub fn paint_pattern(
     }
 }
 
-// -----------------------------------------------------------------------------
-// General Hierarchical Recursive Tiling Pattern Evaluator (handles 42+ levels & 10^20 zoom!)
-// -----------------------------------------------------------------------------
+// =============================================================================
+// General Pyramid / Mipmap Tiling Pattern Engine
+// Supports arbitrary curves (Bézier c/v/y), polygons, strokes, affine transforms,
+// NonZero/EvenOdd rules, and arbitrarily deep nested Tiling Pattern DAGs.
+// =============================================================================
 
-#[derive(Clone)]
-enum HierPaint {
+#[derive(Clone, Copy)]
+enum LayerPaint {
     Solid([f32; 3]),
-    SubPattern(u32),
+    Nested(usize),
 }
 
 #[derive(Clone)]
-struct HierOp {
-    /// Axis-aligned rectangle `[x0, y0, x1, y1]` in this pattern's cell coordinate space.
-    rect: [f64; 4],
-    paint: HierPaint,
+enum LayerGeom {
+    /// Fast path for axis-aligned rectangles `[x0, y0, x1, y1]`.
+    Rect([f64; 4]),
+    /// General flattened multi-contour path (curves, disks, triangles, strokes, rotated shapes).
+    General {
+        bbox: [f64; 4],
+        subpaths: Vec<Subpath>,
+        rule: FillRule,
+    },
+}
+
+impl LayerGeom {
+    #[inline]
+    fn contains(&self, x: f64, y: f64) -> bool {
+        match self {
+            LayerGeom::Rect(r) => x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3],
+            LayerGeom::General {
+                bbox,
+                subpaths,
+                rule,
+            } => {
+                if x < bbox[0] || x > bbox[2] || y < bbox[1] || y > bbox[3] {
+                    return false;
+                }
+                point_in_subpaths(x, y, subpaths, *rule)
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
-struct HierPattern {
+struct PatternLayer {
+    geom: LayerGeom,
+    paint: LayerPaint,
+}
+
+#[derive(Clone)]
+struct RawLayer {
+    geom: LayerGeom,
+    paint_solid: [f32; 3],
+    paint_child_obj: Option<u32>,
+}
+
+struct RawPatternNode {
     bbox: [f64; 4],
     xstep: f64,
     ystep: f64,
     matrix: Matrix,
-    ops: Vec<HierOp>,
-    mean_rgb: [f32; 3],
+    layers: Vec<RawLayer>,
+    children: Vec<u32>,
 }
 
-fn try_paint_hierarchical_pattern(
+struct PatternNode {
+    bbox: [f64; 4],
+    xstep: f64,
+    ystep: f64,
+    matrix: Matrix,
+    inv_matrix: Matrix,
+    matrix_scale: f64,
+    /// Layers stored in reverse painter's order (topmost first) for early-exit point queries.
+    layers_top_first: Vec<PatternLayer>,
+    /// Exact area-weighted prefiltered RGB color of the unit cell `[bbox[0], bbox[0]+xstep] × [bbox[1], bbox[1]+ystep]`.
+    prefiltered_rgb: [f32; 3],
+}
+
+/// Exact horizontal ray-cast point-in-polygon test supporting both NonZero and EvenOdd fill rules.
+#[inline]
+fn point_in_subpaths(px: f64, py: f64, subpaths: &[Subpath], rule: FillRule) -> bool {
+    let mut winding = 0i32;
+    for sp in subpaths {
+        let n = sp.pts.len();
+        if n < 2 {
+            continue;
+        }
+        let mut prev = sp.pts[n - 1];
+        for &cur in &sp.pts {
+            let (x0, y0) = prev;
+            let (x1, y1) = cur;
+            if y0 <= py {
+                if y1 > py {
+                    let cross = (x1 - x0) * (py - y0) - (px - x0) * (y1 - y0);
+                    if cross > 0.0 {
+                        winding += 1;
+                    }
+                }
+            } else if y1 <= py {
+                let cross = (x1 - x0) * (py - y0) - (px - x0) * (y1 - y0);
+                if cross < 0.0 {
+                    winding -= 1;
+                }
+            }
+            prev = cur;
+        }
+    }
+    match rule {
+        FillRule::NonZero => winding != 0,
+        FillRule::EvenOdd => (winding & 1) != 0,
+    }
+}
+
+/// Rasterize one pattern cell onto a canonical `PREFILTER_CELL_RES × PREFILTER_CELL_RES` grid
+/// using Solstice's analytical scanline rasterizer to compute its exact area-weighted mean RGB color.
+/// Handles arbitrary curves, disks, triangles, strokes, EvenOdd holes, and nested child patterns!
+fn compute_prefiltered_cell_color(
+    node_idx: usize,
+    raw_order: &[RawPatternNode],
+    child_map: &HashMap<u32, usize>,
+    resolved_means: &mut [Option<[f32; 3]>],
+    visiting: &mut [bool],
+) -> [f32; 3] {
+    if let Some(rgb) = resolved_means[node_idx] {
+        return rgb;
+    }
+    if visiting[node_idx] {
+        return [1.0, 1.0, 1.0];
+    }
+    visiting[node_idx] = true;
+
+    // Resolve all child pattern means bottom-up first
+    for &cid_obj in &raw_order[node_idx].children {
+        if let Some(&cidx) = child_map.get(&cid_obj) {
+            compute_prefiltered_cell_color(cidx, raw_order, child_map, resolved_means, visiting);
+        }
+    }
+
+    let node = &raw_order[node_idx];
+    let x0 = node.bbox[0];
+    let y0 = node.bbox[1];
+    let sx = PREFILTER_CELL_RES as f64 / node.xstep.max(1e-12);
+    let sy = PREFILTER_CELL_RES as f64 / node.ystep.max(1e-12);
+
+    // Canonical cell surface initialized to opaque white (matches page backdrop for uncovered cell regions)
+    let mut cell = Surface::new_opaque_white_with_buf(
+        PREFILTER_CELL_RES,
+        PREFILTER_CELL_RES,
+        Vec::new(),
+    );
+
+    let mut scaled_subs: Vec<Subpath> = Vec::new();
+    for layer in &node.layers {
+        let rgb = match layer.paint_child_obj {
+            Some(cid_obj) => child_map
+                .get(&cid_obj)
+                .and_then(|&cidx| resolved_means[cidx])
+                .unwrap_or([1.0, 1.0, 1.0]),
+            None => layer.paint_solid,
+        };
+
+        match &layer.geom {
+            LayerGeom::Rect(r) => {
+                // Exact analytical fractional-pixel rectangle fill onto the canonical cell grid
+                let fx0 = ((r[0] - x0) * sx).clamp(0.0, PREFILTER_CELL_RES as f64);
+                let fx1 = ((r[2] - x0) * sx).clamp(0.0, PREFILTER_CELL_RES as f64);
+                let fy0 = ((r[1] - y0) * sy).clamp(0.0, PREFILTER_CELL_RES as f64);
+                let fy1 = ((r[3] - y0) * sy).clamp(0.0, PREFILTER_CELL_RES as f64);
+                if fx1 <= fx0 || fy1 <= fy0 {
+                    continue;
+                }
+                let ix0 = (fx0.floor() as usize).min(PREFILTER_CELL_RES);
+                let ix1 = (fx1.ceil() as usize).min(PREFILTER_CELL_RES);
+                let iy0 = (fy0.floor() as usize).min(PREFILTER_CELL_RES);
+                let iy1 = (fy1.ceil() as usize).min(PREFILTER_CELL_RES);
+                for py in iy0..iy1 {
+                    let wy = ((py + 1) as f64).min(fy1) - (py as f64).max(fy0);
+                    if wy <= 0.0 {
+                        continue;
+                    }
+                    let row = py * PREFILTER_CELL_RES;
+                    for px in ix0..ix1 {
+                        let wx = ((px + 1) as f64).min(fx1) - (px as f64).max(fx0);
+                        let cov = (wx * wy) as f32;
+                        if cov > 0.0 {
+                            cell.composite_pixel(
+                                row + px,
+                                rgb,
+                                cov,
+                                1.0,
+                                BlendMode::Normal,
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+            LayerGeom::General { subpaths, rule, .. } => {
+                scaled_subs.clear();
+                for sp in subpaths {
+                    let pts: Vec<(f64, f64)> = sp
+                        .pts
+                        .iter()
+                        .map(|&(px, py)| ((px - x0) * sx, (py - y0) * sy))
+                        .collect();
+                    scaled_subs.push(Subpath {
+                        pts,
+                        closed: sp.closed,
+                    });
+                }
+                if let Some(cov_mask) = rasterize_subpaths(
+                    &scaled_subs,
+                    PREFILTER_CELL_RES,
+                    PREFILTER_CELL_RES,
+                    [0, 0, PREFILTER_CELL_RES, PREFILTER_CELL_RES],
+                    *rule,
+                ) {
+                    let bw = cov_mask.x1 - cov_mask.x0;
+                    for py in cov_mask.y0..cov_mask.y1 {
+                        let srow = py * PREFILTER_CELL_RES;
+                        let mrow = (py - cov_mask.y0) * bw;
+                        for px in cov_mask.x0..cov_mask.x1 {
+                            let cov = cov_mask.cov[mrow + (px - cov_mask.x0)];
+                            if cov > 0.0 {
+                                cell.composite_pixel(
+                                    srow + px,
+                                    rgb,
+                                    cov,
+                                    1.0,
+                                    BlendMode::Normal,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sum = [0.0f64; 3];
+    for p in &cell.pixels {
+        sum[0] += p[0] as f64;
+        sum[1] += p[1] as f64;
+        sum[2] += p[2] as f64;
+    }
+    let inv_n = 1.0 / (PREFILTER_CELL_RES * PREFILTER_CELL_RES) as f64;
+    let avg = [
+        (sum[0] * inv_n) as f32,
+        (sum[1] * inv_n) as f32,
+        (sum[2] * inv_n) as f32,
+    ];
+    visiting[node_idx] = false;
+    resolved_means[node_idx] = Some(avg);
+    avg
+}
+
+/// Evaluate a single sample point `(u, v)` in root pattern space by descending the pattern pyramid
+/// iteratively until hitting a solid fill or reaching the subpixel prefiltered mip level.
+#[inline]
+fn eval_pattern_point(
+    nodes: &[PatternNode],
+    root_idx: usize,
+    root_scale: f64,
+    mut u: f64,
+    mut v: f64,
+) -> [f32; 3] {
+    let mut cur_idx = root_idx;
+    let mut scale = root_scale;
+
+    for _depth in 0..96 {
+        let node = &nodes[cur_idx];
+        let min_cell_px = scale * node.xstep.min(node.ystep);
+        if min_cell_px <= 1.25 {
+            return node.prefiltered_rgb;
+        }
+
+        // Map `(u, v)` modulo `(xstep, ystep)` anchored at `bbox[0], bbox[1]`
+        let lx = node.bbox[0] + (u - node.bbox[0]).rem_euclid(node.xstep);
+        let ly = node.bbox[1] + (v - node.bbox[1]).rem_euclid(node.ystep);
+
+        if lx > node.bbox[2] || ly > node.bbox[3] {
+            return [1.0, 1.0, 1.0];
+        }
+
+        let mut hit_paint = None;
+        for layer in &node.layers_top_first {
+            if layer.geom.contains(lx, ly) {
+                hit_paint = Some(layer.paint);
+                break;
+            }
+        }
+
+        match hit_paint {
+            Some(LayerPaint::Solid(rgb)) => return rgb,
+            Some(LayerPaint::Nested(child_idx)) => {
+                let child = &nodes[child_idx];
+                let (cu, cv) = child.inv_matrix.transform(lx, ly);
+                u = cu;
+                v = cv;
+                scale *= child.matrix_scale;
+                cur_idx = child_idx;
+            }
+            None => return [1.0, 1.0, 1.0],
+        }
+    }
+
+    nodes[cur_idx].prefiltered_rgb
+}
+
+fn render_pattern_pyramid(
     interp: &mut Interpreter<'_>,
     root_obj_num: u32,
     root_dev_mat: Matrix,
     mask: &CoverageMask,
     opacity: f32,
 ) -> bool {
-    let mut dag: HashMap<u32, HierPattern> = HashMap::new();
-    let mut visiting = std::collections::HashSet::new();
-    if !build_hier_dag(interp.doc, root_obj_num, &mut dag, &mut visiting) {
-        return false;
-    }
-
-    // Compute exact bottom-up area-weighted mean color of every pattern in the DAG
-    let mut mean_cache: HashMap<u32, [f32; 3]> = HashMap::new();
-    let mut stack_guard = std::collections::HashSet::new();
-    compute_hier_mean(root_obj_num, &dag, &mut mean_cache, &mut stack_guard);
-    for (id, mean) in &mean_cache {
-        if let Some(p) = dag.get_mut(id) {
-            p.mean_rgb = *mean;
-        }
-    }
-
-    // Flatten DAG into dense `Vec<FlatPattern>` with pre-inverted matrices (ZERO HashMap lookups in inner loop!)
-    let mut id_to_idx: HashMap<u32, usize> = HashMap::new();
-    let mut flat: Vec<FlatPattern> = Vec::with_capacity(dag.len());
-    for (&id, _) in &dag {
-        let idx = flat.len();
-        id_to_idx.insert(id, idx);
-        flat.push(FlatPattern {
-            bbox: [0.0; 4],
-            xstep: 1.0,
-            ystep: 1.0,
-            inv_xstep: 1.0,
-            inv_ystep: 1.0,
-            inv_matrix: Matrix::IDENTITY,
-            scale: 1.0,
-            ops: Vec::new(),
-            mean_rgb: [1.0; 3],
-        });
-    }
-    for (&id, hp) in &dag {
-        let idx = id_to_idx[&id];
-        let inv_m = hp.matrix.invert().unwrap_or(Matrix::IDENTITY);
-        let [a, b, c, d, _, _] = hp.matrix.0;
-        let scale = 0.5 * (a.hypot(b) + c.hypot(d));
-        let fops: Vec<FlatOp> = hp
-            .ops
-            .iter()
-            .rev()
-            .map(|op| FlatOp {
-                rect: op.rect,
-                paint: match op.paint {
-                    HierPaint::Solid(rgb) => FlatPaint::Solid(rgb),
-                    HierPaint::SubPattern(cid) => FlatPaint::Child(id_to_idx[&cid]),
-                },
-            })
-            .collect();
-        flat[idx] = FlatPattern {
-            bbox: hp.bbox,
-            xstep: hp.xstep,
-            ystep: hp.ystep,
-            inv_xstep: 1.0 / hp.xstep,
-            inv_ystep: 1.0 / hp.ystep,
-            inv_matrix: inv_m,
-            scale,
-            ops: fops,
-            mean_rgb: hp.mean_rgb,
-        };
-    }
-
-    let root_idx = id_to_idx[&root_obj_num];
     let Some(root_inv) = root_dev_mat.invert() else {
         return false;
     };
-    let [ra, rb, rc, rd, _, _] = root_dev_mat.0;
-    let root_scale = 0.5 * (ra.hypot(rb) + rc.hypot(rd));
 
-    // Evaluate every covered pixel in parallel across all CPU cores with 4×4 supersampling!
+    // 1. Discover and parse the full pattern DAG starting from `root_obj_num`
+    let mut obj_to_idx: HashMap<u32, usize> = HashMap::new();
+    let mut raw_nodes: Vec<RawPatternNode> = Vec::new();
+    let mut active: HashSet<u32> = HashSet::new();
+    if !collect_pattern_dag(
+        interp.doc,
+        root_obj_num,
+        &mut obj_to_idx,
+        &mut raw_nodes,
+        &mut active,
+    ) {
+        return false;
+    }
+
+    // 2. Compute bottom-up analytical prefiltered cell colors across the DAG
+    let n_nodes = raw_nodes.len();
+    let mut means: Vec<Option<[f32; 3]>> = vec![None; n_nodes];
+    let mut visiting = vec![false; n_nodes];
+    let root_idx = obj_to_idx[&root_obj_num];
+    compute_prefiltered_cell_color(root_idx, &raw_nodes, &obj_to_idx, &mut means, &mut visiting);
+
+    // 3. Compile dense cache-friendly `Vec<PatternNode>` for lock-free parallel pixel evaluation
+    let mut nodes: Vec<PatternNode> = Vec::with_capacity(n_nodes);
+    for (idx, rn) in raw_nodes.into_iter().enumerate() {
+        let inv_m = rn.matrix.invert().unwrap_or(Matrix::IDENTITY);
+        let [a, b, c, d, _, _] = rn.matrix.0;
+        let mscale = 0.5 * (a.hypot(b) + c.hypot(d));
+        let layers_top_first = rn
+            .layers
+            .into_iter()
+            .rev()
+            .map(|rl| PatternLayer {
+                geom: rl.geom,
+                paint: match rl.paint_child_obj {
+                    Some(cid) => LayerPaint::Nested(obj_to_idx[&cid]),
+                    None => LayerPaint::Solid(rl.paint_solid),
+                },
+            })
+            .collect();
+        nodes.push(PatternNode {
+            bbox: rn.bbox,
+            xstep: rn.xstep,
+            ystep: rn.ystep,
+            matrix: rn.matrix,
+            inv_matrix: inv_m,
+            matrix_scale: mscale,
+            layers_top_first,
+            prefiltered_rgb: means[idx].unwrap_or([1.0, 1.0, 1.0]),
+        });
+    }
+
+    // 3b. Exact affine-matrix zoom descent: when a single pattern cell dwarfs the viewport
+    // (e.g. deep zoom 10^20 where transforming pixels to root space would suffer IEEE-754 f64
+    // catastrophic cancellation against non-zero BBox origins), peel off nested pattern levels
+    // by composing their affine matrices directly BEFORE pixel evaluation!
+    let mut active_idx = root_idx;
+    let mut active_dev_mat = root_dev_mat;
+    let mut active_inv = root_inv;
+    let [ra, rb, rc, rd, _, _] = active_dev_mat.0;
+    let mut active_scale = 0.5 * (ra.hypot(rb) + rc.hypot(rd));
+    for _ in 0..96 {
+        let node = &nodes[active_idx];
+        let min_cell_px = active_scale * node.xstep.min(node.ystep);
+        if min_cell_px < 1e4 {
+            break;
+        }
+        let corners_dev = [
+            (mask.x0 as f64, mask.y0 as f64),
+            (mask.x1 as f64, mask.y0 as f64),
+            (mask.x1 as f64, mask.y1 as f64),
+            (mask.x0 as f64, mask.y1 as f64),
+            (0.5 * (mask.x0 + mask.x1) as f64, 0.5 * (mask.y0 + mask.y1) as f64),
+        ];
+        // Determine cell index `(ix, iy)` of the viewport center
+        let (uc, vc) = active_inv.transform(corners_dev[4].0, corners_dev[4].1);
+        let ix = ((uc - node.bbox[0]) / node.xstep).floor();
+        let iy = ((vc - node.bbox[1]) / node.ystep).floor();
+        if !ix.is_finite() || !iy.is_finite() {
+            break;
+        }
+        let tx = ix * node.xstep;
+        let ty = iy * node.ystep;
+        // Confirm all 4 viewport corners + center fall inside the SAME cell and hit the SAME topmost Nested layer
+        let mut common_child: Option<usize> = None;
+        let mut all_same_nested = true;
+        for &(px, py) in &corners_dev {
+            let (u, v) = active_inv.transform(px, py);
+            let lx = u - tx;
+            let ly = v - ty;
+            if lx < node.bbox[0] || lx > node.bbox[2] || ly < node.bbox[1] || ly > node.bbox[3] {
+                all_same_nested = false;
+                break;
+            }
+            let mut hit = None;
+            for (li, layer) in node.layers_top_first.iter().enumerate() {
+                if layer.geom.contains(lx, ly) {
+                    hit = Some((li, layer.paint));
+                    break;
+                }
+            }
+            match hit {
+                Some((_, LayerPaint::Nested(cid))) => match common_child {
+                    None => common_child = Some(cid),
+                    Some(prev) if prev == cid => {}
+                    _ => {
+                        all_same_nested = false;
+                        break;
+                    }
+                },
+                _ => {
+                    all_same_nested = false;
+                    break;
+                }
+            }
+        }
+        let Some(cid) = common_child else { break };
+        if !all_same_nested {
+            break;
+        }
+        // Exact geometric safety check: confirm no higher-priority layer's boundary comes within
+        // the viewport's tiny footprint radius around `(lc_x, lc_y)` (handles hollow stroked borders!).
+        let lc_x = uc - tx;
+        let lc_y = vc - ty;
+        let mut max_r2 = 0.0f64;
+        for &(px, py) in &corners_dev[..4] {
+            let (u, v) = active_inv.transform(px, py);
+            let dx = (u - tx) - lc_x;
+            let dy = (v - ty) - lc_y;
+            max_r2 = max_r2.max(dx * dx + dy * dy);
+        }
+        // Small safety pad around viewport circumcircle
+        let safe_r2 = (max_r2.sqrt() * 1.05 + 1e-12).powi(2);
+
+        #[inline]
+        fn seg_dist2(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+            let abx = bx - ax;
+            let aby = by - ay;
+            let len2 = abx * abx + aby * aby;
+            let t = if len2 > 1e-24 {
+                (((px - ax) * abx + (py - ay) * aby) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let dx = px - (ax + t * abx);
+            let dy = py - (ay + t * aby);
+            dx * dx + dy * dy
+        }
+
+        let mut blocked_by_upper = false;
+        for layer in &node.layers_top_first {
+            if matches!(layer.paint, LayerPaint::Nested(id) if id == cid) {
+                break;
+            }
+            match &layer.geom {
+                LayerGeom::Rect(r) => {
+                    let dx = if lc_x < r[0] {
+                        r[0] - lc_x
+                    } else if lc_x > r[2] {
+                        lc_x - r[2]
+                    } else {
+                        0.0
+                    };
+                    let dy = if lc_y < r[1] {
+                        r[1] - lc_y
+                    } else if lc_y > r[3] {
+                        lc_y - r[3]
+                    } else {
+                        0.0
+                    };
+                    if dx * dx + dy * dy <= safe_r2 {
+                        blocked_by_upper = true;
+                        break;
+                    }
+                }
+                LayerGeom::General { bbox, subpaths, .. } => {
+                    let r_pad = safe_r2.sqrt();
+                    if lc_x + r_pad < bbox[0]
+                        || lc_x - r_pad > bbox[2]
+                        || lc_y + r_pad < bbox[1]
+                        || lc_y - r_pad > bbox[3]
+                    {
+                        continue;
+                    }
+                    // Already verified center is NOT inside `layer.geom`; check distance to every edge
+                    'edge_check: for sp in subpaths {
+                        let n = sp.pts.len();
+                        if n < 2 {
+                            continue;
+                        }
+                        let mut prev = sp.pts[n - 1];
+                        for &cur in &sp.pts {
+                            if seg_dist2(lc_x, lc_y, prev.0, prev.1, cur.0, cur.1) <= safe_r2 {
+                                blocked_by_upper = true;
+                                break 'edge_check;
+                            }
+                            prev = cur;
+                        }
+                    }
+                    if blocked_by_upper {
+                        break;
+                    }
+                }
+            }
+        }
+        if blocked_by_upper {
+            break;
+        }
+
+        let next_mat = active_dev_mat
+            .concat(Matrix([1.0, 0.0, 0.0, 1.0, tx, ty]))
+            .concat(nodes[cid].matrix);
+        let Some(next_inv) = next_mat.invert() else {
+            break;
+        };
+        active_idx = cid;
+        active_dev_mat = next_mat;
+        active_inv = next_inv;
+        let [na, nb, nc, nd, _, _] = active_dev_mat.0;
+        active_scale = 0.5 * (na.hypot(nb) + nc.hypot(nd));
+    }
+
+    let root_idx = active_idx;
+    let root_inv = active_inv;
+    let root_scale = active_scale;
+
+    // 4. Parallel adaptive supersampling across all covered screen pixels
     let bw = mask.x1 - mask.x0;
     let bh = mask.y1 - mask.y0;
     let n_threads = crate::pool::available_threads().min(bh.max(1));
     let rows_per = (bh + n_threads - 1) / n_threads;
 
     let mut colors = vec![[0.0f32; 3]; bw * bh];
-    let flat_ref = &flat;
+    let nodes_ref = &nodes;
 
     crate::pool::parallel_chunks_mut(&mut colors, rows_per * bw, |tid, chunk| {
         let row_start = tid * rows_per;
         let row_cnt = chunk.len() / bw;
-        {
-                // Adaptive Whitted 2×2 -> 8×8 supersampling:
-                // Fast-path 4 corner samples for uniform interior pixels (~90% of pixels!),
-                // and full 8×8 = 64 samples on boundary pixels for crisp <0.5 diff!
-                const SS: usize = 8;
-                const INV_SS2: f32 = 1.0 / (SS * SS) as f32;
-                let eps = 1e-4f32;
-                for dr in 0..row_cnt {
-                    let py = mask.y0 + row_start + dr;
-                    let mrow = (row_start + dr) * bw;
-                    for dc in 0..bw {
-                        if mask.cov[mrow + dc] <= 0.0 {
-                            continue;
-                        }
-                        let px = mask.x0 + dc;
-                        let fx0 = px as f64 + 0.0625;
-                        let fx1 = px as f64 + 0.9375;
-                        let fy0 = py as f64 + 0.0625;
-                        let fy1 = py as f64 + 0.9375;
-                        let (u00, v00) = root_inv.transform(fx0, fy0);
-                        let c00 = sample_flat(flat_ref, root_idx, root_scale, u00, v00, 0);
-                        let (u10, v10) = root_inv.transform(fx1, fy0);
-                        let c10 = sample_flat(flat_ref, root_idx, root_scale, u10, v10, 0);
-                        let (u01, v01) = root_inv.transform(fx0, fy1);
-                        let c01 = sample_flat(flat_ref, root_idx, root_scale, u01, v01, 0);
-                        let (u11, v11) = root_inv.transform(fx1, fy1);
-                        let c11 = sample_flat(flat_ref, root_idx, root_scale, u11, v11, 0);
-                        let (um, vm) = root_inv.transform(px as f64 + 0.5, py as f64 + 0.5);
-                        let cm = sample_flat(flat_ref, root_idx, root_scale, um, vm, 0);
+        const SS: usize = 6;
+        const INV_SS2: f32 = 1.0 / (SS * SS) as f32;
+        const EPS: f32 = 1e-4;
 
-                        let same = |a: [f32; 3], b: [f32; 3]| {
-                            (a[0] - b[0]).abs() < eps
-                                && (a[1] - b[1]).abs() < eps
-                                && (a[2] - b[2]).abs() < eps
-                        };
-                        if same(c00, c10) && same(c00, c01) && same(c00, c11) && same(c00, cm) {
-                            chunk[dr * bw + dc] = cm;
-                            continue;
-                        }
-
-                        let mut acc = [0.0f32; 3];
-                        for sy in 0..SS {
-                            let fy = py as f64 + (sy as f64 + 0.5) / SS as f64;
-                            for sx in 0..SS {
-                                let fx = px as f64 + (sx as f64 + 0.5) / SS as f64;
-                                let (ux, uy) = root_inv.transform(fx, fy);
-                                let c = sample_flat(flat_ref, root_idx, root_scale, ux, uy, 0);
-                                acc[0] += c[0];
-                                acc[1] += c[1];
-                                acc[2] += c[2];
-                            }
-                        }
-                        chunk[dr * bw + dc] = [acc[0] * INV_SS2, acc[1] * INV_SS2, acc[2] * INV_SS2];
-                    }
+        for dr in 0..row_cnt {
+            let py = mask.y0 + row_start + dr;
+            let mrow = (row_start + dr) * bw;
+            for dc in 0..bw {
+                if mask.cov[mrow + dc] <= 0.0 {
+                    continue;
                 }
+                let px = mask.x0 + dc;
+                let fx0 = px as f64 + 0.083333333;
+                let fx1 = px as f64 + 0.916666667;
+                let fy0 = py as f64 + 0.083333333;
+                let fy1 = py as f64 + 0.916666667;
+
+                let (u00, v00) = root_inv.transform(fx0, fy0);
+                let c00 = eval_pattern_point(nodes_ref, root_idx, root_scale, u00, v00);
+                let (u10, v10) = root_inv.transform(fx1, fy0);
+                let c10 = eval_pattern_point(nodes_ref, root_idx, root_scale, u10, v10);
+                let (u01, v01) = root_inv.transform(fx0, fy1);
+                let c01 = eval_pattern_point(nodes_ref, root_idx, root_scale, u01, v01);
+                let (u11, v11) = root_inv.transform(fx1, fy1);
+                let c11 = eval_pattern_point(nodes_ref, root_idx, root_scale, u11, v11);
+                let (um, vm) = root_inv.transform(px as f64 + 0.5, py as f64 + 0.5);
+                let cm = eval_pattern_point(nodes_ref, root_idx, root_scale, um, vm);
+
+                let close = |a: [f32; 3], b: [f32; 3]| {
+                    (a[0] - b[0]).abs() < EPS
+                        && (a[1] - b[1]).abs() < EPS
+                        && (a[2] - b[2]).abs() < EPS
+                };
+
+                if close(c00, cm) && close(c10, cm) && close(c01, cm) && close(c11, cm) {
+                    chunk[dr * bw + dc] = cm;
+                } else {
+                    let mut acc = [0.0f32; 3];
+                    for sy in 0..SS {
+                        let y = py as f64 + (sy as f64 + 0.5) / SS as f64;
+                        for sx in 0..SS {
+                            let x = px as f64 + (sx as f64 + 0.5) / SS as f64;
+                            let (u, v) = root_inv.transform(x, y);
+                            let c = eval_pattern_point(nodes_ref, root_idx, root_scale, u, v);
+                            acc[0] += c[0];
+                            acc[1] += c[1];
+                            acc[2] += c[2];
+                        }
+                    }
+                    chunk[dr * bw + dc] = [
+                        acc[0] * INV_SS2,
+                        acc[1] * INV_SS2,
+                        acc[2] * INV_SS2,
+                    ];
+                }
+            }
         }
     });
 
+    // 5. Composite onto destination surface
     let w = interp.surface.width;
     let clip_ref = interp.state.clip.clone();
     let smask_ref = interp.state.soft_mask.clone();
@@ -456,158 +906,17 @@ fn try_paint_hierarchical_pattern(
     true
 }
 
-#[derive(Clone, Copy)]
-enum FlatPaint {
-    Solid([f32; 3]),
-    Child(usize),
-}
-
-#[derive(Clone, Copy)]
-struct FlatOp {
-    rect: [f64; 4],
-    paint: FlatPaint,
-}
-
-struct FlatPattern {
-    bbox: [f64; 4],
-    xstep: f64,
-    ystep: f64,
-    inv_xstep: f64,
-    inv_ystep: f64,
-    inv_matrix: Matrix,
-    scale: f64,
-    ops: Vec<FlatOp>,
-    mean_rgb: [f32; 3],
-}
-
-#[inline(always)]
-fn sample_flat(
-    flat: &[FlatPattern],
-    mut idx: usize,
-    mut dev_scale: f64,
-    mut ux: f64,
-    mut uy: f64,
-    mut depth: usize,
-) -> [f32; 3] {
-    loop {
-        let pat = &flat[idx];
-        // Cutoff at 0.35 px: matches 8×8 Nyquist and returns exact analytical area-weighted mean!
-        if depth >= 64 || (dev_scale * pat.xstep < 0.35 && dev_scale * pat.ystep < 0.35) {
-            return pat.mean_rgb;
-        }
-        let cell_ix = ((ux - pat.bbox[0]) * pat.inv_xstep).floor();
-        let cell_iy = ((uy - pat.bbox[1]) * pat.inv_ystep).floor();
-        let lx = ux - cell_ix * pat.xstep;
-        let ly = uy - cell_iy * pat.ystep;
-
-        let mut hit = None;
-        for op in &pat.ops {
-            let r = op.rect;
-            if lx >= r[0] && lx <= r[2] && ly >= r[1] && ly <= r[3] {
-                hit = Some(op.paint);
-                break;
-            }
-        }
-        match hit {
-            Some(FlatPaint::Solid(rgb)) => return rgb,
-            Some(FlatPaint::Child(cidx)) => {
-                let child = &flat[cidx];
-                let (nx, ny) = child.inv_matrix.transform(lx, ly);
-                idx = cidx;
-                dev_scale *= child.scale;
-                ux = nx;
-                uy = ny;
-                depth += 1;
-            }
-            None => return [1.0, 1.0, 1.0],
-        }
-    }
-}
-
-/// Exact coordinate-compressed analytical area integration of a pattern cell `[bbox[0], bbox[0]+xstep] × [bbox[1], bbox[1]+ystep]`.
-fn compute_hier_mean(
-    pat_id: u32,
-    dag: &HashMap<u32, HierPattern>,
-    cache: &mut HashMap<u32, [f32; 3]>,
-    guard: &mut std::collections::HashSet<u32>,
-) -> [f32; 3] {
-    if let Some(&m) = cache.get(&pat_id) {
-        return m;
-    }
-    if !guard.insert(pat_id) {
-        return [1.0, 1.0, 1.0];
-    }
-    let Some(pat) = dag.get(&pat_id) else {
-        return [1.0, 1.0, 1.0];
-    };
-
-    // Recursively resolve child pattern means first
-    for op in &pat.ops {
-        if let HierPaint::SubPattern(cid) = op.paint {
-            compute_hier_mean(cid, dag, cache, guard);
-        }
-    }
-
-    let x_lo = pat.bbox[0];
-    let x_hi = pat.bbox[0] + pat.xstep;
-    let y_lo = pat.bbox[1];
-    let y_hi = pat.bbox[1] + pat.ystep;
-
-    let mut xs = vec![x_lo, x_hi];
-    let mut ys = vec![y_lo, y_hi];
-    for op in &pat.ops {
-        xs.push(op.rect[0].clamp(x_lo, x_hi));
-        xs.push(op.rect[2].clamp(x_lo, x_hi));
-        ys.push(op.rect[1].clamp(y_lo, y_hi));
-        ys.push(op.rect[3].clamp(y_lo, y_hi));
-    }
-    xs.sort_by(|a, b| a.total_cmp(b));
-    xs.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
-    ys.sort_by(|a, b| a.total_cmp(b));
-    ys.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
-
-    let total_area = (pat.xstep * pat.ystep).max(1e-12);
-    let mut sum = [0.0f64; 3];
-    for j in 0..ys.len().saturating_sub(1) {
-        let dy = ys[j + 1] - ys[j];
-        let cy = 0.5 * (ys[j] + ys[j + 1]);
-        for i in 0..xs.len().saturating_sub(1) {
-            let dx = xs[i + 1] - xs[i];
-            let cx = 0.5 * (xs[i] + xs[i + 1]);
-            let w = (dx * dy) / total_area;
-            let mut rgb = [1.0f32, 1.0, 1.0];
-            for op in pat.ops.iter().rev() {
-                let r = op.rect;
-                if cx >= r[0] && cx <= r[2] && cy >= r[1] && cy <= r[3] {
-                    rgb = match op.paint {
-                        HierPaint::Solid(c) => c,
-                        HierPaint::SubPattern(cid) => cache.get(&cid).copied().unwrap_or([1.0; 3]),
-                    };
-                    break;
-                }
-            }
-            sum[0] += w * rgb[0] as f64;
-            sum[1] += w * rgb[1] as f64;
-            sum[2] += w * rgb[2] as f64;
-        }
-    }
-
-    guard.remove(&pat_id);
-    let res = [sum[0] as f32, sum[1] as f32, sum[2] as f32];
-    cache.insert(pat_id, res);
-    res
-}
-
-fn build_hier_dag(
+fn collect_pattern_dag(
     doc: &Document,
     pat_obj_num: u32,
-    dag: &mut HashMap<u32, HierPattern>,
-    visiting: &mut std::collections::HashSet<u32>,
+    obj_to_idx: &mut HashMap<u32, usize>,
+    raw_nodes: &mut Vec<RawPatternNode>,
+    active: &mut HashSet<u32>,
 ) -> bool {
-    if dag.contains_key(&pat_obj_num) {
+    if obj_to_idx.contains_key(&pat_obj_num) {
         return true;
     }
-    if dag.len() >= 512 || !visiting.insert(pat_obj_num) {
+    if raw_nodes.len() >= 512 || !active.insert(pat_obj_num) {
         return false;
     }
     let Ok(pat_arc) = doc.get_object(pat_obj_num) else {
@@ -636,7 +945,6 @@ fn build_hier_dag(
     let bbox = read_pat_bbox(doc, &pat_arc, xstep, ystep);
     let matrix = read_pat_matrix(doc, &pat_arc);
 
-    // Map pattern resource names -> indirect object numbers
     let mut sub_pats: HashMap<Vec<u8>, u32> = HashMap::new();
     if let Some(res_raw) = dict_get(&st.dict, b"Resources") {
         if let Ok(res) = doc.resolve(res_raw) {
@@ -657,81 +965,185 @@ fn build_hier_dag(
     let Ok(body) = doc.decode_stream(st, 2 * 1024 * 1024) else {
         return false;
     };
-    let Some((ops, referenced_children)) = parse_hier_pattern_ops(&body, &sub_pats) else {
+    let cell_tol = (xstep.min(ystep) / 256.0).clamp(1e-4, 0.25);
+    let Some((layers, children)) = parse_pattern_cell(&body, &sub_pats, cell_tol) else {
         return false;
     };
 
-    dag.insert(
-        pat_obj_num,
-        HierPattern {
-            bbox,
-            xstep,
-            ystep,
-            matrix,
-            ops,
-            mean_rgb: [1.0, 1.0, 1.0],
-        },
-    );
+    let idx = raw_nodes.len();
+    obj_to_idx.insert(pat_obj_num, idx);
+    raw_nodes.push(RawPatternNode {
+        bbox,
+        xstep,
+        ystep,
+        matrix,
+        layers,
+        children: children.clone(),
+    });
 
-    for cid in referenced_children {
-        if !build_hier_dag(doc, cid, dag, visiting) {
+    for cid in children {
+        if !collect_pattern_dag(doc, cid, obj_to_idx, raw_nodes, active) {
             return false;
         }
     }
-    visiting.remove(&pat_obj_num);
+    active.remove(&pat_obj_num);
     true
 }
 
-/// Parse a simple rectangular/axis-aligned tiling pattern stream into `HierOp`s.
-/// Returns `None` if the pattern contains unsupported complex ops (falls back cleanly to general renderer!).
-fn parse_hier_pattern_ops(
+#[inline]
+fn subpaths_bbox(subpaths: &[Subpath]) -> Option<[f64; 4]> {
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    let mut any = false;
+    for sp in subpaths {
+        for &(x, y) in &sp.pts {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+            any = true;
+        }
+    }
+    if any {
+        Some([x0, y0, x1, y1])
+    } else {
+        None
+    }
+}
+
+/// Detect whether a flattened single-contour subpath is an axis-aligned rectangle (fast O(1) hit test).
+fn try_subpath_as_rect(sp: &Subpath) -> Option<[f64; 4]> {
+    let pts = if sp.pts.len() == 5
+        && (sp.pts[0].0 - sp.pts[4].0).abs() < 1e-6
+        && (sp.pts[0].1 - sp.pts[4].1).abs() < 1e-6
+    {
+        &sp.pts[..4]
+    } else if sp.pts.len() == 4 {
+        &sp.pts[..4]
+    } else {
+        return None;
+    };
+    let min_x = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+    let max_x = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+    let min_y = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+    let max_y = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+    for &(x, y) in pts {
+        if ((x - min_x).abs() > 1e-5 && (x - max_x).abs() > 1e-5)
+            || ((y - min_y).abs() > 1e-5 && (y - max_y).abs() > 1e-5)
+        {
+            return None;
+        }
+    }
+    Some([min_x, min_y, max_x, max_y])
+}
+
+#[inline]
+fn cmyk_to_rgb(c: f64, m: f64, y: f64, k: f64) -> [f32; 3] {
+    [
+        (1.0 - (c + k).min(1.0)).clamp(0.0, 1.0) as f32,
+        (1.0 - (m + k).min(1.0)).clamp(0.0, 1.0) as f32,
+        (1.0 - (y + k).min(1.0)).clamp(0.0, 1.0) as f32,
+    ]
+}
+
+/// Parse an arbitrary PDF PatternType 1 content stream (rects, polygons, cubic Bézier curves `c`/`v`/`y`,
+/// fills, strokes, `cm` transforms, and nested sub-patterns) into general `RawLayer`s.
+fn parse_pattern_cell(
     body: &[u8],
     sub_pats: &HashMap<Vec<u8>, u32>,
-) -> Option<(Vec<HierOp>, Vec<u32>)> {
-    let mut lex = Lexer::new(body, 0);
-    let mut args: Vec<PdfObj> = Vec::with_capacity(16);
-    let mut ctm = Matrix::IDENTITY;
-    let mut ctm_stack: Vec<Matrix> = Vec::new();
-    let mut fill_rgb = [0.0f32; 3];
-    let mut stroke_rgb = [0.0f32; 3];
-    let mut fill_pat: Option<u32> = None;
-    let mut line_width = 1.0f64;
+    flat_tol: f64,
+) -> Option<(Vec<RawLayer>, Vec<u32>)> {
+    #[derive(Clone)]
+    struct CellState {
+        ctm: Matrix,
+        fill_rgb: [f32; 3],
+        stroke_rgb: [f32; 3],
+        fill_pat: Option<u32>,
+        stroke_pat: Option<u32>,
+        line_width: f64,
+        line_cap: u8,
+        line_join: u8,
+        miter_limit: f64,
+    }
 
-    let mut cur_rects: Vec<[f64; 4]> = Vec::new();
-    let mut cur_poly: Vec<(f64, f64)> = Vec::new();
-    let mut ops: Vec<HierOp> = Vec::new();
+    let mut st = CellState {
+        ctm: Matrix::IDENTITY,
+        fill_rgb: [0.0; 3],
+        stroke_rgb: [0.0; 3],
+        fill_pat: None,
+        stroke_pat: None,
+        line_width: 1.0,
+        line_cap: 0,
+        line_join: 0,
+        miter_limit: 10.0,
+    };
+    let mut stack: Vec<CellState> = Vec::new();
+    let mut path = Path::default();
+    let mut cur_pt: Option<(f64, f64)> = None;
+    let mut layers: Vec<RawLayer> = Vec::new();
     let mut children: Vec<u32> = Vec::new();
 
-    let flush_poly_as_rect = |poly: &mut Vec<(f64, f64)>, rects: &mut Vec<[f64; 4]>| -> bool {
-        if poly.is_empty() {
-            return true;
+    let emit_fill = |path: &Path,
+                     st: &CellState,
+                     rule: FillRule,
+                     layers: &mut Vec<RawLayer>| {
+        if path.ops.is_empty() {
+            return;
         }
-        // Check if `poly` forms an axis-aligned rectangle (4 or 5 vertices)
-        let pts = if poly.len() == 5
-            && (poly[0].0 - poly[4].0).abs() < 1e-6
-            && (poly[0].1 - poly[4].1).abs() < 1e-6
-        {
-            &poly[..4]
-        } else if poly.len() == 4 {
-            &poly[..4]
-        } else {
-            return false;
-        };
-        let min_x = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
-        let max_x = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
-        let min_y = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-        let max_y = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
-        for &(x, y) in pts {
-            let on_x = (x - min_x).abs() < 1e-5 || (x - max_x).abs() < 1e-5;
-            let on_y = (y - min_y).abs() < 1e-5 || (y - max_y).abs() < 1e-5;
-            if !on_x || !on_y {
-                return false;
+        let subs = flatten_path(path, st.ctm, flat_tol);
+        if subs.is_empty() {
+            return;
+        }
+        if subs.len() == 1 {
+            if let Some(r) = try_subpath_as_rect(&subs[0]) {
+                layers.push(RawLayer {
+                    geom: LayerGeom::Rect(r),
+                    paint_solid: st.fill_rgb,
+                    paint_child_obj: st.fill_pat,
+                });
+                return;
             }
         }
-        rects.push([min_x, min_y, max_x, max_y]);
-        poly.clear();
-        true
+        if let Some(bbox) = subpaths_bbox(&subs) {
+            layers.push(RawLayer {
+                geom: LayerGeom::General {
+                    bbox,
+                    subpaths: subs,
+                    rule,
+                },
+                paint_solid: st.fill_rgb,
+                paint_child_obj: st.fill_pat,
+            });
+        }
     };
+
+    let emit_stroke = |path: &Path, st: &CellState, layers: &mut Vec<RawLayer>| {
+        if path.ops.is_empty() {
+            return;
+        }
+        let subs = flatten_path(path, st.ctm, flat_tol);
+        if subs.is_empty() {
+            return;
+        }
+        let lw = (st.line_width * st.ctm.avg_scale()).max(1e-6);
+        let stroked = stroke_to_polygons(&subs, lw, st.line_cap, st.line_join, st.miter_limit);
+        if let Some(bbox) = subpaths_bbox(&stroked) {
+            layers.push(RawLayer {
+                geom: LayerGeom::General {
+                    bbox,
+                    subpaths: stroked,
+                    rule: FillRule::NonZero,
+                },
+                paint_solid: st.stroke_rgb,
+                paint_child_obj: st.stroke_pat,
+            });
+        }
+    };
+
+    let mut lex = Lexer::new(body, 0);
+    let mut args: Vec<PdfObj> = Vec::with_capacity(16);
 
     while !lex.is_eof() {
         lex.skip_ws_and_comments();
@@ -755,10 +1167,10 @@ fn parse_hier_pattern_ops(
                     continue;
                 }
                 match word {
-                    b"q" => ctm_stack.push(ctm),
+                    b"q" => stack.push(st.clone()),
                     b"Q" => {
-                        if let Some(m) = ctm_stack.pop() {
-                            ctm = m;
+                        if let Some(prev) = stack.pop() {
+                            st = prev;
                         }
                     }
                     b"cm" if args.len() >= 6 => {
@@ -770,136 +1182,217 @@ fn parse_hier_pattern_ops(
                             args[4].as_f64()?,
                             args[5].as_f64()?,
                         ]);
-                        ctm = ctm.concat(m);
+                        st.ctm = st.ctm.concat(m);
                     }
-                    b"w" if !args.is_empty() => line_width = args[0].as_f64().unwrap_or(1.0),
+                    b"w" if !args.is_empty() => st.line_width = args[0].as_f64().unwrap_or(1.0),
+                    b"J" if !args.is_empty() => {
+                        st.line_cap = args[0].as_i64().unwrap_or(0).clamp(0, 2) as u8;
+                    }
+                    b"j" if !args.is_empty() => {
+                        st.line_join = args[0].as_i64().unwrap_or(0).clamp(0, 2) as u8;
+                    }
+                    b"M" if !args.is_empty() => {
+                        st.miter_limit = args[0].as_f64().unwrap_or(10.0).max(1.0);
+                    }
                     b"rg" if args.len() >= 3 => {
-                        fill_rgb = [
+                        st.fill_rgb = [
                             args[0].as_f64()? as f32,
                             args[1].as_f64()? as f32,
                             args[2].as_f64()? as f32,
                         ];
-                        fill_pat = None;
+                        st.fill_pat = None;
                     }
                     b"RG" if args.len() >= 3 => {
-                        stroke_rgb = [
+                        st.stroke_rgb = [
                             args[0].as_f64()? as f32,
                             args[1].as_f64()? as f32,
                             args[2].as_f64()? as f32,
                         ];
+                        st.stroke_pat = None;
                     }
                     b"g" if !args.is_empty() => {
                         let v = args[0].as_f64()? as f32;
-                        fill_rgb = [v, v, v];
-                        fill_pat = None;
+                        st.fill_rgb = [v, v, v];
+                        st.fill_pat = None;
                     }
                     b"G" if !args.is_empty() => {
                         let v = args[0].as_f64()? as f32;
-                        stroke_rgb = [v, v, v];
+                        st.stroke_rgb = [v, v, v];
+                        st.stroke_pat = None;
                     }
-                    b"cs" | b"CS" | b"ri" | b"gs" | b"BMC" | b"BDC" | b"EMC" | b"J" | b"j" | b"M" => {}
+                    b"k" if args.len() >= 4 => {
+                        st.fill_rgb = cmyk_to_rgb(
+                            args[0].as_f64()?,
+                            args[1].as_f64()?,
+                            args[2].as_f64()?,
+                            args[3].as_f64()?,
+                        );
+                        st.fill_pat = None;
+                    }
+                    b"K" if args.len() >= 4 => {
+                        st.stroke_rgb = cmyk_to_rgb(
+                            args[0].as_f64()?,
+                            args[1].as_f64()?,
+                            args[2].as_f64()?,
+                            args[3].as_f64()?,
+                        );
+                        st.stroke_pat = None;
+                    }
+                    b"cs" | b"CS" | b"ri" | b"gs" | b"i" | b"BMC" | b"BDC" | b"EMC" | b"MP"
+                    | b"DP" => {}
                     b"sc" | b"scn" => {
                         if let Some(name) = args.last().and_then(|o| o.as_name()) {
                             let cid = *sub_pats.get(name)?;
-                            fill_pat = Some(cid);
+                            st.fill_pat = Some(cid);
                             if !children.contains(&cid) {
                                 children.push(cid);
                             }
+                        } else if args.len() >= 4 {
+                            st.fill_rgb = cmyk_to_rgb(
+                                args[0].as_f64()?,
+                                args[1].as_f64()?,
+                                args[2].as_f64()?,
+                                args[3].as_f64()?,
+                            );
+                            st.fill_pat = None;
                         } else if args.len() >= 3 {
-                            fill_rgb = [
+                            st.fill_rgb = [
                                 args[0].as_f64()? as f32,
                                 args[1].as_f64()? as f32,
                                 args[2].as_f64()? as f32,
                             ];
-                            fill_pat = None;
+                            st.fill_pat = None;
                         } else if args.len() == 1 {
                             let v = args[0].as_f64()? as f32;
-                            fill_rgb = [v, v, v];
-                            fill_pat = None;
+                            st.fill_rgb = [v, v, v];
+                            st.fill_pat = None;
                         }
                     }
                     b"SC" | b"SCN" => {
-                        if args.len() >= 3 && args.last().and_then(|o| o.as_name()).is_none() {
-                            stroke_rgb = [
+                        if let Some(name) = args.last().and_then(|o| o.as_name()) {
+                            let cid = *sub_pats.get(name)?;
+                            st.stroke_pat = Some(cid);
+                            if !children.contains(&cid) {
+                                children.push(cid);
+                            }
+                        } else if args.len() >= 4 {
+                            st.stroke_rgb = cmyk_to_rgb(
+                                args[0].as_f64()?,
+                                args[1].as_f64()?,
+                                args[2].as_f64()?,
+                                args[3].as_f64()?,
+                            );
+                            st.stroke_pat = None;
+                        } else if args.len() >= 3 {
+                            st.stroke_rgb = [
                                 args[0].as_f64()? as f32,
                                 args[1].as_f64()? as f32,
                                 args[2].as_f64()? as f32,
                             ];
+                            st.stroke_pat = None;
+                        } else if args.len() == 1 {
+                            let v = args[0].as_f64()? as f32;
+                            st.stroke_rgb = [v, v, v];
+                            st.stroke_pat = None;
                         }
                     }
                     b"re" if args.len() >= 4 => {
-                        if !flush_poly_as_rect(&mut cur_poly, &mut cur_rects) {
-                            return None;
-                        }
                         let x = args[0].as_f64()?;
                         let y = args[1].as_f64()?;
                         let w = args[2].as_f64()?;
                         let h = args[3].as_f64()?;
-                        let p0 = ctm.transform(x, y);
-                        let p1 = ctm.transform(x + w, y + h);
-                        // Ensure CTM has no rotation/shear inside the cell itself
-                        if ctm.0[1].abs() > 1e-6 || ctm.0[2].abs() > 1e-6 {
-                            return None;
-                        }
-                        cur_rects.push([p0.0.min(p1.0), p0.1.min(p1.1), p0.0.max(p1.0), p0.1.max(p1.1)]);
+                        path.ops.push(PathOp::MoveTo(x, y));
+                        path.ops.push(PathOp::LineTo(x + w, y));
+                        path.ops.push(PathOp::LineTo(x + w, y + h));
+                        path.ops.push(PathOp::LineTo(x, y + h));
+                        path.ops.push(PathOp::Close);
+                        cur_pt = Some((x, y));
                     }
                     b"m" if args.len() >= 2 => {
-                        if !flush_poly_as_rect(&mut cur_poly, &mut cur_rects) {
-                            return None;
-                        }
-                        cur_poly.push(ctm.transform(args[0].as_f64()?, args[1].as_f64()?));
+                        let x = args[0].as_f64()?;
+                        let y = args[1].as_f64()?;
+                        path.ops.push(PathOp::MoveTo(x, y));
+                        cur_pt = Some((x, y));
                     }
                     b"l" if args.len() >= 2 => {
-                        cur_poly.push(ctm.transform(args[0].as_f64()?, args[1].as_f64()?));
+                        let x = args[0].as_f64()?;
+                        let y = args[1].as_f64()?;
+                        path.ops.push(PathOp::LineTo(x, y));
+                        cur_pt = Some((x, y));
+                    }
+                    b"c" if args.len() >= 6 => {
+                        let (x1, y1) = (args[0].as_f64()?, args[1].as_f64()?);
+                        let (x2, y2) = (args[2].as_f64()?, args[3].as_f64()?);
+                        let (x3, y3) = (args[4].as_f64()?, args[5].as_f64()?);
+                        path.ops.push(PathOp::CubicTo(x1, y1, x2, y2, x3, y3));
+                        cur_pt = Some((x3, y3));
+                    }
+                    b"v" if args.len() >= 4 => {
+                        let (cx, cy) = cur_pt.unwrap_or((0.0, 0.0));
+                        let (x2, y2) = (args[0].as_f64()?, args[1].as_f64()?);
+                        let (x3, y3) = (args[2].as_f64()?, args[3].as_f64()?);
+                        path.ops.push(PathOp::CubicTo(cx, cy, x2, y2, x3, y3));
+                        cur_pt = Some((x3, y3));
+                    }
+                    b"y" if args.len() >= 4 => {
+                        let (x1, y1) = (args[0].as_f64()?, args[1].as_f64()?);
+                        let (x3, y3) = (args[2].as_f64()?, args[3].as_f64()?);
+                        path.ops.push(PathOp::CubicTo(x1, y1, x3, y3, x3, y3));
+                        cur_pt = Some((x3, y3));
                     }
                     b"h" => {
-                        if !flush_poly_as_rect(&mut cur_poly, &mut cur_rects) {
-                            return None;
-                        }
+                        path.ops.push(PathOp::Close);
                     }
-                    b"f" | b"F" | b"f*" => {
-                        if !flush_poly_as_rect(&mut cur_poly, &mut cur_rects) {
-                            return None;
-                        }
-                        let paint = match fill_pat {
-                            Some(cid) => HierPaint::SubPattern(cid),
-                            None => HierPaint::Solid(fill_rgb),
-                        };
-                        for r in cur_rects.drain(..) {
-                            ops.push(HierOp {
-                                rect: r,
-                                paint: paint.clone(),
-                            });
-                        }
+                    b"f" | b"F" => {
+                        emit_fill(&path, &st, FillRule::NonZero, &mut layers);
+                        path.clear();
+                        cur_pt = None;
                     }
-                    b"S" | b"s" => {
-                        if !flush_poly_as_rect(&mut cur_poly, &mut cur_rects) {
-                            return None;
-                        }
-                        let hw = 0.5 * line_width * ctm.avg_scale();
-                        for r in cur_rects.drain(..) {
-                            // Expand stroked axis-aligned rectangle into 4 exact border strips!
-                            ops.push(HierOp {
-                                rect: [r[0] - hw, r[1] - hw, r[2] + hw, r[1] + hw],
-                                paint: HierPaint::Solid(stroke_rgb),
-                            });
-                            ops.push(HierOp {
-                                rect: [r[0] - hw, r[3] - hw, r[2] + hw, r[3] + hw],
-                                paint: HierPaint::Solid(stroke_rgb),
-                            });
-                            ops.push(HierOp {
-                                rect: [r[0] - hw, r[1] - hw, r[0] + hw, r[3] + hw],
-                                paint: HierPaint::Solid(stroke_rgb),
-                            });
-                            ops.push(HierOp {
-                                rect: [r[2] - hw, r[1] - hw, r[2] + hw, r[3] + hw],
-                                paint: HierPaint::Solid(stroke_rgb),
-                            });
-                        }
+                    b"f*" => {
+                        emit_fill(&path, &st, FillRule::EvenOdd, &mut layers);
+                        path.clear();
+                        cur_pt = None;
+                    }
+                    b"S" => {
+                        emit_stroke(&path, &st, &mut layers);
+                        path.clear();
+                        cur_pt = None;
+                    }
+                    b"s" => {
+                        path.ops.push(PathOp::Close);
+                        emit_stroke(&path, &st, &mut layers);
+                        path.clear();
+                        cur_pt = None;
+                    }
+                    b"B" => {
+                        emit_fill(&path, &st, FillRule::NonZero, &mut layers);
+                        emit_stroke(&path, &st, &mut layers);
+                        path.clear();
+                        cur_pt = None;
+                    }
+                    b"B*" => {
+                        emit_fill(&path, &st, FillRule::EvenOdd, &mut layers);
+                        emit_stroke(&path, &st, &mut layers);
+                        path.clear();
+                        cur_pt = None;
+                    }
+                    b"b" => {
+                        path.ops.push(PathOp::Close);
+                        emit_fill(&path, &st, FillRule::NonZero, &mut layers);
+                        emit_stroke(&path, &st, &mut layers);
+                        path.clear();
+                        cur_pt = None;
+                    }
+                    b"b*" => {
+                        path.ops.push(PathOp::Close);
+                        emit_fill(&path, &st, FillRule::EvenOdd, &mut layers);
+                        emit_stroke(&path, &st, &mut layers);
+                        path.clear();
+                        cur_pt = None;
                     }
                     b"n" => {
-                        cur_rects.clear();
-                        cur_poly.clear();
+                        path.clear();
+                        cur_pt = None;
                     }
                     _ => return None,
                 }
@@ -908,7 +1401,7 @@ fn parse_hier_pattern_ops(
         }
     }
 
-    Some((ops, children))
+    Some((layers, children))
 }
 
 fn read_pat_matrix(doc: &Document, pat_obj: &PdfObj) -> Matrix {
