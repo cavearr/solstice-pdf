@@ -325,12 +325,15 @@ fn rasterize_exact_union_parallel(
                 }
 
                 let mut active: Vec<Edge> = Vec::with_capacity(4096);
-                let mut col_buckets: Vec<Vec<u32>> = vec![Vec::new(); bw];
-                let mut col_delta: Vec<i32> = vec![0; bw];
+                // L1-cache-resident 16-bin-per-pixel horizontal subpixel delta histogram (32 KB for 1008 px!)
+                // 4 vertical × 16 horizontal = 64× subpixel area resolution with ZERO heap pushes & ZERO sorting!
+                const HSUB: usize = 16;
+                const HSUB_F64: f64 = HSUB as f64;
+                const INV_SUB_HSUB: f32 = INV_SUB / (HSUB as f32);
+                let nbins = bw * HSUB;
+                let mut sub_delta: Vec<i32> = vec![0; nbins];
                 let bx0_f = bx0 as f64;
                 let bx1_f = bx1 as f64;
-                const SCALE_FRAC: f64 = 16777215.0; // 24-bit subpixel X precision!
-                const INV_SCALE: f32 = 1.0 / 16777215.0;
 
                 for r in 0..band_h {
                     let py = band_y0 + r;
@@ -356,13 +359,9 @@ fn rasterize_exact_union_parallel(
                                 if x <= bx0_f {
                                     left_wind += e.dir as i32;
                                 } else if x < bx1_f {
-                                    let rel = x - bx0_f;
-                                    let col = (rel as usize).min(bw - 1);
-                                    let frac = (rel - col as f64).clamp(0.0, 1.0);
-                                    let q = (frac * SCALE_FRAC) as u32;
-                                    let packed = (q << 1) | if e.dir > 0 { 1 } else { 0 };
-                                    col_buckets[col].push(packed);
-                                    col_delta[col] += e.dir as i32;
+                                    let bin = (((x - bx0_f) * HSUB_F64) as usize).min(nbins - 1);
+                                    // Safety: `bin < nbins == sub_delta.len()`
+                                    sub_delta[bin] += e.dir as i32;
                                     any_hit = true;
                                 }
                             }
@@ -382,47 +381,40 @@ fn rasterize_exact_union_parallel(
                         }
 
                         let mut wind = left_wind;
-                        for col in 0..bw {
-                            let b = &mut col_buckets[col];
-                            if b.is_empty() {
-                                let inside = match rule {
-                                    FillRule::NonZero => wind != 0,
-                                    FillRule::EvenOdd => (wind & 1) != 0,
-                                };
-                                if inside {
-                                    out_row[col] += INV_SUB;
-                                }
-                            } else {
-                                if b.len() > 1 {
-                                    b.sort_unstable();
-                                }
-                                let mut local_w = wind;
-                                let mut prev_f = 0.0f32;
-                                let mut cov_col = 0.0f32;
-                                for &packed in b.iter() {
-                                    let xf = (packed >> 1) as f32 * INV_SCALE;
-                                    let dir = if (packed & 1) != 0 { 1 } else { -1 };
-                                    let inside = match rule {
-                                        FillRule::NonZero => local_w != 0,
-                                        FillRule::EvenOdd => (local_w & 1) != 0,
-                                    };
-                                    if inside && xf > prev_f {
-                                        cov_col += xf - prev_f;
+                        match rule {
+                            FillRule::NonZero => {
+                                for col in 0..bw {
+                                    let base = col * HSUB;
+                                    let mut cnt = 0u32;
+                                    for k in 0..HSUB {
+                                        let d = sub_delta[base + k];
+                                        if d != 0 {
+                                            wind += d;
+                                            sub_delta[base + k] = 0;
+                                        }
+                                        cnt += (wind != 0) as u32;
                                     }
-                                    local_w += dir;
-                                    prev_f = xf;
+                                    if cnt != 0 {
+                                        out_row[col] += (cnt as f32) * INV_SUB_HSUB;
+                                    }
                                 }
-                                let inside = match rule {
-                                    FillRule::NonZero => local_w != 0,
-                                    FillRule::EvenOdd => (local_w & 1) != 0,
-                                };
-                                if inside && prev_f < 1.0 {
-                                    cov_col += 1.0 - prev_f;
+                            }
+                            FillRule::EvenOdd => {
+                                for col in 0..bw {
+                                    let base = col * HSUB;
+                                    let mut cnt = 0u32;
+                                    for k in 0..HSUB {
+                                        let d = sub_delta[base + k];
+                                        if d != 0 {
+                                            wind += d;
+                                            sub_delta[base + k] = 0;
+                                        }
+                                        cnt += (wind & 1) as u32;
+                                    }
+                                    if cnt != 0 {
+                                        out_row[col] += (cnt as f32) * INV_SUB_HSUB;
+                                    }
                                 }
-                                out_row[col] += cov_col * INV_SUB;
-                                wind += col_delta[col];
-                                col_delta[col] = 0;
-                                b.clear();
                             }
                         }
                     }

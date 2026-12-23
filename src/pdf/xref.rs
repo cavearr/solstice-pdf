@@ -42,6 +42,11 @@ impl XRefTable {
     }
 
     #[inline]
+    pub fn dense_len(&self) -> usize {
+        self.dense.len()
+    }
+
+    #[inline]
     pub fn get(&self, obj_num: u32) -> XRefEntry {
         let idx = obj_num as usize;
         if idx < self.dense.len() {

@@ -182,14 +182,29 @@ mod imp {
             let pool = objc_autoreleasePoolPush();
             let res = (|| -> Result<Vec<[f32; 4]>> {
                 let src = ns_string(msl_source)?;
+                let mut opts: Id = std::ptr::null_mut();
+                if msl_source.contains("// SOLSTICE_PRECISE_FP") {
+                    let opt_cls = cls(b"MTLCompileOptions\0");
+                    if !opt_cls.is_null() {
+                        opts = msg0(opt_cls, sel(b"new\0"));
+                        if !opts.is_null() {
+                            let set_fm: extern "C" fn(Id, Sel, bool) =
+                                std::mem::transmute(objc_msgSend as *const c_void);
+                            set_fm(opts, sel(b"setFastMathEnabled:\0"), false);
+                        }
+                    }
+                }
                 let mut err: Id = std::ptr::null_mut();
                 let lib = msg3_lib(
                     ctx.device,
                     sel(b"newLibraryWithSource:options:error:\0"),
                     src,
-                    std::ptr::null_mut(),
+                    opts,
                     &mut err,
                 );
+                if !opts.is_null() {
+                    msg0_void(opts, sel(b"release\0"));
+                }
                 if lib.is_null() {
                     let msg = nserror_desc(err);
                     return Err(PdfError::Unsupported(format!("metal compile failed: {msg}")));

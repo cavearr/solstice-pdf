@@ -324,6 +324,9 @@ struct PatternNode {
     bbox: [f64; 4],
     xstep: f64,
     ystep: f64,
+    inv_xstep: f64,
+    inv_ystep: f64,
+    min_step: f64,
     matrix: Matrix,
     inv_matrix: Matrix,
     matrix_scale: f64,
@@ -514,6 +517,8 @@ fn compute_prefiltered_cell_color(
 
 /// Evaluate a single sample point `(u, v)` in root pattern space by descending the pattern pyramid
 /// iteratively until hitting a solid fill or reaching the subpixel prefiltered mip level.
+/// Also returns `fine = true` if traversal reached sub-4px nested cells (disabling 5-point
+/// adaptive early-exit so fine subpixel geometry is always properly supersampled).
 #[inline]
 fn eval_pattern_point(
     nodes: &[PatternNode],
@@ -521,23 +526,29 @@ fn eval_pattern_point(
     root_scale: f64,
     mut u: f64,
     mut v: f64,
-) -> [f32; 3] {
+) -> ([f32; 3], bool) {
     let mut cur_idx = root_idx;
     let mut scale = root_scale;
+    let mut fine = false;
 
     for _depth in 0..96 {
         let node = &nodes[cur_idx];
-        let min_cell_px = scale * node.xstep.min(node.ystep);
-        if min_cell_px <= 1.25 {
-            return node.prefiltered_rgb;
+        let min_cell_px = scale * node.min_step;
+        if min_cell_px < 4.0 {
+            fine = true;
+        }
+        if min_cell_px <= 0.25 {
+            return (node.prefiltered_rgb, true);
         }
 
-        // Map `(u, v)` modulo `(xstep, ystep)` anchored at `bbox[0], bbox[1]`
-        let lx = node.bbox[0] + (u - node.bbox[0]).rem_euclid(node.xstep);
-        let ly = node.bbox[1] + (v - node.bbox[1]).rem_euclid(node.ystep);
+        // Branchless hardware-accelerated modulo (`FRINTM`) anchored at `bbox[0], bbox[1]`
+        let tx = (u - node.bbox[0]) * node.inv_xstep;
+        let ty = (v - node.bbox[1]) * node.inv_ystep;
+        let lx = node.bbox[0] + (tx - tx.floor()) * node.xstep;
+        let ly = node.bbox[1] + (ty - ty.floor()) * node.ystep;
 
         if lx > node.bbox[2] || ly > node.bbox[3] {
-            return [1.0, 1.0, 1.0];
+            return ([1.0, 1.0, 1.0], fine);
         }
 
         let mut hit_paint = None;
@@ -549,7 +560,7 @@ fn eval_pattern_point(
         }
 
         match hit_paint {
-            Some(LayerPaint::Solid(rgb)) => return rgb,
+            Some(LayerPaint::Solid(rgb)) => return (rgb, fine),
             Some(LayerPaint::Nested(child_idx)) => {
                 let child = &nodes[child_idx];
                 let (cu, cv) = child.inv_matrix.transform(lx, ly);
@@ -558,11 +569,11 @@ fn eval_pattern_point(
                 scale *= child.matrix_scale;
                 cur_idx = child_idx;
             }
-            None => return [1.0, 1.0, 1.0],
+            None => return ([1.0, 1.0, 1.0], fine),
         }
     }
 
-    nodes[cur_idx].prefiltered_rgb
+    (nodes[cur_idx].prefiltered_rgb, true)
 }
 
 fn render_pattern_pyramid(
@@ -619,6 +630,9 @@ fn render_pattern_pyramid(
             bbox: rn.bbox,
             xstep: rn.xstep,
             ystep: rn.ystep,
+            inv_xstep: 1.0 / rn.xstep,
+            inv_ystep: 1.0 / rn.ystep,
+            min_step: rn.xstep.min(rn.ystep),
             matrix: rn.matrix,
             inv_matrix: inv_m,
             matrix_scale: mscale,
@@ -813,9 +827,12 @@ fn render_pattern_pyramid(
     crate::pool::parallel_chunks_mut(&mut colors, rows_per * bw, |tid, chunk| {
         let row_start = tid * rows_per;
         let row_cnt = chunk.len() / bw;
-        const SS: usize = 6;
-        const INV_SS2: f32 = 1.0 / (SS * SS) as f32;
+        const SS_COARSE: usize = 4;
+        const INV_SS_COARSE2: f32 = 1.0 / (SS_COARSE * SS_COARSE) as f32;
+        const SS_FINE: usize = 16;
+        const INV_SS_FINE2: f32 = 1.0 / (SS_FINE * SS_FINE) as f32;
         const EPS: f32 = 1e-4;
+        let [ia, ib, ic, id, _, _] = root_inv.0;
 
         for dr in 0..row_cnt {
             let py = mask.y0 + row_start + dr;
@@ -831,41 +848,62 @@ fn render_pattern_pyramid(
                 let fy1 = py as f64 + 0.916666667;
 
                 let (u00, v00) = root_inv.transform(fx0, fy0);
-                let c00 = eval_pattern_point(nodes_ref, root_idx, root_scale, u00, v00);
+                let (c00, f00) = eval_pattern_point(nodes_ref, root_idx, root_scale, u00, v00);
                 let (u10, v10) = root_inv.transform(fx1, fy0);
-                let c10 = eval_pattern_point(nodes_ref, root_idx, root_scale, u10, v10);
+                let (c10, f10) = eval_pattern_point(nodes_ref, root_idx, root_scale, u10, v10);
                 let (u01, v01) = root_inv.transform(fx0, fy1);
-                let c01 = eval_pattern_point(nodes_ref, root_idx, root_scale, u01, v01);
+                let (c01, f01) = eval_pattern_point(nodes_ref, root_idx, root_scale, u01, v01);
                 let (u11, v11) = root_inv.transform(fx1, fy1);
-                let c11 = eval_pattern_point(nodes_ref, root_idx, root_scale, u11, v11);
+                let (c11, f11) = eval_pattern_point(nodes_ref, root_idx, root_scale, u11, v11);
                 let (um, vm) = root_inv.transform(px as f64 + 0.5, py as f64 + 0.5);
-                let cm = eval_pattern_point(nodes_ref, root_idx, root_scale, um, vm);
+                let (cm, fm) = eval_pattern_point(nodes_ref, root_idx, root_scale, um, vm);
 
+                let any_fine = f00 || f10 || f01 || f11 || fm;
                 let close = |a: [f32; 3], b: [f32; 3]| {
                     (a[0] - b[0]).abs() < EPS
                         && (a[1] - b[1]).abs() < EPS
                         && (a[2] - b[2]).abs() < EPS
                 };
 
-                if close(c00, cm) && close(c10, cm) && close(c01, cm) && close(c11, cm) {
+                if !any_fine
+                    && close(c00, cm)
+                    && close(c10, cm)
+                    && close(c01, cm)
+                    && close(c11, cm)
+                {
                     chunk[dr * bw + dc] = cm;
                 } else {
+                    let (ss, inv_ss2) = if any_fine {
+                        (SS_FINE, INV_SS_FINE2)
+                    } else {
+                        (SS_COARSE, INV_SS_COARSE2)
+                    };
+                    let step = 1.0 / ss as f64;
+                    let du_x = ia * step;
+                    let dv_x = ib * step;
+                    let du_y = ic * step;
+                    let dv_y = id * step;
+                    let (mut row_u, mut row_v) =
+                        root_inv.transform(px as f64 + 0.5 * step, py as f64 + 0.5 * step);
                     let mut acc = [0.0f32; 3];
-                    for sy in 0..SS {
-                        let y = py as f64 + (sy as f64 + 0.5) / SS as f64;
-                        for sx in 0..SS {
-                            let x = px as f64 + (sx as f64 + 0.5) / SS as f64;
-                            let (u, v) = root_inv.transform(x, y);
-                            let c = eval_pattern_point(nodes_ref, root_idx, root_scale, u, v);
+                    for _ in 0..ss {
+                        let mut u = row_u;
+                        let mut v = row_v;
+                        for _ in 0..ss {
+                            let (c, _) = eval_pattern_point(nodes_ref, root_idx, root_scale, u, v);
                             acc[0] += c[0];
                             acc[1] += c[1];
                             acc[2] += c[2];
+                            u += du_x;
+                            v += dv_x;
                         }
+                        row_u += du_y;
+                        row_v += dv_y;
                     }
                     chunk[dr * bw + dc] = [
-                        acc[0] * INV_SS2,
-                        acc[1] * INV_SS2,
-                        acc[2] * INV_SS2,
+                        acc[0] * inv_ss2,
+                        acc[1] * inv_ss2,
+                        acc[2] * inv_ss2,
                     ];
                 }
             }

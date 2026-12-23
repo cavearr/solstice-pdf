@@ -2822,10 +2822,16 @@ impl<'a> Interpreter<'a> {
                     {
                         return;
                     }
-                    // Use resolution-bucketed 2×-supersampled cache when smaller than full page (nested fractal levels!)
+                    // Use geometrically bucketed cache when smaller than full page (nested fractal levels!)
+                    // Geometric buckets preserve 100% sibling cache hits while shrinking smoothly down the DAG.
                     if sw <= 600.0 && sh <= 600.0 {
-                        let rw = ((sw * 2.0).ceil() as usize).next_power_of_two().clamp(64, 1024);
-                        let rh = ((sh * 2.0).ceil() as usize).next_power_of_two().clamp(64, 1024);
+                        const BUCKETS: [usize; 14] = [8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768];
+                        let pick_bucket = |s: f64| -> usize {
+                            let target = (s * 1.35).ceil().max(8.0) as usize;
+                            BUCKETS.iter().copied().find(|&b| b >= target).unwrap_or(768)
+                        };
+                        let rw = pick_bucket(sw);
+                        let rh = pick_bucket(sh);
                         let key = (st.obj_num, rw, rh);
                         let cached = if let Some(hit) = self.cache.isolated_forms.get(&key) {
                             Arc::clone(hit)

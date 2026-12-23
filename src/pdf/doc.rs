@@ -611,7 +611,7 @@ impl Document {
         let mut remaining = target_idx;
 
         let mut cur_num = self.pages_ref.0;
-        let mut cur_obj = self.get_object(cur_num)?;
+        let cur_obj = self.get_object(cur_num)?;
 
         let mut inherited_media: Option<[f64; 4]> = None;
         let mut inherited_crop: Option<[f64; 4]> = None;
@@ -621,10 +621,97 @@ impl Document {
         let mut visited = HashSet::new();
         visited.insert(cur_num);
 
+        // Zero-allocation raw-byte page-tree fast descent for deep trees (`step >= 64`, e.g. `infinito`'s 1M-node chain!).
+        // Avoids allocating 1M heap `PdfObj`s & churning `obj_cache` while honoring inheritance, cycles, & arbitrary PDF syntax.
+        let mut fast_mode = false;
+        let mut objstm_snapshot: Option<HashMap<u32, Arc<ObjStmCache>>> = None;
+        let mut visited_bits: Vec<u64> = Vec::new();
+        let mut cur_loaded: Option<Arc<PdfObj>> = Some(cur_obj);
+
         for step in 0..MAX_PAGE_TREE_STEPS {
-            if step == 128 {
+            if step == 64 && self.security.is_none() {
                 self.preload_objstms_parallel();
+                objstm_snapshot = Some(self.objstm_cache.read().unwrap().clone());
+                visited_bits = vec![0u64; (self.xref.dense_len() + 63) / 64];
+                for &v in &visited {
+                    let u = v as usize;
+                    if u < visited_bits.len() * 64 {
+                        visited_bits[u >> 6] |= 1u64 << (u & 63);
+                    }
+                }
+                fast_mode = true;
             }
+
+            // Fast zero-alloc step when inside deep unencrypted page tree
+            if fast_mode && cur_loaded.is_none() {
+                if let Some(ref snap) = objstm_snapshot {
+                    if let Some(node) = self.fast_peek_pages_node(cur_num, snap) {
+                        if !node.is_page && !node.has_inherited && node.kids_len > 0 {
+                            let mut descended = false;
+                            for ki in 0..node.kids_len {
+                                let kid_num = node.kids[ki];
+                                // Fast bitset cycle check
+                                let ku = kid_num as usize;
+                                if ku < visited_bits.len() * 64 {
+                                    let mask = 1u64 << (ku & 63);
+                                    if (visited_bits[ku >> 6] & mask) != 0 {
+                                        return Err(PdfError::Syntax("cycle in page tree".into()));
+                                    }
+                                    visited_bits[ku >> 6] |= mask;
+                                } else if !visited.insert(kid_num) {
+                                    return Err(PdfError::Syntax("cycle in page tree".into()));
+                                }
+                                if let Some(knode) = self.fast_peek_pages_node(kid_num, snap) {
+                                    let kid_count = if knode.is_page {
+                                        1usize
+                                    } else {
+                                        knode.count.unwrap_or(0)
+                                    };
+                                    if remaining < kid_count {
+                                        cur_num = kid_num;
+                                        // If kid is a leaf or has inherited attrs, materialize it on next step
+                                        if knode.is_page || knode.has_inherited || knode.kids_len == 0 {
+                                            cur_loaded = Some(self.get_object(kid_num)?);
+                                        }
+                                        descended = true;
+                                        break;
+                                    } else {
+                                        remaining -= kid_count;
+                                    }
+                                } else {
+                                    // Fallback to full PdfObj for this kid
+                                    let kid_obj = self.get_object(kid_num)?;
+                                    let kid_type = kid_obj.dict_get(b"Type").and_then(|o| o.as_name());
+                                    let kid_count: usize = if kid_type == Some(b"Page") {
+                                        1
+                                    } else {
+                                        kid_obj
+                                            .dict_get(b"Count")
+                                            .and_then(|o| o.as_i64())
+                                            .unwrap_or(0)
+                                            .max(0) as usize
+                                    };
+                                    if remaining < kid_count {
+                                        cur_num = kid_num;
+                                        cur_loaded = Some(kid_obj);
+                                        descended = true;
+                                        break;
+                                    } else {
+                                        remaining -= kid_count;
+                                    }
+                                }
+                            }
+                            if descended {
+                                continue;
+                            }
+                            return Err(PdfError::Syntax("page not found in page tree".into()));
+                        }
+                    }
+                }
+                cur_loaded = Some(self.get_object(cur_num)?);
+            }
+
+            let cur_obj = cur_loaded.take().unwrap();
             if let Some(mb) = self.read_box(&cur_obj, b"MediaBox") {
                 inherited_media = Some(mb);
             }
@@ -695,7 +782,18 @@ impl Document {
                 let Some((kid_num, _)) = kid.as_ref() else {
                     continue;
                 };
-                if !visited.insert(kid_num) {
+                if fast_mode {
+                    let ku = kid_num as usize;
+                    if ku < visited_bits.len() * 64 {
+                        let mask = 1u64 << (ku & 63);
+                        if (visited_bits[ku >> 6] & mask) != 0 {
+                            return Err(PdfError::Syntax("cycle in page tree".into()));
+                        }
+                        visited_bits[ku >> 6] |= mask;
+                    } else if !visited.insert(kid_num) {
+                        return Err(PdfError::Syntax("cycle in page tree".into()));
+                    }
+                } else if !visited.insert(kid_num) {
                     return Err(PdfError::Syntax("cycle in page tree".into()));
                 }
                 let kid_obj = self.get_object(kid_num)?;
@@ -712,7 +810,11 @@ impl Document {
 
                 if remaining < kid_count {
                     cur_num = kid_num;
-                    cur_obj = kid_obj;
+                    cur_loaded = if fast_mode && kid_type != Some(b"Page") {
+                        None
+                    } else {
+                        Some(kid_obj)
+                    };
                     descended = true;
                     break;
                 } else {
@@ -882,6 +984,41 @@ impl Document {
         }
     }
 
+    fn fast_peek_pages_node(
+        &self,
+        obj_num: u32,
+        objstms: &HashMap<u32, Arc<ObjStmCache>>,
+    ) -> Option<FastPageNode> {
+        let slice: &[u8] = match self.xref.get(obj_num) {
+            XRefEntry::Compressed { objstm, index } => {
+                let stm = objstms.get(&objstm)?;
+                let idx = index as usize;
+                let off = if idx < stm.offsets.len() && stm.offsets[idx].0 == obj_num {
+                    stm.offsets[idx].1
+                } else {
+                    stm.offsets.iter().find(|&&(n, _)| n == obj_num)?.1
+                };
+                if off >= stm.data.len() {
+                    return None;
+                }
+                &stm.data[off..]
+            }
+            XRefEntry::InUse { offset, .. } => {
+                let data = self.backing.as_slice();
+                let off = offset as usize;
+                if off >= data.len() {
+                    return None;
+                }
+                // Advance past `N G obj`
+                let sub = &data[off..data.len().min(off + 1024)];
+                let p = sub.windows(3).position(|w| w == b"obj")?;
+                &data[off + p + 3..]
+            }
+            XRefEntry::Free => return None,
+        };
+        scan_pages_dict_raw(slice)
+    }
+
     pub fn resolve_f64(&self, obj: &PdfObj) -> Option<f64> {
         match obj {
             PdfObj::Ref(_, _) => self.resolve(obj).ok()?.as_f64(),
@@ -902,6 +1039,198 @@ impl Document {
         let y1 = self.resolve_f64(&arr[3])?;
         Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
     }
+}
+
+struct FastPageNode {
+    is_page: bool,
+    has_inherited: bool,
+    count: Option<usize>,
+    kids: [u32; 8],
+    kids_len: usize,
+}
+
+/// Ultra-fast zero-allocation scanner for `/Page` / `/Pages` dictionaries in deep page trees.
+/// Returns `None` on any unusual syntax (indirect `/Kids`, nested dicts, >8 kids, comments)
+/// so the caller cleanly falls back to the full `Lexer` / `PdfObj` parser.
+#[inline]
+fn scan_pages_dict_raw(data: &[u8]) -> Option<FastPageNode> {
+    let mut i = 0usize;
+    let len = data.len();
+    while i < len && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0x00) {
+        i += 1;
+    }
+    if i + 2 > len || data[i] != b'<' || data[i + 1] != b'<' {
+        return None;
+    }
+    i += 2;
+
+    let mut node = FastPageNode {
+        is_page: false,
+        has_inherited: false,
+        count: None,
+        kids: [0; 8],
+        kids_len: 0,
+    };
+    let mut saw_type = false;
+
+    while i < len {
+        while i < len && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0x00) {
+            i += 1;
+        }
+        if i + 1 < len && data[i] == b'>' && data[i + 1] == b'>' {
+            return if saw_type { Some(node) } else { None };
+        }
+        if data[i] != b'/' {
+            return None;
+        }
+        i += 1;
+        let ks = i;
+        while i < len && !matches!(data[i], b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0x00 | b'/' | b'<' | b'>' | b'[' | b']' | b'(' | b')' | b'%') {
+            i += 1;
+        }
+        let key = &data[ks..i];
+        while i < len && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0x00) {
+            i += 1;
+        }
+        if i >= len {
+            return None;
+        }
+        match key {
+            b"Type" => {
+                if data[i] != b'/' {
+                    return None;
+                }
+                i += 1;
+                let vs = i;
+                while i < len && !matches!(data[i], b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0x00 | b'/' | b'<' | b'>' | b'[' | b']' | b'(' | b')' | b'%') {
+                    i += 1;
+                }
+                let val = &data[vs..i];
+                if val == b"Page" {
+                    node.is_page = true;
+                    saw_type = true;
+                } else if val == b"Pages" {
+                    node.is_page = false;
+                    saw_type = true;
+                } else {
+                    return None;
+                }
+            }
+            b"Count" => {
+                let mut v = 0usize;
+                let mut any = false;
+                while i < len && data[i].is_ascii_digit() {
+                    v = v.saturating_mul(10).saturating_add((data[i] - b'0') as usize);
+                    i += 1;
+                    any = true;
+                }
+                if !any {
+                    return None;
+                }
+                node.count = Some(v);
+            }
+            b"Kids" => {
+                if data[i] != b'[' {
+                    return None;
+                }
+                i += 1;
+                loop {
+                    while i < len && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0x00) {
+                        i += 1;
+                    }
+                    if i >= len {
+                        return None;
+                    }
+                    if data[i] == b']' {
+                        i += 1;
+                        break;
+                    }
+                    // Parse `N G R`
+                    let mut n = 0u32;
+                    let mut any = false;
+                    while i < len && data[i].is_ascii_digit() {
+                        n = n.saturating_mul(10).saturating_add((data[i] - b'0') as u32);
+                        i += 1;
+                        any = true;
+                    }
+                    if !any {
+                        return None;
+                    }
+                    while i < len && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0x00) {
+                        i += 1;
+                    }
+                    while i < len && data[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    while i < len && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0x00) {
+                        i += 1;
+                    }
+                    if i >= len || data[i] != b'R' {
+                        return None;
+                    }
+                    i += 1;
+                    if node.kids_len >= node.kids.len() {
+                        return None;
+                    }
+                    node.kids[node.kids_len] = n;
+                    node.kids_len += 1;
+                }
+            }
+            b"MediaBox" | b"CropBox" | b"Rotate" | b"Resources" => {
+                // Rare node with inherited attributes: fall back to full PdfObj so all keys + /Count are read
+                return None;
+            }
+            _ => {
+                // Skip simple scalar / ref / array value; fall back on nested dicts or strings
+                match data[i] {
+                    b'[' => {
+                        let mut d = 1i32;
+                        i += 1;
+                        while i < len && d > 0 {
+                            match data[i] {
+                                b'[' => d += 1,
+                                b']' => d -= 1,
+                                b'(' | b'<' | b'%' => return None,
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                    }
+                    b'/' => {
+                        i += 1;
+                        while i < len && !matches!(data[i], b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0x00 | b'/' | b'<' | b'>' | b'[' | b']' | b'(' | b')' | b'%') {
+                            i += 1;
+                        }
+                    }
+                    b'0'..=b'9' | b'+' | b'-' | b'.' => {
+                        while i < len && (data[i].is_ascii_digit() || matches!(data[i], b'+' | b'-' | b'.')) {
+                            i += 1;
+                        }
+                        // Check optional `G R` indirect ref
+                        let save = i;
+                        while i < len && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n') {
+                            i += 1;
+                        }
+                        let mut g_any = false;
+                        while i < len && data[i].is_ascii_digit() {
+                            i += 1;
+                            g_any = true;
+                        }
+                        while i < len && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n') {
+                            i += 1;
+                        }
+                        if g_any && i < len && data[i] == b'R' {
+                            i += 1;
+                        } else {
+                            i = save;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+    }
+    None
 }
 
 fn intersect_boxes(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {

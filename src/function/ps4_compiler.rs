@@ -677,6 +677,12 @@ struct MetalShadeParams {
     inv_d: f32,
     inv_e: f32,
     inv_f: f32,
+    inv_a_lo: f32,
+    inv_b_lo: f32,
+    inv_c_lo: f32,
+    inv_d_lo: f32,
+    inv_e_lo: f32,
+    inv_f_lo: f32,
     xmin: f32,
     xmax: f32,
     ymin: f32,
@@ -726,13 +732,30 @@ impl CompiledPs4 {
             }
         };
 
+        let split_df = |v: f64| -> (f32, f32) {
+            let hi = v as f32;
+            let lo = (v - hi as f64) as f32;
+            (hi, lo)
+        };
+        let (inv_a, inv_a_lo) = split_df(inv_mat.0[0]);
+        let (inv_b, inv_b_lo) = split_df(inv_mat.0[1]);
+        let (inv_c, inv_c_lo) = split_df(inv_mat.0[2]);
+        let (inv_d, inv_d_lo) = split_df(inv_mat.0[3]);
+        let (inv_e, inv_e_lo) = split_df(inv_mat.0[4]);
+        let (inv_f, inv_f_lo) = split_df(inv_mat.0[5]);
         let params = MetalShadeParams {
-            inv_a: inv_mat.0[0] as f32,
-            inv_b: inv_mat.0[1] as f32,
-            inv_c: inv_mat.0[2] as f32,
-            inv_d: inv_mat.0[3] as f32,
-            inv_e: inv_mat.0[4] as f32,
-            inv_f: inv_mat.0[5] as f32,
+            inv_a,
+            inv_b,
+            inv_c,
+            inv_d,
+            inv_e,
+            inv_f,
+            inv_a_lo,
+            inv_b_lo,
+            inv_c_lo,
+            inv_d_lo,
+            inv_e_lo,
+            inv_f_lo,
             xmin: self.domain[0].0 as f32,
             xmax: self.domain[0].1 as f32,
             ymin: self.domain[1].0 as f32,
@@ -978,7 +1001,7 @@ impl CompiledPs4 {
 
         let mut s = String::with_capacity(4096);
         s.push_str("#include <metal_stdlib>\nusing namespace metal;\n");
-        s.push_str("struct Params {\n  float inv_a, inv_b, inv_c, inv_d, inv_e, inv_f;\n  float xmin, xmax, ymin, ymax;\n  uint width, height, x0, y0, pad0, pad1;\n};\n");
+        s.push_str("struct Params {\n  float inv_a, inv_b, inv_c, inv_d, inv_e, inv_f;\n  float inv_a_lo, inv_b_lo, inv_c_lo, inv_d_lo, inv_e_lo, inv_f_lo;\n  float xmin, xmax, ymin, ymax;\n  uint width, height, x0, y0, pad0, pad1;\n};\n");
         s.push_str("kernel void ps4_shade(constant Params& P [[buffer(0)]], device float4* OUT [[buffer(1)]], device const int4* CODE [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {\n");
         s.push_str("  if (gid.x >= P.width || gid.y >= P.height) return;\n");
         s.push_str("  uint idx = gid.y * P.width + gid.x;\n");
@@ -1042,10 +1065,18 @@ impl CompiledPs4 {
     }
 
     fn emit_msl(&self, table_out: &mut Vec<[i32; 4]>) -> Option<String> {
+        let has_repeat = self.stmts.iter().any(|st| matches!(st, Stmt::Repeat { count, .. } if *count >= 100));
+        let has_table = self.stmts.iter().any(|st| matches!(st, Stmt::TableLoop { .. }));
+        if has_repeat && !has_table {
+            if let Some(df_src) = self.emit_msl_double_float() {
+                return Some(df_src);
+            }
+        }
         let mut s = String::with_capacity(4096);
         s.push_str("#include <metal_stdlib>\nusing namespace metal;\n");
         s.push_str("struct Params {\n");
         s.push_str("  float inv_a, inv_b, inv_c, inv_d, inv_e, inv_f;\n");
+        s.push_str("  float inv_a_lo, inv_b_lo, inv_c_lo, inv_d_lo, inv_e_lo, inv_f_lo;\n");
         s.push_str("  float xmin, xmax, ymin, ymax;\n");
         s.push_str("  uint width, height, x0, y0, pad0, pad1;\n");
         s.push_str("};\n");
@@ -1081,6 +1112,83 @@ impl CompiledPs4 {
         for (i, &or) in self.out_regs.iter().enumerate() {
             let (lo, hi) = self.range.get(i).copied().unwrap_or((0.0, 1.0));
             let _ = writeln!(s, "  float o{i} = clamp(r{or}, {lo:.9}f, {hi:.9}f);");
+        }
+        for i in self.out_regs.len()..3 {
+            let _ = writeln!(s, "  float o{i} = 0.0f;");
+        }
+        s.push_str("  OUT[idx] = float4(o0, o1, o2, 1.0f);\n}\n");
+        Some(s)
+    }
+
+    /// Emit 48-bit IEEE Dekker/Knuth Double-Float (`float2`) Metal compute kernel for deep
+    /// iterative floating-point shaders (`oraculo`, `firmamento`): eliminates f32 fractal drift!
+    fn emit_msl_double_float(&self) -> Option<String> {
+        let mut s = String::with_capacity(6144);
+        s.push_str("// SOLSTICE_PRECISE_FP\n#include <metal_stdlib>\nusing namespace metal;\n");
+        s.push_str("struct Params {\n");
+        s.push_str("  float inv_a, inv_b, inv_c, inv_d, inv_e, inv_f;\n");
+        s.push_str("  float inv_a_lo, inv_b_lo, inv_c_lo, inv_d_lo, inv_e_lo, inv_f_lo;\n");
+        s.push_str("  float xmin, xmax, ymin, ymax;\n");
+        s.push_str("  uint width, height, x0, y0, pad0, pad1;\n");
+        s.push_str("};\n");
+        s.push_str("inline float2 df_make(float hi, float lo) { return float2(hi, lo); }\n");
+        s.push_str("inline float2 df_from(float a) { return float2(a, 0.0f); }\n");
+        s.push_str("inline float2 df_add(float2 a, float2 b) {\n");
+        s.push_str("  float s = a.x + b.x; float bb = s - a.x;\n");
+        s.push_str("  float e = (a.x - (s - bb)) + (b.x - bb) + a.y + b.y;\n");
+        s.push_str("  float z = s + e; return float2(z, e - (z - s));\n");
+        s.push_str("}\n");
+        s.push_str("inline float2 df_sub(float2 a, float2 b) { return df_add(a, float2(-b.x, -b.y)); }\n");
+        s.push_str("inline float2 df_mul(float2 a, float2 b) {\n");
+        s.push_str("  float p = a.x * b.x;\n");
+        s.push_str("  float e = fma(a.x, b.x, -p) + a.x * b.y + a.y * b.x;\n");
+        s.push_str("  float z = p + e; return float2(z, e - (z - p));\n");
+        s.push_str("}\n");
+        s.push_str("inline float2 df_div(float2 a, float2 b) {\n");
+        s.push_str("  if (b.x == 0.0f && b.y == 0.0f) return float2(0.0f, 0.0f);\n");
+        s.push_str("  float q1 = a.x / b.x;\n");
+        s.push_str("  float2 r = df_sub(a, df_mul(b, float2(q1, 0.0f)));\n");
+        s.push_str("  float q2 = r.x / b.x;\n");
+        s.push_str("  float z = q1 + q2; return float2(z, q2 - (z - q1));\n");
+        s.push_str("}\n");
+        s.push_str("inline float2 df_neg(float2 a) { return float2(-a.x, -a.y); }\n");
+        s.push_str("inline float2 df_abs(float2 a) { return (a.x < 0.0f || (a.x == 0.0f && a.y < 0.0f)) ? float2(-a.x, -a.y) : a; }\n");
+        s.push_str("inline float2 df_sqrt(float2 a) {\n");
+        s.push_str("  if (a.x <= 0.0f) return float2(0.0f, 0.0f);\n");
+        s.push_str("  float x = sqrt(a.x);\n");
+        s.push_str("  float2 r = df_sub(a, df_mul(float2(x, 0.0f), float2(x, 0.0f)));\n");
+        s.push_str("  float e = r.x / (2.0f * x);\n");
+        s.push_str("  float z = x + e; return float2(z, e - (z - x));\n");
+        s.push_str("}\n");
+        s.push_str("inline float df_cmp_val(float2 a, float2 b) { float d = a.x - b.x; return d != 0.0f ? d : (a.y - b.y); }\n");
+        s.push_str("inline float2 df_sin(float2 deg) { return float2(sin((deg.x + deg.y) * 0.017453292519943295f), 0.0f); }\n");
+        s.push_str("inline float2 df_cos(float2 deg) { return float2(cos((deg.x + deg.y) * 0.017453292519943295f), 0.0f); }\n");
+        s.push_str("kernel void ps4_shade(\n");
+        s.push_str("  constant Params& P [[buffer(0)]],\n");
+        s.push_str("  device float4* OUT [[buffer(1)]],\n");
+        s.push_str("  device const int4* TBL [[buffer(2)]],\n");
+        s.push_str("  uint2 gid [[thread_position_in_grid]]) {\n");
+        s.push_str("  (void)TBL;\n");
+        s.push_str("  if (gid.x >= P.width || gid.y >= P.height) return;\n");
+        s.push_str("  uint idx = gid.y * P.width + gid.x;\n");
+        s.push_str("  float2 px = df_from(float(P.x0 + gid.x) + 0.5f);\n");
+        s.push_str("  float2 py = df_from(float(P.y0 + gid.y) + 0.5f);\n");
+        s.push_str("  float2 dx = df_add(df_add(df_mul(df_make(P.inv_a, P.inv_a_lo), px), df_mul(df_make(P.inv_c, P.inv_c_lo), py)), df_make(P.inv_e, P.inv_e_lo));\n");
+        s.push_str("  float2 dy = df_add(df_add(df_mul(df_make(P.inv_b, P.inv_b_lo), px), df_mul(df_make(P.inv_d, P.inv_d_lo), py)), df_make(P.inv_f, P.inv_f_lo));\n");
+        s.push_str("  if (dx.x < P.xmin || dx.x > P.xmax || dy.x < P.ymin || dy.x > P.ymax) {\n");
+        s.push_str("    OUT[idx] = float4(0.0f, 0.0f, 0.0f, 0.0f); return;\n");
+        s.push_str("  }\n");
+        for r in 0..self.num_regs {
+            let _ = writeln!(s, "  float2 r{r} = float2(0.0f, 0.0f);");
+        }
+        s.push_str("  r0 = dx; r1 = dy;\n");
+        let mut loop_id = 0usize;
+        for st in &self.stmts {
+            emit_msl_df_stmt(st, &mut s, &mut loop_id, "  ")?;
+        }
+        for (i, &or) in self.out_regs.iter().enumerate() {
+            let (lo, hi) = self.range.get(i).copied().unwrap_or((0.0, 1.0));
+            let _ = writeln!(s, "  float o{i} = clamp(r{or}.x + r{or}.y, {lo:.9}f, {hi:.9}f);");
         }
         for i in self.out_regs.len()..3 {
             let _ = writeln!(s, "  float o{i} = 0.0f;");
@@ -1345,6 +1453,152 @@ fn collect_regs(e: &Expr, out: &mut Vec<u16>) {
             collect_regs(b, out);
         }
         _ => {}
+    }
+}
+
+fn emit_msl_df_stmt(st: &Stmt, out: &mut String, loop_id: &mut usize, indent: &str) -> Option<()> {
+    if out.len() > 64_000 {
+        return None;
+    }
+    match st {
+        Stmt::Assign(assigns) => {
+            let _ = writeln!(out, "{indent}{{");
+            for (k, (_, e)) in assigns.iter().enumerate() {
+                let expr_s = emit_msl_df_expr(e)?;
+                let _ = writeln!(out, "{indent}  float2 _t{k} = {expr_s};");
+            }
+            for (k, (r, _)) in assigns.iter().enumerate() {
+                let _ = writeln!(out, "{indent}  r{r} = _t{k};");
+            }
+            let _ = writeln!(out, "{indent}}}");
+            Some(())
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            let cs = emit_msl_df_cond(cond)?;
+            let _ = writeln!(out, "{indent}if ({cs}) {{");
+            let next_ind = format!("{indent}  ");
+            for s in then_body {
+                emit_msl_df_stmt(s, out, loop_id, &next_ind)?;
+            }
+            if !else_body.is_empty() {
+                let _ = writeln!(out, "{indent}}} else {{");
+                for s in else_body {
+                    emit_msl_df_stmt(s, out, loop_id, &next_ind)?;
+                }
+            }
+            let _ = writeln!(out, "{indent}}}");
+            Some(())
+        }
+        Stmt::Repeat { count, body } => {
+            let lid = *loop_id;
+            *loop_id += 1;
+            let all_ifs = !body.is_empty()
+                && body.iter().all(|s| {
+                    matches!(s, Stmt::If { else_body, .. } if else_body.is_empty())
+                });
+            let _ = writeln!(out, "{indent}for (uint _i{lid} = 0; _i{lid} < {count}u; ++_i{lid}) {{");
+            let next_ind = format!("{indent}  ");
+            if all_ifs && body.len() == 1 {
+                if let Stmt::If { cond, then_body, .. } = &body[0] {
+                    let cs = emit_msl_df_cond(cond)?;
+                    let _ = writeln!(out, "{next_ind}if (!({cs})) break;");
+                    for s in then_body {
+                        emit_msl_df_stmt(s, out, loop_id, &next_ind)?;
+                    }
+                }
+            } else if all_ifs {
+                let _ = writeln!(out, "{next_ind}bool _chg{lid} = false;");
+                for s in body {
+                    if let Stmt::If { cond, then_body, .. } = s {
+                        let cs = emit_msl_df_cond(cond)?;
+                        let _ = writeln!(out, "{next_ind}if ({cs}) {{");
+                        let sub_ind = format!("{next_ind}  ");
+                        let _ = writeln!(out, "{sub_ind}_chg{lid} = true;");
+                        for ts in then_body {
+                            emit_msl_df_stmt(ts, out, loop_id, &sub_ind)?;
+                        }
+                        let _ = writeln!(out, "{next_ind}}}");
+                    }
+                }
+                let _ = writeln!(out, "{next_ind}if (!_chg{lid}) break;");
+            } else {
+                for s in body {
+                    emit_msl_df_stmt(s, out, loop_id, &next_ind)?;
+                }
+            }
+            let _ = writeln!(out, "{indent}}}");
+            Some(())
+        }
+        Stmt::TableLoop { .. } => None,
+    }
+}
+
+fn emit_msl_df_cond(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Binary(BinOp::Lt, a, b) => Some(format!("(df_cmp_val({}, {}) < 0.0f)", emit_msl_df_expr(a)?, emit_msl_df_expr(b)?)),
+        Expr::Binary(BinOp::Le, a, b) => Some(format!("(df_cmp_val({}, {}) <= 0.0f)", emit_msl_df_expr(a)?, emit_msl_df_expr(b)?)),
+        Expr::Binary(BinOp::Gt, a, b) => Some(format!("(df_cmp_val({}, {}) > 0.0f)", emit_msl_df_expr(a)?, emit_msl_df_expr(b)?)),
+        Expr::Binary(BinOp::Ge, a, b) => Some(format!("(df_cmp_val({}, {}) >= 0.0f)", emit_msl_df_expr(a)?, emit_msl_df_expr(b)?)),
+        Expr::Binary(BinOp::Eq, a, b) => Some(format!("(df_cmp_val({}, {}) == 0.0f)", emit_msl_df_expr(a)?, emit_msl_df_expr(b)?)),
+        Expr::Binary(BinOp::Ne, a, b) => Some(format!("(df_cmp_val({}, {}) != 0.0f)", emit_msl_df_expr(a)?, emit_msl_df_expr(b)?)),
+        Expr::Binary(BinOp::And, a, b) => Some(format!("(({}) && ({}))", emit_msl_df_cond(a)?, emit_msl_df_cond(b)?)),
+        Expr::Binary(BinOp::Or, a, b) => Some(format!("(({}) || ({}))", emit_msl_df_cond(a)?, emit_msl_df_cond(b)?)),
+        Expr::Unary(UnOp::Not, a) => Some(format!("(!({}))", emit_msl_df_cond(a)?)),
+        _ => Some(format!("(({}).x != 0.0f)", emit_msl_df_expr(e)?)),
+    }
+}
+
+fn emit_msl_df_expr(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Const(c) => {
+            let hi = *c as f32;
+            let lo = (*c - hi as f64) as f32;
+            Some(format!("df_make({hi:.9e}f, {lo:.9e}f)"))
+        }
+        Expr::Reg(r) if *r < PARAM_BASE => Some(format!("r{r}")),
+        Expr::Reg(_) => None,
+        Expr::Unary(op, a) => {
+            let sa = emit_msl_df_expr(a)?;
+            Some(match op {
+                UnOp::Abs => format!("df_abs({sa})"),
+                UnOp::Neg => format!("df_neg({sa})"),
+                UnOp::Sqrt => format!("df_sqrt({sa})"),
+                UnOp::Sin => format!("df_sin({sa})"),
+                UnOp::Cos => format!("df_cos({sa})"),
+                UnOp::Ln => format!("df_from(log(({sa}).x))"),
+                UnOp::Log => format!("df_from(log10(({sa}).x))"),
+                UnOp::Floor => format!("df_from(floor(({sa}).x))"),
+                UnOp::Ceil => format!("df_from(ceil(({sa}).x))"),
+                UnOp::Round => format!("df_from(floor(({sa}).x + 0.5f))"),
+                UnOp::Trunc => format!("df_from(trunc(({sa}).x))"),
+                UnOp::Not => format!("df_from(({sa}).x == 0.0f ? 1.0f : 0.0f)"),
+            })
+        }
+        Expr::Binary(op, a, b) => {
+            let sa = emit_msl_df_expr(a)?;
+            let sb = emit_msl_df_expr(b)?;
+            Some(match op {
+                BinOp::Add => format!("df_add({sa}, {sb})"),
+                BinOp::Sub => format!("df_sub({sa}, {sb})"),
+                BinOp::Mul => format!("df_mul({sa}, {sb})"),
+                BinOp::Div => format!("df_div({sa}, {sb})"),
+                BinOp::Exp => format!("df_from(pow(({sa}).x, ({sb}).x))"),
+                BinOp::Atan => format!("df_from(atan2(({sa}).x, ({sb}).x) * 57.2957795f)"),
+                BinOp::Eq => format!("df_from(df_cmp_val({sa}, {sb}) == 0.0f ? 1.0f : 0.0f)"),
+                BinOp::Ne => format!("df_from(df_cmp_val({sa}, {sb}) != 0.0f ? 1.0f : 0.0f)"),
+                BinOp::Lt => format!("df_from(df_cmp_val({sa}, {sb}) < 0.0f ? 1.0f : 0.0f)"),
+                BinOp::Le => format!("df_from(df_cmp_val({sa}, {sb}) <= 0.0f ? 1.0f : 0.0f)"),
+                BinOp::Gt => format!("df_from(df_cmp_val({sa}, {sb}) > 0.0f ? 1.0f : 0.0f)"),
+                BinOp::Ge => format!("df_from(df_cmp_val({sa}, {sb}) >= 0.0f ? 1.0f : 0.0f)"),
+                BinOp::And => format!("df_from((({sa}).x != 0.0f && ({sb}).x != 0.0f) ? 1.0f : 0.0f)"),
+                BinOp::Or => format!("df_from((({sa}).x != 0.0f || ({sb}).x != 0.0f) ? 1.0f : 0.0f)"),
+                _ => return None,
+            })
+        }
     }
 }
 
