@@ -232,6 +232,8 @@ fn parse_classic_xref(
             table.dense.resize(end_u, XRefEntry::Free);
         }
 
+        let mut bad_offsets = false;
+        let mut base_first = first as u32;
         for i in 0..(count as u32) {
             lex.skip_ws_and_comments();
             let wo = lex.read_word();
@@ -245,16 +247,28 @@ fn parse_classic_xref(
             let Some(gen_n) = parse_i64_strict(wg) else {
                 return Err(PdfError::Syntax("bad xref gen".into()));
             };
-            let obj_num = (first as u32) + i;
-            if wf == b"n" && off > 0 && (off as usize) < lex.data.len() {
-                table.insert_if_absent(
-                    obj_num,
-                    XRefEntry::InUse {
-                        offset: off as u64,
-                        gen_num: gen_n.clamp(0, u16::MAX as i64) as u16,
-                    },
-                );
+            // Real-world PDF repair (e.g. `issue7229`): broken producers write `1 N` instead of `0 N`
+            // even though entry 0 is literally `0000000000 65535 f` (object 0's free head).
+            if i == 0 && base_first == 1 && off == 0 && gen_n == 65535 && wf == b"f" {
+                base_first = 0;
             }
+            let obj_num = base_first + i;
+            if wf == b"n" {
+                if off > 0 && (off as usize) < lex.data.len() {
+                    table.insert_if_absent(
+                        obj_num,
+                        XRefEntry::InUse {
+                            offset: off as u64,
+                            gen_num: gen_n.clamp(0, u16::MAX as i64) as u16,
+                        },
+                    );
+                } else if off > 0 {
+                    bad_offsets = true;
+                }
+            }
+        }
+        if bad_offsets {
+            recover_xref_scan(lex.data, table);
         }
     }
 

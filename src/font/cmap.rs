@@ -113,7 +113,13 @@ impl CMap {
                     let nbytes = ((nhex + 1) / 2).clamp(1, 4);
                     toks.push(CMapTok::Hex(nbytes, val));
                 }
-            } else if b == b'>' || b == b'{' || b == b'}' || b == b'[' || b == b']' {
+            } else if b == b'[' {
+                toks.push(CMapTok::LBracket);
+                i += 1;
+            } else if b == b']' {
+                toks.push(CMapTok::RBracket);
+                i += 1;
+            } else if b == b'>' || b == b'{' || b == b'}' {
                 i += 1;
             } else if b == b'(' {
                 // Skip literal string iteratively
@@ -217,6 +223,26 @@ impl CMap {
                                 start_cid: *uni,
                             });
                             p += 3;
+                        } else if let (CMapTok::Hex(l, lo), CMapTok::Hex(_, hi), CMapTok::LBracket) =
+                            (&toks[p], &toks[p + 1], &toks[p + 2])
+                        {
+                            let mut cur = *lo;
+                            let end = *hi;
+                            let len_b = *l;
+                            p += 3;
+                            while p < toks.len() {
+                                if matches!(&toks[p], CMapTok::RBracket) {
+                                    p += 1;
+                                    break;
+                                }
+                                if let CMapTok::Hex(_, uni) = &toks[p] {
+                                    if cur <= end {
+                                        cmap.cid_chars.insert((len_b, cur), *uni);
+                                        cur = cur.saturating_add(1);
+                                    }
+                                }
+                                p += 1;
+                            }
                         } else {
                             p += 1;
                         }
@@ -348,4 +374,6 @@ enum CMapTok {
     Hex(usize, u32),
     Int(u32),
     Word(String),
+    LBracket,
+    RBracket,
 }

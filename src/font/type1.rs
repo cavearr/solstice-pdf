@@ -13,32 +13,79 @@ pub struct Type1Font {
     pub charstrings: HashMap<String, Vec<u8>>,
     pub subrs: Vec<Vec<u8>>,
     pub encoding: [Option<String>; 256],
+    pub font_matrix: [f64; 6],
 }
 
 impl Type1Font {
     pub fn parse(data: &[u8], len1: usize, len2: usize) -> Result<Self> {
         let mut encoding: [Option<String>; 256] = std::array::from_fn(|_| None);
 
-        // Locate cleartext/eexec boundary
-        let (cleartext, eexec_raw) = if len1 > 0 && len1 < data.len() {
+        // Unwrap PFB binary wrapper (`0x80 0x01 <4-byte LE len>` ASCII, `0x80 0x02` binary, `0x80 0x03` EOF)
+        let unwrapped_owned: Option<(Vec<u8>, Vec<u8>)> = if data.len() >= 6 && data[0] == 0x80 && (data[1] == 1 || data[1] == 2) {
+            let mut clear = Vec::new();
+            let mut eexec = Vec::new();
+            let mut p = 0usize;
+            while p + 2 <= data.len() && data[p] == 0x80 {
+                let stype = data[p + 1];
+                if stype == 3 {
+                    break;
+                }
+                if p + 6 > data.len() {
+                    break;
+                }
+                let slen = u32::from_le_bytes([data[p + 2], data[p + 3], data[p + 4], data[p + 5]]) as usize;
+                p += 6;
+                let end = p.saturating_add(slen).min(data.len());
+                if stype == 1 {
+                    if eexec.is_empty() {
+                        clear.extend_from_slice(&data[p..end]);
+                    }
+                } else if stype == 2 {
+                    eexec.extend_from_slice(&data[p..end]);
+                }
+                p = end;
+            }
+            if !eexec.is_empty() {
+                Some((clear, eexec))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Locate cleartext/eexec boundary (always verify past `eexec` keyword if `len1` is slightly off!)
+        let (cleartext, eexec_raw): (&[u8], &[u8]) = if let Some((ref c, ref e)) = unwrapped_owned {
+            (c.as_slice(), e.as_slice())
+        } else if let Some(pos) = find_bytes(data, b"eexec") {
+            let mut after_eexec = pos + 5;
+            while after_eexec < data.len() && matches!(data[after_eexec], b' ' | b'\t' | b'\r' | b'\n') {
+                after_eexec += 1;
+            }
+            if len1 >= after_eexec && len1 < data.len() {
+                let e2 = if len2 > 0 {
+                    (len1 + len2).min(data.len())
+                } else {
+                    data.len()
+                };
+                (&data[..len1], &data[len1..e2])
+            } else {
+                (&data[..pos], &data[after_eexec..])
+            }
+        } else if len1 > 0 && len1 < data.len() {
             let e2 = if len2 > 0 {
                 (len1 + len2).min(data.len())
             } else {
                 data.len()
             };
             (&data[..len1], &data[len1..e2])
-        } else if let Some(pos) = find_bytes(data, b"eexec") {
-            let mut start = pos + 5;
-            while start < data.len() && matches!(data[start], b' ' | b'\t' | b'\r' | b'\n') {
-                start += 1;
-            }
-            (&data[..pos], &data[start..])
         } else {
             return Err(PdfError::Syntax("type1: missing eexec".into()));
         };
 
-        // Parse custom /Encoding entries in cleartext (`dup CODE /Name put`)
+        // Parse custom /Encoding entries and /FontMatrix in cleartext
         parse_t1_encoding(cleartext, &mut encoding);
+        let font_matrix = parse_t1_font_matrix(cleartext).unwrap_or([0.001, 0.0, 0.0, 0.001, 0.0, 0.0]);
 
         // Detect ASCII hex vs binary eexec
         let eexec_bytes = maybe_decode_hex_eexec(eexec_raw);
@@ -53,6 +100,7 @@ impl Type1Font {
             charstrings,
             subrs,
             encoding,
+            font_matrix,
         })
     }
 
@@ -70,7 +118,28 @@ impl Type1Font {
             width: 500.0,
         };
         runner.exec(cs, 0);
-        (runner.path, runner.width)
+        let fm = self.font_matrix;
+        let is_std_1000 = (fm[0] - 0.001).abs() < 1e-9
+            && fm[1].abs() < 1e-9
+            && fm[2].abs() < 1e-9
+            && (fm[3] - 0.001).abs() < 1e-9
+            && fm[4].abs() < 1e-9
+            && fm[5].abs() < 1e-9;
+        if is_std_1000 {
+            (runner.path, runner.width)
+        } else {
+            let m = crate::render::state::Matrix([
+                fm[0] * 1000.0,
+                fm[1] * 1000.0,
+                fm[2] * 1000.0,
+                fm[3] * 1000.0,
+                fm[4] * 1000.0,
+                fm[5] * 1000.0,
+            ]);
+            let mut scaled = Path::new();
+            scaled.extend_transformed(&runner.path, m);
+            (scaled, runner.width * fm[0] * 1000.0)
+        }
     }
 }
 
@@ -144,6 +213,23 @@ fn parse_t1_encoding(data: &[u8], enc: &mut [Option<String>; 256]) {
     }
 }
 
+fn parse_t1_font_matrix(data: &[u8]) -> Option<[f64; 6]> {
+    let pos = find_bytes(data, b"/FontMatrix")?;
+    let rest = &data[pos + 11..];
+    let lb = rest.iter().position(|&b| b == b'[' || b == b'{')?;
+    let rb = rest[lb + 1..].iter().position(|&b| b == b']' || b == b'}')?;
+    let inside = std::str::from_utf8(&rest[lb + 1..lb + 1 + rb]).ok()?;
+    let nums: Vec<f64> = inside
+        .split_whitespace()
+        .filter_map(|s| s.parse::<f64>().ok())
+        .collect();
+    if nums.len() >= 6 && nums.iter().all(|v| v.is_finite()) {
+        Some([nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]])
+    } else {
+        None
+    }
+}
+
 fn find_len_iv(data: &[u8]) -> Option<usize> {
     let pos = find_bytes(data, b"/lenIV")?;
     let mut i = pos + 6;
@@ -205,7 +291,11 @@ fn parse_t1_subrs(data: &[u8], len_iv: usize) -> Vec<Vec<u8>> {
                 if idx >= subrs.len() {
                     subrs.resize(idx + 1, Vec::new());
                 }
-                subrs[idx] = t1_decrypt(&data[pos..pos + blen], 4330, len_iv);
+                let dec = t1_decrypt(&data[pos..pos + blen], 4330, len_iv);
+                // Preserve first/hi-res subr definition if a font defines a second low-res `/Subrs` block
+                if subrs[idx].is_empty() || dec.len() > subrs[idx].len() {
+                    subrs[idx] = dec;
+                }
                 pos += blen;
             }
         } else {

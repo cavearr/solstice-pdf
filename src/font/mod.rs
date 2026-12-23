@@ -104,13 +104,22 @@ impl PdfFont {
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .unwrap_or_default();
 
-        let mut code_to_name = default_winansi_encoding();
+        let mut code_to_name = if base_font.eq_ignore_ascii_case("ZapfDingbats") {
+            default_zapf_encoding()
+        } else if base_font.eq_ignore_ascii_case("Symbol") {
+            default_symbol_encoding()
+        } else if fd.dict_get(b"Encoding").is_none() && (subtype == b"Type1" || subtype == b"MMType1") {
+            default_standard_encoding()
+        } else {
+            default_winansi_encoding()
+        };
         if let Some(enc_raw) = fd.dict_get(b"Encoding") {
             apply_pdf_encoding(doc, enc_raw, &mut code_to_name);
         }
 
         let first_char = fd
             .dict_get(b"FirstChar")
+            .and_then(|o| doc.resolve(o).ok())
             .and_then(|o| o.as_i64())
             .unwrap_or(0)
             .clamp(0, 255) as usize;
@@ -118,13 +127,28 @@ impl PdfFont {
             .dict_get(b"Widths")
             .and_then(|o| doc.resolve(o).ok())
             .and_then(|o| o.as_array().map(|a| a.to_vec()))
-            .map(|a| a.iter().map(|o| o.as_f64().unwrap_or(0.0)).collect())
+            .map(|a| a.iter().map(|o| doc.resolve_f64(o).unwrap_or(0.0)).collect())
             .unwrap_or_default();
+
+        let mut to_unicode: Option<CMap> = None;
+        if let Some(tu_raw) = fd.dict_get(b"ToUnicode") {
+            if let Ok(tu_obj) = doc.resolve(tu_raw) {
+                if let Some(st) = tu_obj.as_stream() {
+                    if let Ok(data) = doc.decode_stream(st, 2 * 1024 * 1024) {
+                        to_unicode = Some(CMap::parse(&data));
+                    }
+                }
+            }
+        }
 
         // Try loading embedded font program from /FontDescriptor
         let mut program = FontProgram::Empty;
+        let mut missing_w = 500.0;
         if let Some(desc_raw) = fd.dict_get(b"FontDescriptor") {
             if let Ok(desc) = doc.resolve(desc_raw) {
+                if let Some(mw) = desc.dict_get(b"MissingWidth").and_then(|o| doc.resolve_f64(o)) {
+                    missing_w = mw;
+                }
                 program = load_descriptor_program(doc, &desc);
             }
         }
@@ -141,9 +165,11 @@ impl PdfFont {
         }
 
         // Fallback to Standard 14 system font if not embedded
+        let mut is_system_fallback = false;
         if matches!(program, FontProgram::Empty) {
             if let Some(tt) = load_standard14_font(&base_font) {
                 program = FontProgram::TrueType(tt);
+                is_system_fallback = true;
             }
         }
 
@@ -151,13 +177,13 @@ impl PdfFont {
             program,
             is_type0: false,
             cmap: None,
-            to_unicode: None,
-            is_system_fallback: false,
+            to_unicode,
+            is_system_fallback,
             cid_to_gid: None,
             code_to_name,
             first_char,
             widths,
-            default_w: 1000.0,
+            default_w: missing_w,
             cid_widths: HashMap::new(),
             dw2: (880.0, -1000.0),
             cid_w2: HashMap::new(),
@@ -198,12 +224,12 @@ impl PdfFont {
             if let Ok(desc_arr) = doc.resolve(desc_arr_raw) {
                 if let Some(cid_raw) = desc_arr.as_array().and_then(|a| a.first()) {
                     if let Ok(cid_font) = doc.resolve(cid_raw) {
-                        if let Some(dw) = cid_font.dict_get(b"DW").and_then(|o| o.as_f64()) {
+                        if let Some(dw) = cid_font.dict_get(b"DW").and_then(|o| doc.resolve_f64(o)) {
                             default_w = dw;
                         }
                         if let Some(w_raw) = cid_font.dict_get(b"W") {
                             if let Ok(w_obj) = doc.resolve(w_raw) {
-                                parse_cid_widths(&w_obj, &mut cid_widths);
+                                parse_cid_widths(doc, &w_obj, &mut cid_widths);
                             }
                         }
                         if let Some(dw2_raw) = cid_font.dict_get(b"DW2") {
@@ -211,8 +237,8 @@ impl PdfFont {
                                 if let Some(arr) = dw2_obj.as_array() {
                                     if arr.len() >= 2 {
                                         dw2 = (
-                                            arr[0].as_f64().unwrap_or(880.0),
-                                            arr[1].as_f64().unwrap_or(-1000.0),
+                                            doc.resolve_f64(&arr[0]).unwrap_or(880.0),
+                                            doc.resolve_f64(&arr[1]).unwrap_or(-1000.0),
                                         );
                                     }
                                 }
@@ -220,7 +246,7 @@ impl PdfFont {
                         }
                         if let Some(w2_raw) = cid_font.dict_get(b"W2") {
                             if let Ok(w2_obj) = doc.resolve(w2_raw) {
-                                parse_cid_w2(&w2_obj, &mut cid_w2);
+                                parse_cid_w2(doc, &w2_obj, &mut cid_w2);
                             }
                         }
                         if let Some(c2g_raw) = cid_font.dict_get(b"CIDToGIDMap") {
@@ -386,35 +412,65 @@ impl PdfFont {
             };
             let (path, adv) = match &self.program {
                 FontProgram::TrueType(tt) => {
-                    let cp = gname.and_then(glyph_name_to_unicode).unwrap_or(code as u32);
-                    let gid = tt
-                        .gid_for_unicode(cp)
-                        .or_else(|| tt.gid_for_mac(code))
+                    let cp = gname
+                        .and_then(glyph_name_to_unicode)
                         .or_else(|| {
-                            if (code as usize) < tt.num_glyphs {
-                                Some(code as u16)
+                            if self.is_system_fallback {
+                                self.to_unicode.as_ref().and_then(|tu| tu.map_code(code as u32))
                             } else {
                                 None
                             }
                         })
-                        .unwrap_or(0);
+                        .unwrap_or(code as u32);
+                    let gid = if !tt.has_unicode_cmap() {
+                        gname
+                            .and_then(|n| tt.gid_for_name(n))
+                            .or_else(|| tt.gid_for_mac(code))
+                            .or_else(|| {
+                                if (code as usize) < tt.num_glyphs {
+                                    Some(code as u16)
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0)
+                    } else {
+                        tt.gid_for_unicode(cp)
+                            .or_else(|| gname.and_then(|n| tt.gid_for_name(n)))
+                            .or_else(|| tt.gid_for_mac(code))
+                            .or_else(|| {
+                                if (code as usize) < tt.num_glyphs {
+                                    Some(code as u16)
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0)
+                    };
                     let path = tt.glyph_outline_1000(gid);
-                    let adv = pdf_w.or_else(|| tt.advance_width_1000(gid)).unwrap_or(500.0);
+                    let adv = pdf_w.or_else(|| tt.advance_width_1000(gid)).unwrap_or(self.default_w);
                     (path, adv)
                 }
                 FontProgram::Cff(cff) => {
                     let gid = gname
-                        .and_then(|n| cff.name_to_gid.get(n).copied())
+                        .and_then(|n| {
+                            cff.name_to_gid.get(n).copied().or_else(|| {
+                                // Map `uni0020` -> `space`, etc. when CFF uses standard glyph names
+                                glyph_name_to_unicode(n)
+                                    .and_then(unicode_to_std_glyph_name)
+                                    .and_then(|sn| cff.name_to_gid.get(sn).copied())
+                            })
+                        })
                         .unwrap_or(0);
                     let (path, w) = cff.glyph_outline_1000(gid);
-                    (path, pdf_w.unwrap_or(w))
+                    (path, pdf_w.unwrap_or(if gid == 0 { self.default_w } else { w }))
                 }
                 FontProgram::Type1(t1) => {
                     let name = gname.unwrap_or(".notdef");
                     let (path, w) = t1.glyph_outline_1000(name);
                     (path, pdf_w.unwrap_or(w))
                 }
-                _ => (Path::new(), pdf_w.unwrap_or(500.0)),
+                _ => (Path::new(), pdf_w.unwrap_or(self.default_w)),
             };
             build_cached_glyph(path, (adv, 0.0), (0.0, 0.0))
         })
@@ -527,17 +583,31 @@ impl PdfFont {
                 }
                 FontProgram::TrueType(tt) => {
                     let cp = gname.and_then(glyph_name_to_unicode).unwrap_or(code as u32);
-                    let gid = tt
-                        .gid_for_unicode(cp)
-                        .or_else(|| tt.gid_for_mac(code))
-                        .or_else(|| {
-                            if (code as usize) < tt.num_glyphs {
-                                Some(code as u16)
-                            } else {
-                                None
-                            }
-                        })
-                        .unwrap_or(0);
+                    let gid = if !tt.has_unicode_cmap() {
+                        gname
+                            .and_then(|n| tt.gid_for_name(n))
+                            .or_else(|| tt.gid_for_mac(code))
+                            .or_else(|| {
+                                if (code as usize) < tt.num_glyphs {
+                                    Some(code as u16)
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0)
+                    } else {
+                        tt.gid_for_unicode(cp)
+                            .or_else(|| gname.and_then(|n| tt.gid_for_name(n)))
+                            .or_else(|| tt.gid_for_mac(code))
+                            .or_else(|| {
+                                if (code as usize) < tt.num_glyphs {
+                                    Some(code as u16)
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0)
+                    };
                     let path = tt.glyph_outline_1000(gid);
                     let adv = pdf_w
                         .or_else(|| tt.advance_width_1000(gid))
@@ -617,18 +687,32 @@ impl PdfFont {
                 let (p, w) = cff.glyph_outline_1000(gid as usize);
                 (p, Some(w))
             }
+            FontProgram::Type1(t1) => {
+                let name = t1
+                    .encoding
+                    .get(gid as usize)
+                    .and_then(|o| o.as_deref())
+                    .unwrap_or(".notdef");
+                let (p, w) = t1.glyph_outline_1000(name);
+                (p, Some(w))
+            }
             _ => (Path::new(), None),
         }
     }
 }
 
 fn load_descriptor_program(doc: &Document, desc: &PdfObj) -> FontProgram {
-    // 1. FontFile2 (TrueType)
+    // 1. FontFile2 (TrueType, or occasionally OpenType-CFF `OTTO` embedded in FontFile2)
     if let Some(ff2_raw) = desc.dict_get(b"FontFile2") {
         if let Ok(ff2) = doc.resolve(ff2_raw) {
             if let Some(st) = ff2.as_stream() {
                 if let Ok(data) = doc.decode_stream(st, 32 * 1024 * 1024) {
                     if let Ok(tt) = TrueTypeFont::parse(&data) {
+                        if let Some((off, len)) = tt.cff_range {
+                            if let Ok(cff) = CffFont::parse(&data[off..off + len]) {
+                                return FontProgram::Cff(Arc::new(cff));
+                            }
+                        }
                         return FontProgram::TrueType(Arc::new(tt));
                     }
                 }
@@ -660,10 +744,12 @@ fn load_descriptor_program(doc: &Document, desc: &PdfObj) -> FontProgram {
         if let Ok(ff1) = doc.resolve(ff1_raw) {
             if let Some(st) = ff1.as_stream() {
                 let len1 = dict_get(&st.dict, b"Length1")
+                    .and_then(|o| doc.resolve(o).ok())
                     .and_then(|o| o.as_i64())
                     .unwrap_or(0)
                     .max(0) as usize;
                 let len2 = dict_get(&st.dict, b"Length2")
+                    .and_then(|o| doc.resolve(o).ok())
                     .and_then(|o| o.as_i64())
                     .unwrap_or(0)
                     .max(0) as usize;
@@ -691,7 +777,40 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
 
     let bold = key.contains("bold");
     let italic = key.contains("oblique") || key.contains("italic");
-    let paths: &[&str] = if key.contains("courier") {
+    let narrow = key.contains("narrow") || key.contains("condensed");
+    let paths: &[&str] = if key.contains("zapfdingbats") || key.contains("dingbats") {
+        &[
+            "/System/Library/Fonts/ZapfDingbats.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+            "C:\\Windows\\Fonts\\wingding.ttf",
+        ]
+    } else if key.contains("symbol") {
+        &[
+            "/System/Library/Fonts/Symbol.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+            "C:\\Windows\\Fonts\\symbol.ttf",
+        ]
+    } else if narrow && !key.contains("courier") && !key.contains("times") {
+        if bold {
+            &[
+                "/System/Library/Fonts/Supplemental/Arial Narrow Bold.ttf",
+                "/System/Library/Fonts/Supplemental/Arial Narrow.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSansNarrow-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSansNarrow-Regular.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            ]
+        } else {
+            &[
+                "/System/Library/Fonts/Supplemental/Arial Narrow.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSansNarrow-Regular.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            ]
+        }
+    } else if key.contains("courier") {
         if bold {
             &[
                 "/System/Library/Fonts/Courier.ttc",
@@ -794,9 +913,22 @@ fn apply_pdf_encoding(doc: &Document, enc_raw: &PdfObj, map: &mut [Option<String
     };
     if let Some(name) = enc.as_name() {
         if name == b"MacRomanEncoding" {
+            *map = default_macroman_encoding();
+        } else if name == b"WinAnsiEncoding" {
             *map = default_winansi_encoding();
         }
         return;
+    }
+    if let Some(base_name) = enc
+        .dict_get(b"BaseEncoding")
+        .and_then(|o| doc.resolve(o).ok())
+        .and_then(|o| o.as_name().map(|s| s.to_vec()))
+    {
+        if base_name == b"MacRomanEncoding" {
+            *map = default_macroman_encoding();
+        } else if base_name == b"WinAnsiEncoding" {
+            *map = default_winansi_encoding();
+        }
     }
     if let Some(diffs) = enc
         .dict_get(b"Differences")
@@ -805,6 +937,7 @@ fn apply_pdf_encoding(doc: &Document, enc_raw: &PdfObj, map: &mut [Option<String
     {
         let mut code = 0usize;
         for item in diffs {
+            let item = doc.resolve(&item).unwrap_or(item);
             if let Some(n) = item.as_i64() {
                 code = n.clamp(0, 255) as usize;
             } else if let Some(gn) = item.as_name() {
@@ -817,24 +950,25 @@ fn apply_pdf_encoding(doc: &Document, enc_raw: &PdfObj, map: &mut [Option<String
     }
 }
 
-fn parse_cid_widths(obj: &PdfObj, out: &mut HashMap<u32, f64>) {
+fn parse_cid_widths(doc: &Document, obj: &PdfObj, out: &mut HashMap<u32, f64>) {
     let Some(arr) = obj.as_array() else { return };
     let mut i = 0;
     while i + 1 < arr.len() {
-        let Some(c_first) = arr[i].as_i64() else {
+        let Some(c_first) = doc.resolve(&arr[i]).ok().and_then(|o| o.as_i64()) else {
             i += 1;
             continue;
         };
-        if let Some(sub) = arr[i + 1].as_array() {
+        let next = doc.resolve(&arr[i + 1]).unwrap_or(PdfObj::Null);
+        if let Some(sub) = next.as_array() {
             for (k, w) in sub.iter().enumerate() {
-                if let Some(wv) = w.as_f64() {
+                if let Some(wv) = doc.resolve_f64(w) {
                     out.insert((c_first as u32).saturating_add(k as u32), wv);
                 }
             }
             i += 2;
         } else if i + 2 < arr.len() {
-            let c_last = arr[i + 1].as_i64().unwrap_or(c_first);
-            let wv = arr[i + 2].as_f64().unwrap_or(1000.0);
+            let c_last = next.as_i64().unwrap_or(c_first);
+            let wv = doc.resolve_f64(&arr[i + 2]).unwrap_or(1000.0);
             let count = (c_last - c_first).clamp(0, 65536) as u32;
             for k in 0..=count {
                 out.insert((c_first as u32).saturating_add(k), wv);
@@ -846,29 +980,30 @@ fn parse_cid_widths(obj: &PdfObj, out: &mut HashMap<u32, f64>) {
     }
 }
 
-fn parse_cid_w2(obj: &PdfObj, out: &mut HashMap<u32, (f64, f64, f64)>) {
+fn parse_cid_w2(doc: &Document, obj: &PdfObj, out: &mut HashMap<u32, (f64, f64, f64)>) {
     let Some(arr) = obj.as_array() else { return };
     let mut i = 0;
     while i + 1 < arr.len() {
-        let Some(c_first) = arr[i].as_i64() else {
+        let Some(c_first) = doc.resolve(&arr[i]).ok().and_then(|o| o.as_i64()) else {
             i += 1;
             continue;
         };
-        if let Some(sub) = arr[i + 1].as_array() {
+        let next = doc.resolve(&arr[i + 1]).unwrap_or(PdfObj::Null);
+        if let Some(sub) = next.as_array() {
             let mut k = 0;
             while k + 2 < sub.len() {
-                let w1y = sub[k].as_f64().unwrap_or(-1000.0);
-                let vx = sub[k + 1].as_f64().unwrap_or(500.0);
-                let vy = sub[k + 2].as_f64().unwrap_or(880.0);
+                let w1y = doc.resolve_f64(&sub[k]).unwrap_or(-1000.0);
+                let vx = doc.resolve_f64(&sub[k + 1]).unwrap_or(500.0);
+                let vy = doc.resolve_f64(&sub[k + 2]).unwrap_or(880.0);
                 out.insert((c_first as u32).saturating_add((k / 3) as u32), (w1y, vx, vy));
                 k += 3;
             }
             i += 2;
         } else if i + 4 < arr.len() {
-            let c_last = arr[i + 1].as_i64().unwrap_or(c_first);
-            let w1y = arr[i + 2].as_f64().unwrap_or(-1000.0);
-            let vx = arr[i + 3].as_f64().unwrap_or(500.0);
-            let vy = arr[i + 4].as_f64().unwrap_or(880.0);
+            let c_last = next.as_i64().unwrap_or(c_first);
+            let w1y = doc.resolve_f64(&arr[i + 2]).unwrap_or(-1000.0);
+            let vx = doc.resolve_f64(&arr[i + 3]).unwrap_or(500.0);
+            let vy = doc.resolve_f64(&arr[i + 4]).unwrap_or(880.0);
             let count = (c_last - c_first).clamp(0, 65536) as u32;
             for k in 0..=count {
                 out.insert((c_first as u32).saturating_add(k), (w1y, vx, vy));
@@ -878,6 +1013,45 @@ fn parse_cid_w2(obj: &PdfObj, out: &mut HashMap<u32, (f64, f64, f64)>) {
             break;
         }
     }
+}
+
+fn default_standard_encoding() -> [Option<String>; 256] {
+    // ISO 32000-1 Annex D.2 StandardEncoding (used for Type 1 fonts without /Encoding)
+    let mut enc: [Option<String>; 256] = std::array::from_fn(|_| None);
+    let entries: &[(u8, &str)] = &[
+        (32, "space"), (33, "exclam"), (34, "quotedbl"), (35, "numbersign"), (36, "dollar"),
+        (37, "percent"), (38, "ampersand"), (39, "quoteright"), (40, "parenleft"),
+        (41, "parenright"), (42, "asterisk"), (43, "plus"), (44, "comma"), (45, "hyphen"),
+        (46, "period"), (47, "slash"), (48, "zero"), (49, "one"), (50, "two"), (51, "three"),
+        (52, "four"), (53, "five"), (54, "six"), (55, "seven"), (56, "eight"), (57, "nine"),
+        (58, "colon"), (59, "semicolon"), (60, "less"), (61, "equal"), (62, "greater"),
+        (63, "question"), (64, "at"), (91, "bracketleft"), (92, "backslash"), (93, "bracketright"),
+        (94, "asciicircum"), (95, "underscore"), (96, "quoteleft"), (123, "braceleft"),
+        (124, "bar"), (125, "braceright"), (126, "asciitilde"),
+        (161, "exclamdown"), (162, "cent"), (163, "sterling"), (164, "fraction"), (165, "yen"),
+        (166, "florin"), (167, "section"), (168, "currency"), (169, "quotesingle"),
+        (170, "quotedblleft"), (171, "guillemotleft"), (172, "guilsinglleft"),
+        (173, "guilsinglright"), (174, "fi"), (175, "fl"), (177, "endash"), (178, "dagger"),
+        (179, "daggerdbl"), (180, "periodcentered"), (182, "paragraph"), (183, "bullet"),
+        (184, "quotesinglbase"), (185, "quotedblbase"), (186, "quotedblright"),
+        (187, "guillemotright"), (188, "ellipsis"), (189, "perthousand"), (191, "questiondown"),
+        (193, "grave"), (194, "acute"), (195, "circumflex"), (196, "tilde"), (197, "macron"),
+        (198, "breve"), (199, "dotaccent"), (200, "dieresis"), (202, "ring"), (203, "cedilla"),
+        (205, "hungarumlaut"), (206, "ogonek"), (207, "caron"), (208, "emdash"),
+        (225, "AE"), (227, "ordfeminine"), (232, "Lslash"), (233, "Oslash"), (234, "OE"),
+        (235, "ordmasculine"), (241, "ae"), (245, "dotlessi"), (248, "lslash"), (249, "oslash"),
+        (250, "oe"), (251, "germandbls"),
+    ];
+    for &(c, n) in entries {
+        enc[c as usize] = Some(n.to_string());
+    }
+    for c in b'A'..=b'Z' {
+        enc[c as usize] = Some((c as char).to_string());
+    }
+    for c in b'a'..=b'z' {
+        enc[c as usize] = Some((c as char).to_string());
+    }
+    enc
 }
 
 fn default_winansi_encoding() -> [Option<String>; 256] {
@@ -892,6 +1066,38 @@ fn default_winansi_encoding() -> [Option<String>; 256] {
         (63, "question"), (64, "at"), (91, "bracketleft"), (92, "backslash"), (93, "bracketright"),
         (94, "asciicircum"), (95, "underscore"), (96, "grave"), (123, "braceleft"), (124, "bar"),
         (125, "braceright"), (126, "asciitilde"),
+        // WinAnsi 128..=255 (ISO 32000-1 Annex D.2)
+        (128, "Euro"), (130, "quotesinglbase"), (131, "florin"), (132, "quotedblbase"),
+        (133, "ellipsis"), (134, "dagger"), (135, "daggerdbl"), (136, "circumflex"),
+        (137, "perthousand"), (138, "Scaron"), (139, "guilsinglleft"), (140, "OE"),
+        (142, "Zcaron"), (145, "quoteleft"), (146, "quoteright"), (147, "quotedblleft"),
+        (148, "quotedblright"), (149, "bullet"), (150, "endash"), (151, "emdash"),
+        (152, "tilde"), (153, "trademark"), (154, "scaron"), (155, "guilsinglright"),
+        (156, "oe"), (158, "zcaron"), (159, "Ydieresis"), (160, "space"),
+        (161, "exclamdown"), (162, "cent"), (163, "sterling"), (164, "currency"),
+        (165, "yen"), (166, "brokenbar"), (167, "section"), (168, "dieresis"),
+        (169, "copyright"), (170, "ordfeminine"), (171, "guillemotleft"), (172, "logicalnot"),
+        (173, "hyphen"), (174, "registered"), (175, "macron"), (176, "degree"),
+        (177, "plusminus"), (178, "twosuperior"), (179, "threesuperior"), (180, "acute"),
+        (181, "mu"), (182, "paragraph"), (183, "periodcentered"), (184, "cedilla"),
+        (185, "onesuperior"), (186, "ordmasculine"), (187, "guillemotright"),
+        (188, "onequarter"), (189, "onehalf"), (190, "threequarters"), (191, "questiondown"),
+        (192, "Agrave"), (193, "Aacute"), (194, "Acircumflex"), (195, "Atilde"),
+        (196, "Adieresis"), (197, "Aring"), (198, "AE"), (199, "Ccedilla"),
+        (200, "Egrave"), (201, "Eacute"), (202, "Ecircumflex"), (203, "Edieresis"),
+        (204, "Igrave"), (205, "Iacute"), (206, "Icircumflex"), (207, "Idieresis"),
+        (208, "Eth"), (209, "Ntilde"), (210, "Ograve"), (211, "Oacute"),
+        (212, "Ocircumflex"), (213, "Otilde"), (214, "Odieresis"), (215, "multiply"),
+        (216, "Oslash"), (217, "Ugrave"), (218, "Uacute"), (219, "Ucircumflex"),
+        (220, "Udieresis"), (221, "Yacute"), (222, "Thorn"), (223, "germandbls"),
+        (224, "agrave"), (225, "aacute"), (226, "acircumflex"), (227, "atilde"),
+        (228, "adieresis"), (229, "aring"), (230, "ae"), (231, "ccedilla"),
+        (232, "egrave"), (233, "eacute"), (234, "ecircumflex"), (235, "edieresis"),
+        (236, "igrave"), (237, "iacute"), (238, "icircumflex"), (239, "idieresis"),
+        (240, "eth"), (241, "ntilde"), (242, "ograve"), (243, "oacute"),
+        (244, "ocircumflex"), (245, "otilde"), (246, "odieresis"), (247, "divide"),
+        (248, "oslash"), (249, "ugrave"), (250, "uacute"), (251, "ucircumflex"),
+        (252, "udieresis"), (253, "yacute"), (254, "thorn"), (255, "ydieresis"),
     ];
     for &(c, n) in ascii {
         enc[c as usize] = Some(n.to_string());
@@ -905,59 +1111,198 @@ fn default_winansi_encoding() -> [Option<String>; 256] {
     enc
 }
 
+fn default_macroman_encoding() -> [Option<String>; 256] {
+    let mut enc = default_winansi_encoding();
+    for i in 128..256 {
+        enc[i] = None;
+    }
+    // MacRoman 128..=255 (ISO 32000-1 Annex D.2)
+    const MAC_HI: &[&str] = &[
+        "Adieresis", "Aring", "Ccedilla", "Eacute", "Ntilde", "Odieresis", "Udieresis", "aacute",
+        "agrave", "acircumflex", "adieresis", "atilde", "aring", "ccedilla", "eacute", "egrave",
+        "ecircumflex", "edieresis", "iacute", "igrave", "icircumflex", "idieresis", "ntilde",
+        "oacute", "ograve", "ocircumflex", "odieresis", "otilde", "uacute", "ugrave", "ucircumflex",
+        "udieresis", "dagger", "degree", "cent", "sterling", "section", "bullet", "paragraph",
+        "germandbls", "registered", "copyright", "trademark", "acute", "dieresis", "notequal", "AE",
+        "Oslash", "infinity", "plusminus", "lessequal", "greaterequal", "yen", "mu", "partialdiff",
+        "summation", "product", "pi", "integral", "ordfeminine", "ordmasculine", "Omega", "ae",
+        "oslash", "questiondown", "exclamdown", "logicalnot", "radical", "florin", "approxequal",
+        "Delta", "guillemotleft", "guillemotright", "ellipsis", "space", "Agrave", "Atilde",
+        "Otilde", "OE", "oe", "endash", "emdash", "quotedblleft", "quotedblright", "quoteleft",
+        "quoteright", "divide", "lozenge", "ydieresis", "Ydieresis", "fraction", "currency",
+        "guilsinglleft", "guilsinglright", "fi", "fl", "daggerdbl", "periodcentered",
+        "quotesinglbase", "quotedblbase", "perthousand", "Acircumflex", "Ecircumflex", "Aacute",
+        "Edieresis", "Egrave", "Iacute", "Icircumflex", "Idieresis", "Igrave", "Oacute",
+        "Ocircumflex", "apple", "Ograve", "Uacute", "Ucircumflex", "Ugrave", "dotlessi",
+        "circumflex", "tilde", "macron", "breve", "dotaccent", "ring", "cedilla", "hungarumlaut",
+        "ogonek", "caron",
+    ];
+    for (idx, &name) in MAC_HI.iter().enumerate() {
+        enc[128 + idx] = Some(name.to_string());
+    }
+    enc
+}
+
+fn default_zapf_encoding() -> [Option<String>; 256] {
+    let mut enc: [Option<String>; 256] = std::array::from_fn(|_| None);
+    enc[0x20] = Some("space".to_string());
+    // Standard ZapfDingbats PDF encoding (ISO 32000-1 Annex D.6): codes 0x21..0x7E -> U+2701..U+275E, 0xA1..0xFE -> U+2761..U+27BE
+    for c in 0x21u32..=0x7Eu32 {
+        enc[c as usize] = Some(format!("uni{:04X}", 0x2700 + (c - 0x20)));
+    }
+    for c in 0xA1u32..=0xFEu32 {
+        enc[c as usize] = Some(format!("uni{:04X}", 0x2760 + (c - 0xA0)));
+    }
+    enc
+}
+
+fn default_symbol_encoding() -> [Option<String>; 256] {
+    let mut enc = default_winansi_encoding();
+    let sym: &[(u8, &str)] = &[
+        (0x41, "Alpha"), (0x42, "Beta"), (0x43, "Chi"), (0x44, "Delta"), (0x45, "Epsilon"),
+        (0x46, "Phi"), (0x47, "Gamma"), (0x48, "Eta"), (0x49, "Iota"), (0x4B, "Kappa"),
+        (0x4C, "Lambda"), (0x4D, "Mu"), (0x4E, "Nu"), (0x4F, "Omicron"), (0x50, "Pi"),
+        (0x51, "Theta"), (0x52, "Rho"), (0x53, "Sigma"), (0x54, "Tau"), (0x55, "Upsilon"),
+        (0x57, "Omega"), (0x58, "Xi"), (0x59, "Psi"), (0x5A, "Zeta"),
+        (0x61, "alpha"), (0x62, "beta"), (0x63, "chi"), (0x64, "delta"), (0x65, "epsilon"),
+        (0x66, "phi"), (0x67, "gamma"), (0x68, "eta"), (0x69, "iota"), (0x6B, "kappa"),
+        (0x6C, "lambda"), (0x6D, "mu"), (0x6E, "nu"), (0x6F, "omicron"), (0x70, "pi"),
+        (0x71, "theta"), (0x72, "rho"), (0x73, "sigma"), (0x74, "tau"), (0x75, "upsilon"),
+        (0x77, "omega"), (0x78, "xi"), (0x79, "psi"), (0x7A, "zeta"),
+        (0xA3, "lessequal"), (0xA5, "infinity"), (0xB0, "degree"), (0xB1, "plusminus"),
+        (0xB3, "greaterequal"), (0xB4, "multiply"), (0xB7, "bullet"), (0xB8, "divide"),
+        (0xB9, "notequal"), (0xBB, "approxequal"), (0xD6, "radical"),
+    ];
+    for &(c, n) in sym {
+        enc[c as usize] = Some(n.to_string());
+    }
+    enc
+}
+
+fn unicode_to_std_glyph_name(cp: u32) -> Option<&'static str> {
+    match cp {
+        0x20 | 0xA0 => Some("space"),
+        0x21 => Some("exclam"),
+        0x22 => Some("quotedbl"),
+        0x23 => Some("numbersign"),
+        0x24 => Some("dollar"),
+        0x25 => Some("percent"),
+        0x26 => Some("ampersand"),
+        0x27 => Some("quotesingle"),
+        0x28 => Some("parenleft"),
+        0x29 => Some("parenright"),
+        0x2A => Some("asterisk"),
+        0x2B => Some("plus"),
+        0x2C => Some("comma"),
+        0x2D => Some("hyphen"),
+        0x2E => Some("period"),
+        0x2F => Some("slash"),
+        _ => None,
+    }
+}
+
 fn glyph_name_to_unicode(name: &str) -> Option<u32> {
     if name.len() == 1 {
         return name.chars().next().map(|c| c as u32);
     }
     if let Some(hex) = name.strip_prefix("uni") {
-        if hex.len() == 4 {
-            return u32::from_str_radix(hex, 16).ok();
+        if hex.len() >= 4 {
+            if let Ok(v) = u32::from_str_radix(&hex[..4], 16) {
+                return Some(v);
+            }
+        }
+    }
+    if let Some(hex) = name.strip_prefix("u") {
+        if (4..=6).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if let Ok(v) = u32::from_str_radix(hex, 16) {
+                return Some(v);
+            }
         }
     }
     match name {
-        "space" => Some(0x20),
-        "exclam" => Some(0x21),
-        "quotedbl" => Some(0x22),
-        "numbersign" => Some(0x23),
-        "dollar" => Some(0x24),
-        "percent" => Some(0x25),
-        "ampersand" => Some(0x26),
-        "quotesingle" | "quoteright" => Some(0x27),
-        "parenleft" => Some(0x28),
-        "parenright" => Some(0x29),
-        "asterisk" => Some(0x2a),
-        "plus" => Some(0x2b),
-        "comma" => Some(0x2c),
-        "hyphen" | "minus" => Some(0x2d),
-        "period" => Some(0x2e),
-        "slash" => Some(0x2f),
-        "zero" => Some(0x30),
-        "one" => Some(0x31),
-        "two" => Some(0x32),
-        "three" => Some(0x33),
-        "four" => Some(0x34),
-        "five" => Some(0x35),
-        "six" => Some(0x36),
-        "seven" => Some(0x37),
-        "eight" => Some(0x38),
-        "nine" => Some(0x39),
-        "colon" => Some(0x3a),
-        "semicolon" => Some(0x3b),
-        "less" => Some(0x3c),
-        "equal" => Some(0x3d),
-        "greater" => Some(0x3e),
-        "question" => Some(0x3f),
-        "at" => Some(0x40),
-        "bracketleft" => Some(0x5b),
-        "backslash" => Some(0x5c),
-        "bracketright" => Some(0x5d),
-        "asciicircum" => Some(0x5e),
-        "underscore" => Some(0x5f),
-        "grave" | "quoteleft" => Some(0x60),
-        "braceleft" => Some(0x7b),
-        "bar" => Some(0x7c),
-        "braceright" => Some(0x7d),
+        "space" | "nbspace" | "nonbreakingspace" => Some(0x20),
+        "exclam" => Some(0x21), "quotedbl" => Some(0x22), "numbersign" => Some(0x23),
+        "dollar" => Some(0x24), "percent" => Some(0x25), "ampersand" => Some(0x26),
+        "quotesingle" => Some(0x27), "parenleft" => Some(0x28), "parenright" => Some(0x29),
+        "asterisk" => Some(0x2a), "plus" => Some(0x2b), "comma" => Some(0x2c),
+        "hyphen" | "sfthyphen" => Some(0x2d), "period" => Some(0x2e), "slash" => Some(0x2f),
+        "zero" => Some(0x30), "one" => Some(0x31), "two" => Some(0x32), "three" => Some(0x33),
+        "four" => Some(0x34), "five" => Some(0x35), "six" => Some(0x36), "seven" => Some(0x37),
+        "eight" => Some(0x38), "nine" => Some(0x39), "colon" => Some(0x3a),
+        "semicolon" => Some(0x3b), "less" => Some(0x3c), "equal" => Some(0x3d),
+        "greater" => Some(0x3e), "question" => Some(0x3f), "at" => Some(0x40),
+        "bracketleft" => Some(0x5b), "backslash" => Some(0x5c), "bracketright" => Some(0x5d),
+        "asciicircum" => Some(0x5e), "underscore" => Some(0x5f), "grave" => Some(0x60),
+        "braceleft" => Some(0x7b), "bar" => Some(0x7c), "braceright" => Some(0x7d),
         "asciitilde" => Some(0x7e),
+        // Latin-1 & WinAnsi / MacRoman / AGL
+        "exclamdown" => Some(0x00A1), "cent" => Some(0x00A2), "sterling" => Some(0x00A3),
+        "currency" => Some(0x00A4), "yen" => Some(0x00A5), "brokenbar" => Some(0x00A6),
+        "section" => Some(0x00A7), "dieresis" => Some(0x00A8), "copyright" => Some(0x00A9),
+        "ordfeminine" => Some(0x00AA), "guillemotleft" => Some(0x00AB), "logicalnot" => Some(0x00AC),
+        "registered" => Some(0x00AE), "macron" => Some(0x00AF), "degree" => Some(0x00B0),
+        "plusminus" => Some(0x00B1), "twosuperior" => Some(0x00B2), "threesuperior" => Some(0x00B3),
+        "acute" => Some(0x00B4), "mu" => Some(0x00B5), "paragraph" => Some(0x00B6),
+        "periodcentered" => Some(0x00B7), "cedilla" => Some(0x00B8), "onesuperior" => Some(0x00B9),
+        "ordmasculine" => Some(0x00BA), "guillemotright" => Some(0x00BB),
+        "onequarter" => Some(0x00BC), "onehalf" => Some(0x00BD), "threequarters" => Some(0x00BE),
+        "questiondown" => Some(0x00BF),
+        "Agrave" => Some(0x00C0), "Aacute" => Some(0x00C1), "Acircumflex" => Some(0x00C2),
+        "Atilde" => Some(0x00C3), "Adieresis" => Some(0x00C4), "Aring" => Some(0x00C5),
+        "AE" => Some(0x00C6), "Ccedilla" => Some(0x00C7), "Egrave" => Some(0x00C8),
+        "Eacute" => Some(0x00C9), "Ecircumflex" => Some(0x00CA), "Edieresis" => Some(0x00CB),
+        "Igrave" => Some(0x00CC), "Iacute" => Some(0x00CD), "Icircumflex" => Some(0x00CE),
+        "Idieresis" => Some(0x00CF), "Eth" => Some(0x00D0), "Ntilde" => Some(0x00D1),
+        "Ograve" => Some(0x00D2), "Oacute" => Some(0x00D3), "Ocircumflex" => Some(0x00D4),
+        "Otilde" => Some(0x00D5), "Odieresis" => Some(0x00D6), "multiply" => Some(0x00D7),
+        "Oslash" => Some(0x00D8), "Ugrave" => Some(0x00D9), "Uacute" => Some(0x00DA),
+        "Ucircumflex" => Some(0x00DB), "Udieresis" => Some(0x00DC), "Yacute" => Some(0x00DD),
+        "Thorn" => Some(0x00DE), "germandbls" => Some(0x00DF),
+        "agrave" => Some(0x00E0), "aacute" => Some(0x00E1), "acircumflex" => Some(0x00E2),
+        "atilde" => Some(0x00E3), "adieresis" => Some(0x00E4), "aring" => Some(0x00E5),
+        "ae" => Some(0x00E6), "ccedilla" => Some(0x00E7), "egrave" => Some(0x00E8),
+        "eacute" => Some(0x00E9), "ecircumflex" => Some(0x00EA), "edieresis" => Some(0x00EB),
+        "igrave" => Some(0x00EC), "iacute" => Some(0x00ED), "icircumflex" => Some(0x00EE),
+        "idieresis" => Some(0x00EF), "eth" => Some(0x00F0), "ntilde" => Some(0x00F1),
+        "ograve" => Some(0x00F2), "oacute" => Some(0x00F3), "ocircumflex" => Some(0x00F4),
+        "otilde" => Some(0x00F5), "odieresis" => Some(0x00F6), "divide" => Some(0x00F7),
+        "oslash" => Some(0x00F8), "ugrave" => Some(0x00F9), "uacute" => Some(0x00FA),
+        "ucircumflex" => Some(0x00FB), "udieresis" => Some(0x00FC), "yacute" => Some(0x00FD),
+        "thorn" => Some(0x00FE), "ydieresis" => Some(0x00FF),
+        "dotlessi" => Some(0x0131), "Lslash" => Some(0x0141), "lslash" => Some(0x0142),
+        "OE" => Some(0x0152), "oe" => Some(0x0153), "Scaron" => Some(0x0160),
+        "scaron" => Some(0x0161), "Ydieresis" => Some(0x0178), "Zcaron" => Some(0x017D),
+        "zcaron" => Some(0x017E), "florin" => Some(0x0192), "circumflex" => Some(0x02C6),
+        "caron" => Some(0x02C7), "breve" => Some(0x02D8), "dotaccent" => Some(0x02D9),
+        "ring" => Some(0x02DA), "ogonek" => Some(0x02DB), "tilde" => Some(0x02DC),
+        "hungarumlaut" => Some(0x02DD),
+        "endash" => Some(0x2013), "emdash" => Some(0x2014), "quoteleft" => Some(0x2018),
+        "quoteright" => Some(0x2019), "quotesinglbase" => Some(0x201A),
+        "quotedblleft" => Some(0x201C), "quotedblright" => Some(0x201D),
+        "quotedblbase" => Some(0x201E), "dagger" => Some(0x2020), "daggerdbl" => Some(0x2021),
+        "bullet" => Some(0x2022), "ellipsis" => Some(0x2026), "perthousand" => Some(0x2030),
+        "guilsinglleft" => Some(0x2039), "guilsinglright" => Some(0x203A),
+        "fraction" => Some(0x2044), "Euro" => Some(0x20AC), "trademark" => Some(0x2122),
+        "minus" => Some(0x2212), "radical" => Some(0x221A), "infinity" => Some(0x221E),
+        "approxequal" => Some(0x2248), "notequal" => Some(0x2260), "lessequal" => Some(0x2264),
+        "greaterequal" => Some(0x2265), "lozenge" => Some(0x25CA),
+        "fi" => Some(0xFB01), "fl" => Some(0xFB02),
+        "Alpha" => Some(0x0391), "Beta" => Some(0x0392), "Gamma" => Some(0x0393),
+        "Delta" => Some(0x0394), "Epsilon" => Some(0x0395), "Zeta" => Some(0x0396),
+        "Eta" => Some(0x0397), "Theta" => Some(0x0398), "Iota" => Some(0x0399),
+        "Kappa" => Some(0x039A), "Lambda" => Some(0x039B), "Mu" => Some(0x039C),
+        "Nu" => Some(0x039D), "Xi" => Some(0x039E), "Omicron" => Some(0x039F),
+        "Pi" => Some(0x03A0), "Rho" => Some(0x03A1), "Sigma" => Some(0x03A3),
+        "Tau" => Some(0x03A4), "Upsilon" => Some(0x03A5), "Phi" => Some(0x03A6),
+        "Chi" => Some(0x03A7), "Psi" => Some(0x03A8), "Omega" => Some(0x03A9),
+        "alpha" => Some(0x03B1), "beta" => Some(0x03B2), "gamma" => Some(0x03B3),
+        "delta" => Some(0x03B4), "epsilon" => Some(0x03B5), "zeta" => Some(0x03B6),
+        "eta" => Some(0x03B7), "theta" => Some(0x03B8), "iota" => Some(0x03B9),
+        "kappa" => Some(0x03BA), "lambda" => Some(0x03BB), "nu" => Some(0x03BD),
+        "xi" => Some(0x03BE), "omicron" => Some(0x03BF), "pi" => Some(0x03C0),
+        "rho" => Some(0x03C1), "sigma" => Some(0x03C3), "tau" => Some(0x03C4),
+        "upsilon" => Some(0x03C5), "phi" => Some(0x03C6), "chi" => Some(0x03C7),
+        "psi" => Some(0x03C8), "omega" => Some(0x03C9),
         _ => None,
     }
 }

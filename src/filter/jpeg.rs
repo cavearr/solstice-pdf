@@ -540,8 +540,10 @@ pub fn decode_jpeg(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
 
     let nf = comps.len();
     let mut out = Vec::with_capacity(width * height * nf);
-    // In PDF, 3-component JPEG is YCbCr unless Adobe APP14 transform == 0
-    let is_ycbcr = nf == 3 && adobe_transform != Some(0);
+    // In PDF, 3-component JPEG is YCbCr unless Adobe APP14 transform == 0 or component IDs are 'R','G','B'
+    let is_rgb_ids =
+        nf == 3 && comps[0].id == b'R' && comps[1].id == b'G' && comps[2].id == b'B';
+    let is_ycbcr = nf == 3 && adobe_transform != Some(0) && !is_rgb_ids;
 
     for y in 0..height {
         for x in 0..width {

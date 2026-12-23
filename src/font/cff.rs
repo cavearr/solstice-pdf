@@ -14,6 +14,7 @@ pub struct CffPrivate {
     pub local_subrs: Vec<Vec<u8>>,
     pub default_width_x: f64,
     pub nominal_width_x: f64,
+    pub font_matrix: Option<[f64; 6]>,
 }
 
 #[derive(Clone)]
@@ -84,6 +85,7 @@ impl CffFont {
                 local_subrs: Vec::new(),
                 default_width_x: 0.0,
                 nominal_width_x: 0.0,
+                font_matrix: None,
             };
             if poff < data.len() && poff.saturating_add(psize) <= data.len() {
                 let pdict = parse_dict(&data[poff..poff + psize]);
@@ -109,10 +111,10 @@ impl CffFont {
                     priv_vals[1].max(0.0) as usize,
                 )
             } else {
-                CffPrivate { local_subrs: Vec::new(), default_width_x: 0.0, nominal_width_x: 0.0 }
+                CffPrivate { local_subrs: Vec::new(), default_width_x: 0.0, nominal_width_x: 0.0, font_matrix: None }
             }
         } else {
-            CffPrivate { local_subrs: Vec::new(), default_width_x: 0.0, nominal_width_x: 0.0 }
+            CffPrivate { local_subrs: Vec::new(), default_width_x: 0.0, nominal_width_x: 0.0, font_matrix: None }
         };
         let local_subrs = top_priv.local_subrs;
         let default_width_x = top_priv.default_width_x;
@@ -127,15 +129,19 @@ impl CffFont {
                     if let Ok((fd_dicts, _)) = parse_index(data, fdarr_off) {
                         for fdb in &fd_dicts {
                             let fd = parse_dict(fdb);
-                            let priv_info = if let Some(pv) = fd.get_floats(18) {
+                            let mut priv_info = if let Some(pv) = fd.get_floats(18) {
                                 if pv.len() >= 2 {
                                     parse_private(pv[0].max(0.0) as usize, pv[1].max(0.0) as usize)
                                 } else {
-                                    CffPrivate { local_subrs: Vec::new(), default_width_x: 0.0, nominal_width_x: 0.0 }
+                                    CffPrivate { local_subrs: Vec::new(), default_width_x: 0.0, nominal_width_x: 0.0, font_matrix: None }
                                 }
                             } else {
-                                CffPrivate { local_subrs: Vec::new(), default_width_x: 0.0, nominal_width_x: 0.0 }
+                                CffPrivate { local_subrs: Vec::new(), default_width_x: 0.0, nominal_width_x: 0.0, font_matrix: None }
                             };
+                            priv_info.font_matrix = fd
+                                .get_floats(0x0c07)
+                                .filter(|v| v.len() >= 6)
+                                .map(|v| [v[0], v[1], v[2], v[3], v[4], v[5]]);
                             fd_privates.push(priv_info);
                         }
                     }
@@ -177,13 +183,59 @@ impl CffFont {
             }
         }
 
-        // Parse charset (GID -> SID/CID)
+        // Parse charset (GID -> SID/CID), including predefined ISOAdobe (0), Expert (1), ExpertSubset (2)
         let mut name_to_gid = HashMap::new();
         name_to_gid.insert(".notdef".to_string(), 0);
         let mut cid_to_gid = HashMap::new();
         cid_to_gid.insert(0u32, 0usize);
         let ng = charstrings.len();
-        if charset_off > 2 && charset_off < data.len() && ng > 1 {
+        if charset_off == 0 && ng > 1 {
+            // ISOAdobe predefined charset: GID i -> SID i (1..=228)
+            for gid in 1..ng.min(229) {
+                if is_cid {
+                    cid_to_gid.insert(gid as u32, gid);
+                } else if let Some(name) = cff_string(gid, &strings) {
+                    name_to_gid.insert(name, gid);
+                }
+            }
+        } else if charset_off == 1 && ng > 1 {
+            const EXPERT_SIDS: &[u16] = &[
+                1, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 13, 14, 15, 99, 239, 240, 241,
+                242, 243, 244, 245, 246, 247, 248, 27, 28, 249, 250, 251, 252, 253, 254, 255, 256,
+                257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 109, 110, 267, 268, 269, 270,
+                271, 272, 273, 274, 275, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285, 286,
+                287, 288, 289, 290, 291, 292, 293, 294, 295, 296, 297, 298, 299, 300, 301, 302,
+                303, 304, 305, 306, 307, 308, 309, 310, 311, 312, 313, 314, 315, 316, 317, 318,
+                158, 155, 163, 319, 320, 321, 322, 323, 324, 325, 326, 150, 164, 169, 327, 328,
+                329, 330, 331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344,
+                345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360,
+                361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376,
+                377, 378,
+            ];
+            for (idx, &sid) in EXPERT_SIDS.iter().enumerate() {
+                let gid = idx + 1;
+                if gid >= ng { break; }
+                if let Some(name) = cff_string(sid as usize, &strings) {
+                    name_to_gid.insert(name, gid);
+                }
+            }
+        } else if charset_off == 2 && ng > 1 {
+            const EXPERT_SUBSET_SIDS: &[u16] = &[
+                1, 231, 232, 235, 236, 237, 238, 13, 14, 15, 99, 239, 240, 241, 242, 243, 244, 245,
+                246, 247, 248, 27, 28, 249, 250, 251, 253, 254, 255, 256, 257, 258, 259, 260, 261,
+                262, 263, 264, 265, 266, 109, 110, 267, 268, 269, 270, 272, 300, 301, 302, 305,
+                314, 315, 158, 155, 163, 320, 321, 322, 323, 324, 325, 326, 150, 164, 169, 327,
+                328, 329, 330, 331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343,
+                344, 345, 346,
+            ];
+            for (idx, &sid) in EXPERT_SUBSET_SIDS.iter().enumerate() {
+                let gid = idx + 1;
+                if gid >= ng { break; }
+                if let Some(name) = cff_string(sid as usize, &strings) {
+                    name_to_gid.insert(name, gid);
+                }
+            }
+        } else if charset_off > 2 && charset_off < data.len() && ng > 1 {
             let fmt = data[charset_off];
             let mut p = charset_off + 1;
             let mut gid = 1usize;
@@ -263,20 +315,21 @@ impl CffFont {
         }
     }
 
-    fn private_for_gid(&self, gid: usize) -> (&[Vec<u8>], f64, f64) {
+    fn private_for_gid(&self, gid: usize) -> (&[Vec<u8>], f64, f64, [f64; 6]) {
         if !self.fd_privates.is_empty() {
             let fd = self.fd_select.get(gid).copied().unwrap_or(0) as usize;
             if let Some(p) = self.fd_privates.get(fd) {
-                return (&p.local_subrs, p.default_width_x, p.nominal_width_x);
+                let fm = p.font_matrix.unwrap_or(self.font_matrix);
+                return (&p.local_subrs, p.default_width_x, p.nominal_width_x, fm);
             }
         }
-        (&self.local_subrs, self.default_width_x, self.nominal_width_x)
+        (&self.local_subrs, self.default_width_x, self.nominal_width_x, self.font_matrix)
     }
 
     pub fn glyph_outline_1000(&self, gid: usize) -> (Path, f64) {
-        let (lsubrs, def_w, nom_w) = self.private_for_gid(gid);
+        let (lsubrs, def_w, nom_w, fm) = self.private_for_gid(gid);
         let Some(cs) = self.charstrings.get(gid) else {
-            return (Path::new(), def_w);
+            return (Path::new(), def_w * fm[0] * 1000.0);
         };
         let mut runner = Type2Runner {
             font: self,
@@ -295,7 +348,28 @@ impl CffFont {
         if runner.open {
             runner.path.close();
         }
-        (runner.path, runner.width)
+        // Apply CFF FontMatrix -> 1000-unit PDF glyph space (handles 2048-UPM & oblique CFF fonts!)
+        let is_std_1000 = (fm[0] - 0.001).abs() < 1e-9
+            && fm[1].abs() < 1e-9
+            && fm[2].abs() < 1e-9
+            && (fm[3] - 0.001).abs() < 1e-9
+            && fm[4].abs() < 1e-9
+            && fm[5].abs() < 1e-9;
+        if is_std_1000 {
+            (runner.path, runner.width)
+        } else {
+            let m = crate::render::state::Matrix([
+                fm[0] * 1000.0,
+                fm[1] * 1000.0,
+                fm[2] * 1000.0,
+                fm[3] * 1000.0,
+                fm[4] * 1000.0,
+                fm[5] * 1000.0,
+            ]);
+            let mut scaled = Path::new();
+            scaled.extend_transformed(&runner.path, m);
+            (scaled, runner.width * fm[0] * 1000.0)
+        }
     }
 }
 
@@ -444,6 +518,7 @@ fn parse_cff_real(data: &[u8], mut i: usize) -> (f64, usize) {
 }
 
 fn cff_string(sid: usize, custom: &[Vec<u8>]) -> Option<String> {
+    // Complete 391 CFF Standard Strings (Adobe Technical Note #5176 Appendix A)
     const STD_STRINGS: &[&str] = &[
         ".notdef", "space", "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand",
         "quoteright", "parenleft", "parenright", "asterisk", "plus", "comma", "hyphen", "period",
@@ -453,7 +528,52 @@ fn cff_string(sid: usize, custom: &[Vec<u8>]) -> Option<String> {
         "W", "X", "Y", "Z", "bracketleft", "backslash", "bracketright", "asciicircum", "underscore",
         "quoteleft", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
         "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "braceleft", "bar", "braceright",
-        "asciitilde",
+        "asciitilde", "exclamdown", "cent", "sterling", "fraction", "yen", "florin", "section",
+        "currency", "quotesingle", "quotedblleft", "guillemotleft", "guilsinglleft",
+        "guilsinglright", "fi", "fl", "endash", "dagger", "daggerdbl", "periodcentered",
+        "paragraph", "bullet", "quotesinglbase", "quotedblbase", "quotedblright", "guillemotright",
+        "ellipsis", "perthousand", "questiondown", "grave", "acute", "circumflex", "tilde",
+        "macron", "breve", "dotaccent", "dieresis", "ring", "cedilla", "hungarumlaut", "ogonek",
+        "caron", "emdash", "AE", "ordfeminine", "Lslash", "Oslash", "OE", "ordmasculine", "ae",
+        "dotlessi", "lslash", "oslash", "oe", "germandbls", "onesuperior", "logicalnot", "mu",
+        "trademark", "Eth", "onehalf", "plusminus", "Thorn", "onequarter", "divide", "brokenbar",
+        "degree", "thorn", "threequarters", "twosuperior", "registered", "minus", "eth",
+        "multiply", "threesuperior", "copyright", "Aacute", "Acircumflex", "Adieresis", "Agrave",
+        "Aring", "Atilde", "Ccedilla", "Eacute", "Ecircumflex", "Edieresis", "Egrave", "Iacute",
+        "Icircumflex", "Idieresis", "Igrave", "Ntilde", "Oacute", "Ocircumflex", "Odieresis",
+        "Ograve", "Otilde", "Scaron", "Uacute", "Ucircumflex", "Udieresis", "Ugrave", "Yacute",
+        "Ydieresis", "Zcaron", "aacute", "acircumflex", "adieresis", "agrave", "aring", "atilde",
+        "ccedilla", "eacute", "ecircumflex", "edieresis", "egrave", "iacute", "icircumflex",
+        "idieresis", "igrave", "ntilde", "oacute", "ocircumflex", "odieresis", "ograve", "otilde",
+        "scaron", "uacute", "ucircumflex", "udieresis", "ugrave", "yacute", "ydieresis", "zcaron",
+        "exclamsmall", "Hungarumlautsmall", "dollaroldstyle", "dollarsuperior", "ampersandsmall",
+        "Acutesmall", "parenleftsuperior", "parenrightsuperior", "twodotenleader",
+        "onedotenleader", "zerooldstyle", "oneoldstyle", "twooldstyle", "threeoldstyle",
+        "fouroldstyle", "fiveoldstyle", "sixoldstyle", "sevenoldstyle", "eightoldstyle",
+        "nineoldstyle", "commasuperior", "threequartersemdash", "periodsuperior", "questionsmall",
+        "asuperior", "bsuperior", "centsuperior", "dsuperior", "esuperior", "isuperior",
+        "lsuperior", "msuperior", "nsuperior", "osuperior", "rsuperior", "ssuperior", "tsuperior",
+        "ff", "ffi", "ffl", "parenleftinferior", "parenrightinferior", "Circumflexsmall",
+        "hyphensuperior", "Gravesmall", "Asmall", "Bsmall", "Csmall", "Dsmall", "Esmall", "Fsmall",
+        "Gsmall", "Hsmall", "Ismall", "Jsmall", "Ksmall", "Lsmall", "Msmall", "Nsmall", "Osmall",
+        "Psmall", "Qsmall", "Rsmall", "Ssmall", "Tsmall", "Usmall", "Vsmall", "Wsmall", "Xsmall",
+        "Ysmall", "Zsmall", "colonmonetary", "onefitted", "rupiah", "Tildesmall",
+        "exclamdownsmall", "centoldstyle", "Lslashsmall", "Scaronsmall", "Zcaronsmall",
+        "Dieresissmall", "Brevesmall", "Caronsmall", "Dotaccentsmall", "Macronsmall",
+        "figuredash", "hypheninferior", "Ogoneksmall", "Ringsmall", "Cedillasmall",
+        "questiondownsmall", "oneeighth", "threeeighths", "fiveeighths", "seveneighths",
+        "onethird", "twothirds", "zerosuperior", "foursuperior", "fivesuperior", "sixsuperior",
+        "sevensuperior", "eightsuperior", "ninesuperior", "zeroinferior", "oneinferior",
+        "twoinferior", "threeinferior", "fourinferior", "fiveinferior", "sixinferior",
+        "seveninferior", "eightinferior", "nineinferior", "centinferior", "dollarinferior",
+        "periodinferior", "commainferior", "Agravesmall", "Aacutesmall", "Acircumflexsmall",
+        "Atildesmall", "Adieresissmall", "Aringsmall", "AEsmall", "Ccedillasmall", "Egravesmall",
+        "Eacutesmall", "Ecircumflexsmall", "Edieresissmall", "Igravesmall", "Iacutesmall",
+        "Icircumflexsmall", "Idieresissmall", "Ethsmall", "Ntildesmall", "Ogravesmall",
+        "Oacutesmall", "Ocircumflexsmall", "Otildesmall", "Odieresissmall", "OEsmall",
+        "Oslashsmall", "Ugravesmall", "Uacutesmall", "Ucircumflexsmall", "Udieresissmall",
+        "Yacutesmall", "Thornsmall", "Ydieresissmall", "001.000", "001.001", "001.002", "001.003",
+        "Black", "Bold", "Book", "Light", "Medium", "Regular", "Roman", "Semibold",
     ];
     if sid < STD_STRINGS.len() {
         return Some(STD_STRINGS[sid].to_string());

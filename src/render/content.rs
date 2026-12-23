@@ -1597,6 +1597,7 @@ impl<'a> Interpreter<'a> {
         let hs = self.state.text.h_scale / 100.0;
         let rise = self.state.text.rise;
         let cs = self.state.text.char_space;
+        let ws = self.state.text.word_space;
         let rmode = self.state.text.render_mode;
         let vertical = font.is_vertical();
 
@@ -1628,16 +1629,17 @@ impl<'a> Interpreter<'a> {
             let mut combined_dev_path = Path::new();
 
             // Helper closure to advance text matrix after each glyph
-            let advance_tm = |tm: &mut Matrix, adv: (f64, f64)| {
+            let advance_tm = |tm: &mut Matrix, adv: (f64, f64), is_space: bool| {
+                let extra_ws = if is_space { ws } else { 0.0 };
                 let (tx, ty) = if vertical {
-                    (0.0, (adv.1 / 1000.0) * fs + cs)
+                    (0.0, (adv.1 / 1000.0) * fs + cs + extra_ws)
                 } else {
-                    (((adv.0 / 1000.0) * fs + cs) * hs, 0.0)
+                    (((adv.0 / 1000.0) * fs + cs + extra_ws) * hs, 0.0)
                 };
                 *tm = tm.concat(Matrix([1.0, 0.0, 0.0, 1.0, tx, ty]));
             };
 
-            let mut render_one = |interp: &mut Self, key_id: u32, cg: &crate::font::CachedGlyph| {
+            let mut render_one = |interp: &mut Self, key_id: u32, cg: &crate::font::CachedGlyph, is_space: bool| {
                 let trm = interp
                     .state
                     .ctm
@@ -1808,26 +1810,28 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 }
-                advance_tm(&mut interp.state.text.text_matrix, cg.advance);
+                advance_tm(&mut interp.state.text.text_matrix, cg.advance, is_space);
             };
 
             if font.is_type0 {
                 if let Some(ref cm) = font.cmap {
-                    for (_code, cid) in cm.decode_cids(bytes) {
+                    // ISO 32000-1 §9.3.3: Tw word spacing ONLY applies to single-byte code 0x20, NOT multi-byte codes!
+                    let is_1byte_cmap = cm.codespaces.iter().any(|cs| cs.len == 1 && 0x20 >= cs.lo && 0x20 <= cs.hi);
+                    for (code, cid) in cm.decode_cids(bytes) {
                         let cg = font.get_cid_cached(cid);
-                        render_one(self, cid, &cg);
+                        render_one(self, cid, &cg, is_1byte_cmap && code == 0x20);
                     }
                 } else {
                     for &b in bytes {
                         let cid = b as u32;
                         let cg = font.get_cid_cached(cid);
-                        render_one(self, cid, &cg);
+                        render_one(self, cid, &cg, b == 0x20);
                     }
                 }
             } else {
                 for &code in bytes {
                     let cg = font.get_simple_cached(code);
-                    render_one(self, code as u32, cg);
+                    render_one(self, code as u32, cg, code == 0x20);
                 }
             }
 
@@ -2267,6 +2271,74 @@ impl<'a> Interpreter<'a> {
             return;
         }
 
+        // Non-uniform / sheared CTM stroking (ISO 32000 §8.4.3.2): stroke in user space then transform by CTM!
+        let [ca, cb_m, cc, cd, _, _] = self.state.ctm.0;
+        let sx = (ca * ca + cb_m * cb_m).sqrt();
+        let sy = (cc * cc + cd * cd).sqrt();
+        let max_s = sx.max(sy);
+        let is_non_uniform = self.state.line_width > 0.0
+            && max_s > 1e-6
+            && ((sx - sy).abs() > 0.02 * max_s || (ca * cc + cb_m * cd).abs() > 0.02 * sx * sy);
+
+        if is_non_uniform {
+            if self.dash_layer.active {
+                self.dash_layer
+                    .flush(&mut self.surface, self.state.clip.as_deref());
+            }
+            let tol_u = (0.15 / max_s).clamp(1e-4, 2.0);
+            let subs_u = flatten_path(&self.path, Matrix::IDENTITY, tol_u);
+            let (dashed_u, duty) = dash_subpaths(
+                &subs_u,
+                &self.state.dash_array,
+                self.state.dash_phase,
+                1.0,
+                None,
+            );
+            if duty <= 0.0 || dashed_u.is_empty() {
+                return;
+            }
+            let mut polys = stroke_to_polygons(
+                &dashed_u,
+                self.state.line_width,
+                self.state.line_cap,
+                self.state.line_join,
+                self.state.miter_limit,
+            );
+            let ctm = self.state.ctm;
+            for sp in &mut polys {
+                for pt in &mut sp.pts {
+                    *pt = ctm.transform(pt.0, pt.1);
+                }
+            }
+            if let Some(mask) = rasterize_subpaths_analytical(
+                &polys,
+                self.surface.width,
+                self.surface.height,
+                bbox,
+                FillRule::NonZero,
+            ) {
+                if let Some(pat_name) = self.state.stroke_pattern.clone() {
+                    let alpha = self.state.stroke_alpha * duty;
+                    let _ = crate::render::pattern::paint_pattern(
+                        self, &pat_name, resources, &mask, alpha, true,
+                    );
+                } else {
+                    let rgb = self.state.stroke_rgb();
+                    let alpha = self.state.stroke_alpha * duty;
+                    fill_surface_solid(
+                        &mut self.surface,
+                        &mask,
+                        rgb,
+                        alpha,
+                        self.state.blend_mode,
+                        self.state.clip.as_deref(),
+                        self.state.soft_mask.as_deref(),
+                    );
+                }
+            }
+            return;
+        }
+
         let subs = flatten_path(&self.path, self.state.ctm, 0.15);
         let lw_px = if self.state.line_width == 0.0 { 1.0 } else { (self.state.line_width * scale).max(1e-6) };
         let cb = self.clip_bbox();
@@ -2464,18 +2536,46 @@ impl<'a> Interpreter<'a> {
         let g_obj = self.doc.resolve(g_raw).ok()?;
         let g_stream = g_obj.as_stream()?;
 
-        // Optional backdrop color /BC (defaults to black [0,0,0])
+        // Optional backdrop color /BC: ISO 32000 §11.6.5.2 defaults to all-zeros in /G's Group /CS
+        // (for DeviceCMYK, [0,0,0,0] is WHITE [1,1,1]; for RGB/Gray it is BLACK [0,0,0]).
+        let g_is_cmyk = dict_get(&g_stream.dict, b"Group")
+            .and_then(|o| self.doc.resolve(o).ok())
+            .and_then(|g| g.dict_get(b"CS").and_then(|c| self.doc.resolve(c).ok()))
+            .map(|cs_obj| match cs_obj {
+                PdfObj::Name(ref n) => n == b"DeviceCMYK",
+                PdfObj::Array(ref a) if a.len() >= 2 && a[0].as_name() == Some(b"ICCBased") => {
+                    self.doc
+                        .resolve(&a[1])
+                        .ok()
+                        .and_then(|s| s.dict_get(b"N").and_then(|n| n.as_i64()))
+                        == Some(4)
+                }
+                _ => false,
+            })
+            .unwrap_or(false);
         let bc = match sm_dict.dict_get(b"BC").and_then(|o| self.doc.resolve(o).ok()) {
+            Some(PdfObj::Array(arr)) if arr.len() >= 4 => crate::color::cmyk_swop_to_srgb(
+                self.doc.resolve_f64(&arr[0]).unwrap_or(0.0).clamp(0.0, 1.0),
+                self.doc.resolve_f64(&arr[1]).unwrap_or(0.0).clamp(0.0, 1.0),
+                self.doc.resolve_f64(&arr[2]).unwrap_or(0.0).clamp(0.0, 1.0),
+                self.doc.resolve_f64(&arr[3]).unwrap_or(0.0).clamp(0.0, 1.0),
+            ),
             Some(PdfObj::Array(arr)) if arr.len() >= 3 => [
-                arr[0].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32,
-                arr[1].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32,
-                arr[2].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32,
+                self.doc.resolve_f64(&arr[0]).unwrap_or(0.0).clamp(0.0, 1.0) as f32,
+                self.doc.resolve_f64(&arr[1]).unwrap_or(0.0).clamp(0.0, 1.0) as f32,
+                self.doc.resolve_f64(&arr[2]).unwrap_or(0.0).clamp(0.0, 1.0) as f32,
             ],
             Some(PdfObj::Array(arr)) if arr.len() == 1 => {
-                let g = arr[0].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+                let g = self.doc.resolve_f64(&arr[0]).unwrap_or(0.0).clamp(0.0, 1.0) as f32;
                 [g, g, g]
             }
-            _ => [0.0, 0.0, 0.0],
+            _ => {
+                if g_is_cmyk {
+                    [1.0, 1.0, 1.0]
+                } else {
+                    [0.0, 0.0, 0.0]
+                }
+            }
         };
 
         // Optional transfer function /TR
@@ -2928,12 +3028,12 @@ impl<'a> Interpreter<'a> {
                 if let Some(arr) = m_obj.as_array() {
                     if arr.len() >= 6 {
                         let m = Matrix([
-                            arr[0].as_f64().unwrap_or(1.0),
-                            arr[1].as_f64().unwrap_or(0.0),
-                            arr[2].as_f64().unwrap_or(0.0),
-                            arr[3].as_f64().unwrap_or(1.0),
-                            arr[4].as_f64().unwrap_or(0.0),
-                            arr[5].as_f64().unwrap_or(0.0),
+                            self.doc.resolve_f64(&arr[0]).unwrap_or(1.0),
+                            self.doc.resolve_f64(&arr[1]).unwrap_or(0.0),
+                            self.doc.resolve_f64(&arr[2]).unwrap_or(0.0),
+                            self.doc.resolve_f64(&arr[3]).unwrap_or(1.0),
+                            self.doc.resolve_f64(&arr[4]).unwrap_or(0.0),
+                            self.doc.resolve_f64(&arr[5]).unwrap_or(0.0),
                         ]);
                         self.state.ctm = self.state.ctm.concat(m);
                     }
@@ -2945,10 +3045,10 @@ impl<'a> Interpreter<'a> {
             if let Ok(bb_obj) = self.doc.resolve(bb_raw) {
                 if let Some(arr) = bb_obj.as_array() {
                     if arr.len() >= 4 {
-                        let x0 = arr[0].as_f64().unwrap_or(0.0);
-                        let y0 = arr[1].as_f64().unwrap_or(0.0);
-                        let x1 = arr[2].as_f64().unwrap_or(0.0);
-                        let y1 = arr[3].as_f64().unwrap_or(0.0);
+                        let x0 = self.doc.resolve_f64(&arr[0]).unwrap_or(0.0);
+                        let y0 = self.doc.resolve_f64(&arr[1]).unwrap_or(0.0);
+                        let x1 = self.doc.resolve_f64(&arr[2]).unwrap_or(0.0);
+                        let y1 = self.doc.resolve_f64(&arr[3]).unwrap_or(0.0);
                         let mut p = Path::new();
                         p.rect(x0, y0, x1 - x0, y1 - y0);
                         let subs = flatten_path(&p, self.state.ctm, 0.15);
@@ -3774,6 +3874,14 @@ impl<'a> Interpreter<'a> {
         };
         let ncomp = if is_mask { 1 } else { cs.num_components().max(1) };
 
+        let default_dec = || -> Vec<(f64, f64)> {
+            match &cs {
+                // ISO 32000-1 §8.9.5.2 Table 90: default Decode for Indexed images is [0, 2^bpc - 1]
+                ColorSpace::Indexed { .. } => vec![(0.0, ((1u32 << bpc) - 1) as f64)],
+                _ => cs.default_decode(),
+            }
+        };
+
         let decode: Vec<(f64, f64)> = match dict_get(dict, b"Decode").or_else(|| dict_get(dict, b"D"))
         {
             Some(dobj) => {
@@ -3783,24 +3891,25 @@ impl<'a> Interpreter<'a> {
                     let mut i = 0;
                     while i + 1 < arr.len() {
                         pairs.push((
-                            arr[i].as_f64().unwrap_or(0.0),
-                            arr[i + 1].as_f64().unwrap_or(1.0),
+                            self.doc.resolve_f64(&arr[i]).unwrap_or(0.0),
+                            self.doc.resolve_f64(&arr[i + 1]).unwrap_or(1.0),
                         ));
                         i += 2;
                     }
                     if pairs.is_empty() {
-                        cs.default_decode()
+                        default_dec()
                     } else {
                         pairs
                     }
                 } else {
-                    cs.default_decode()
+                    default_dec()
                 }
             }
-            None => cs.default_decode(),
+            None => default_dec(),
         };
 
-        // Optional /SMask image (soft mask on image)
+        // Optional /SMask image (soft mask on image) + optional /Matte un-premultiplication
+        let mut img_matte: Option<[f32; 3]> = None;
         let img_smask: Option<(usize, usize, Vec<f32>)> = dict_get(dict, b"SMask")
             .and_then(|o| self.doc.resolve(o).ok())
             .and_then(|o| o.as_stream().cloned())
@@ -3814,22 +3923,42 @@ impl<'a> Interpreter<'a> {
                     .and_then(|o| o.as_i64())
                     .unwrap_or(8)
                     .clamp(1, 16) as usize;
+                let (sd0, sd1) = dict_get(&sm_st.dict, b"Decode")
+                    .and_then(|o| self.doc.resolve(o).ok())
+                    .and_then(|o| o.as_array().map(|a| a.to_vec()))
+                    .filter(|a| a.len() >= 2)
+                    .map(|a| (a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(1.0)))
+                    .unwrap_or((0.0, 1.0));
+                if let Some(m_arr) = dict_get(&sm_st.dict, b"Matte")
+                    .and_then(|o| self.doc.resolve(o).ok())
+                    .and_then(|o| o.as_array().map(|a| a.to_vec()))
+                {
+                    let vals: Vec<f64> = m_arr
+                        .iter()
+                        .map(|o| self.doc.resolve_f64(o).unwrap_or(0.0))
+                        .collect();
+                    if vals.len() >= ncomp {
+                        img_matte = Some(cs.to_rgb(&vals[..ncomp]));
+                    }
+                }
                 let sdata = self.doc.decode_stream(&sm_st, 64 * 1024 * 1024).ok()?;
                 let srow_bytes = (sw * sbpc + 7) / 8;
-                let maxv = ((1u32 << sbpc) - 1) as f32;
+                let maxv = ((1u32 << sbpc) - 1) as f64;
                 let mut alphas = Vec::with_capacity(sw * sh);
                 for y in 0..sh {
                     for x in 0..sw {
-                        let v = read_pixel_component(&sdata, y * srow_bytes, x, sbpc) as f32 / maxv;
-                        alphas.push(v.clamp(0.0, 1.0));
+                        let s = read_pixel_component(&sdata, y * srow_bytes, x, sbpc) as f64;
+                        let v = sd0 + (s / maxv) * (sd1 - sd0);
+                        alphas.push(v.clamp(0.0, 1.0) as f32);
                     }
                 }
                 Some((sw, sh, alphas))
             });
 
-        // Optional /Mask [min0 max0 min1 max1 ...] color-key mask
-        let color_key_mask: Option<Vec<(u32, u32)>> = dict_get(dict, b"Mask")
-            .and_then(|o| self.doc.resolve(o).ok())
+        // Optional /Mask: either color-key array `[min0 max0 ...]` OR explicit stencil mask Image stream (ISO 32000 §8.9.6.3)
+        let mask_resolved = dict_get(dict, b"Mask").and_then(|o| self.doc.resolve(o).ok());
+        let color_key_mask: Option<Vec<(u32, u32)>> = mask_resolved
+            .as_ref()
             .and_then(|o| o.as_array().map(|a| a.to_vec()))
             .filter(|a| a.len() >= ncomp * 2)
             .map(|a| {
@@ -3840,6 +3969,39 @@ impl<'a> Interpreter<'a> {
                         (lo, hi)
                     })
                     .collect()
+            });
+        let explicit_mask: Option<(usize, usize, Vec<u8>)> = mask_resolved
+            .as_ref()
+            .and_then(|o| o.as_stream().cloned())
+            .and_then(|m_st| {
+                let mw = dict_get(&m_st.dict, b"Width")?.as_i64()? as usize;
+                let mh = dict_get(&m_st.dict, b"Height")?.as_i64()? as usize;
+                if mw == 0 || mh == 0 || (mw as u64) * (mh as u64) > MAX_IMAGE_PIXELS {
+                    return None;
+                }
+                let mbpc = dict_get(&m_st.dict, b"BitsPerComponent")
+                    .and_then(|o| o.as_i64())
+                    .unwrap_or(1)
+                    .clamp(1, 8) as usize;
+                let (md0, md1) = dict_get(&m_st.dict, b"Decode")
+                    .and_then(|o| self.doc.resolve(o).ok())
+                    .and_then(|o| o.as_array().map(|a| a.to_vec()))
+                    .filter(|a| a.len() >= 2)
+                    .map(|a| (a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(1.0)))
+                    .unwrap_or((0.0, 1.0));
+                let mdata = self.doc.decode_stream(&m_st, 64 * 1024 * 1024).ok()?;
+                let mrow_bytes = (mw * mbpc + 7) / 8;
+                let maxv = ((1u32 << mbpc) - 1) as f64;
+                let mut vis = Vec::with_capacity(mw * mh);
+                for y in 0..mh {
+                    for x in 0..mw {
+                        let s = read_pixel_component(&mdata, y * mrow_bytes, x, mbpc) as f64;
+                        let v = md0 + (s / maxv) * (md1 - md0);
+                        // ISO 32000-1 §8.9.6.3: for an explicit /Mask image stream, decoded 1 paints (visible), 0 masks out
+                        vis.push(if v >= 0.5 { 1 } else { 0 });
+                    }
+                }
+                Some((mw, mh, vis))
             });
 
         // Compute inverse CTM mapping device pixels back to unit square [0,1]×[0,1]
@@ -3880,6 +4042,173 @@ impl<'a> Interpreter<'a> {
         let mut raw_comp = [0u32; 8];
         let mut comp_vals = [0.0f64; 8];
 
+        // Fast exact area/box-filter downsampler for axis-aligned downscaled images & 1-bit masks!
+        // Eliminates aliasing on high-res indexed/mask/photo images (`perf_images_indexed`, `issue4246`, etc.).
+        let dst_w = x1 - x0;
+        let dst_h = y1 - y0;
+        let is_axis_aligned = self.state.ctm.0[1].abs() < 1e-6 && self.state.ctm.0[2].abs() < 1e-6;
+        let use_box_filter = is_axis_aligned
+            && (iw > dst_w.saturating_mul(3) / 2 || ih > dst_h.saturating_mul(3) / 2)
+            && (iw as u64) * (ih as u64) <= 16_000_000;
+
+        // If an ImageMask is painted with a Pattern fill (`issue13372`, `issue13561_reduced`),
+        // collect the exact mask coverage into a `CoverageMask` and paint with `paint_pattern`!
+        let mask_pat_name = if is_mask {
+            self.state.fill_pattern.clone()
+        } else {
+            None
+        };
+        let mut pat_cov = if mask_pat_name.is_some() {
+            vec![0.0f32; dst_w * dst_h]
+        } else {
+            Vec::new()
+        };
+
+        if use_box_filter {
+            for py in y0..y1 {
+                let srow = py * w_surf;
+                let (_, v0_raw) = inv.transform(x0 as f64 + 0.5, py as f64);
+                let (_, v1_raw) = inv.transform(x0 as f64 + 0.5, (py + 1) as f64);
+                let v_span = (v1_raw - v0_raw).abs();
+                let v_lo = v0_raw.min(v1_raw).clamp(0.0, 1.0);
+                let v_hi = v0_raw.max(v1_raw).clamp(0.0, 1.0);
+                if v_hi <= v_lo || v_span <= 1e-12 {
+                    continue;
+                }
+                let frac_y = ((v_hi - v_lo) / v_span).clamp(0.0, 1.0) as f32;
+                let iy0 = (((1.0 - v_hi) * ih as f64).floor() as usize).min(ih - 1);
+                let iy1 = (((1.0 - v_lo) * ih as f64).ceil() as usize).clamp(iy0 + 1, ih);
+
+                for px in x0..x1 {
+                    let clip_a = match &clip_ref {
+                        Some(cl) => cl.alpha[srow + px],
+                        None => 1.0,
+                    };
+                    if clip_a <= 0.0 {
+                        continue;
+                    }
+                    let (u0_raw, _) = inv.transform(px as f64, py as f64 + 0.5);
+                    let (u1_raw, _) = inv.transform((px + 1) as f64, py as f64 + 0.5);
+                    let u_span = (u1_raw - u0_raw).abs();
+                    let u_lo = u0_raw.min(u1_raw).clamp(0.0, 1.0);
+                    let u_hi = u0_raw.max(u1_raw).clamp(0.0, 1.0);
+                    if u_hi <= u_lo || u_span <= 1e-12 {
+                        continue;
+                    }
+                    let frac_x = ((u_hi - u_lo) / u_span).clamp(0.0, 1.0) as f32;
+                    let ix0 = ((u_lo * iw as f64).floor() as usize).min(iw - 1);
+                    let ix1 = ((u_hi * iw as f64).ceil() as usize).clamp(ix0 + 1, iw);
+
+                    // Bound inner tap count to at most 8×8 strided grid for very huge ratios
+                    let step_x = ((ix1 - ix0) / 8).max(1);
+                    let step_y = ((iy1 - iy0) / 8).max(1);
+
+                    let mut r_sum = 0.0f32;
+                    let mut g_sum = 0.0f32;
+                    let mut b_sum = 0.0f32;
+                    let mut a_sum = 0.0f32;
+                    let mut total = 0u32;
+
+                    let mut iy = iy0;
+                    while iy < iy1 {
+                        let roff = iy * row_bytes;
+                        let mut ix = ix0;
+                        while ix < ix1 {
+                            total += 1;
+                            for c in 0..ncomp.min(8) {
+                                let s = read_pixel_component(data, roff, ix * ncomp + c, bpc);
+                                raw_comp[c] = s;
+                                let (d0, d1) = decode.get(c).copied().unwrap_or((0.0, 1.0));
+                                comp_vals[c] = d0 + (s as f64 / max_sample) * (d1 - d0);
+                            }
+                            if is_mask {
+                                if comp_vals[0] < 0.5 {
+                                    a_sum += 1.0;
+                                }
+                            } else {
+                                let mut masked = false;
+                                if let Some(ck) = &color_key_mask {
+                                    if (0..ncomp.min(8)).all(|c| raw_comp[c] >= ck[c].0 && raw_comp[c] <= ck[c].1) {
+                                        masked = true;
+                                    }
+                                }
+                                if !masked {
+                                    if let Some((mw, mh, ref mvis)) = explicit_mask {
+                                        let mx = ((ix * mw) / iw).min(mw - 1);
+                                        let my = ((iy * mh) / ih).min(mh - 1);
+                                        if mvis[my * mw + mx] == 0 {
+                                            masked = true;
+                                        }
+                                    }
+                                }
+                                if !masked {
+                                    let mut sa_val = 1.0f32;
+                                    if let Some((sw, sh, ref sa)) = img_smask {
+                                        let sx = ((ix * sw) / iw).min(sw - 1);
+                                        let sy = ((iy * sh) / ih).min(sh - 1);
+                                        sa_val = sa[sy * sw + sx];
+                                    }
+                                    let mut rgb = cs.to_rgb(&comp_vals[..ncomp.min(8)]);
+                                    if let Some(m) = img_matte {
+                                        if sa_val > 1e-4 {
+                                            rgb[0] = ((rgb[0] - m[0]) / sa_val + m[0]).clamp(0.0, 1.0);
+                                            rgb[1] = ((rgb[1] - m[1]) / sa_val + m[1]).clamp(0.0, 1.0);
+                                            rgb[2] = ((rgb[2] - m[2]) / sa_val + m[2]).clamp(0.0, 1.0);
+                                        }
+                                    }
+                                    r_sum += rgb[0] * sa_val;
+                                    g_sum += rgb[1] * sa_val;
+                                    b_sum += rgb[2] * sa_val;
+                                    a_sum += sa_val;
+                                }
+                            }
+                            ix += step_x;
+                        }
+                        iy += step_y;
+                    }
+
+                    if total > 0 && a_sum > 1e-6 {
+                        let cov = ((a_sum / total as f32) * frac_x * frac_y).clamp(0.0, 1.0);
+                        if is_mask && mask_pat_name.is_some() {
+                            pat_cov[(py - y0) * dst_w + (px - x0)] = cov;
+                            continue;
+                        }
+                        let rgb = if is_mask {
+                            fill_rgb
+                        } else {
+                            let inv_a = 1.0 / a_sum;
+                            [
+                                (r_sum * inv_a).clamp(0.0, 1.0),
+                                (g_sum * inv_a).clamp(0.0, 1.0),
+                                (b_sum * inv_a).clamp(0.0, 1.0),
+                            ]
+                        };
+                        self.surface.composite_pixel(
+                            srow + px,
+                            rgb,
+                            clip_a * cov,
+                            fill_alpha,
+                            mode,
+                            smask_ref.as_deref(),
+                        );
+                    }
+                }
+            }
+            if let Some(pat_name) = mask_pat_name {
+                let cmask = crate::render::raster::CoverageMask {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    cov: pat_cov,
+                };
+                let _ = crate::render::pattern::paint_pattern(
+                    self, &pat_name, resources, &cmask, fill_alpha, false,
+                );
+            }
+            return;
+        }
+
         for py in y0..y1 {
             let srow = py * w_surf;
             for px in x0..x1 {
@@ -3908,16 +4237,20 @@ impl<'a> Interpreter<'a> {
                 }
 
                 if is_mask {
-                    // Paint fill color where decoded sample == 0 (or < 0.5)
+                    // Paint fill color (or record coverage for fill pattern) where decoded sample == 0 (or < 0.5)
                     if comp_vals[0] < 0.5 {
-                        self.surface.composite_pixel(
-                            srow + px,
-                            fill_rgb,
-                            clip_a,
-                            fill_alpha,
-                            mode,
-                            smask_ref.as_deref(),
-                        );
+                        if mask_pat_name.is_some() {
+                            pat_cov[(py - y0) * dst_w + (px - x0)] = 1.0;
+                        } else {
+                            self.surface.composite_pixel(
+                                srow + px,
+                                fill_rgb,
+                                clip_a,
+                                fill_alpha,
+                                mode,
+                                smask_ref.as_deref(),
+                            );
+                        }
                     }
                     continue;
                 }
@@ -3928,15 +4261,32 @@ impl<'a> Interpreter<'a> {
                         continue;
                     }
                 }
+                // Explicit stencil /Mask stream
+                if let Some((mw, mh, ref mvis)) = explicit_mask {
+                    let mx = ((u * mw as f64).floor() as usize).min(mw - 1);
+                    let my = (((1.0 - v) * mh as f64).floor() as usize).min(mh - 1);
+                    if mvis[my * mw + mx] == 0 {
+                        continue;
+                    }
+                }
 
                 let mut pix_alpha = fill_alpha;
+                let mut sm_a = 1.0f32;
                 if let Some((sw, sh, ref sa)) = img_smask {
                     let sx = ((u * sw as f64).floor() as usize).min(sw - 1);
                     let sy = (((1.0 - v) * sh as f64).floor() as usize).min(sh - 1);
-                    pix_alpha *= sa[sy * sw + sx];
+                    sm_a = sa[sy * sw + sx];
+                    pix_alpha *= sm_a;
                 }
 
-                let rgb = cs.to_rgb(&comp_vals[..ncomp.min(8)]);
+                let mut rgb = cs.to_rgb(&comp_vals[..ncomp.min(8)]);
+                if let Some(m) = img_matte {
+                    if sm_a > 1e-4 {
+                        rgb[0] = ((rgb[0] - m[0]) / sm_a + m[0]).clamp(0.0, 1.0);
+                        rgb[1] = ((rgb[1] - m[1]) / sm_a + m[1]).clamp(0.0, 1.0);
+                        rgb[2] = ((rgb[2] - m[2]) / sm_a + m[2]).clamp(0.0, 1.0);
+                    }
+                }
                 self.surface.composite_pixel(
                     srow + px,
                     rgb,
@@ -3946,6 +4296,18 @@ impl<'a> Interpreter<'a> {
                     smask_ref.as_deref(),
                 );
             }
+        }
+        if let Some(pat_name) = mask_pat_name {
+            let cmask = crate::render::raster::CoverageMask {
+                x0,
+                y0,
+                x1,
+                y1,
+                cov: pat_cov,
+            };
+            let _ = crate::render::pattern::paint_pattern(
+                self, &pat_name, resources, &cmask, fill_alpha, false,
+            );
         }
     }
 }

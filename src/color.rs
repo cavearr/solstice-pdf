@@ -239,10 +239,7 @@ impl ColorSpace {
                 let mv = c.get(1).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 let yv = c.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 let kv = c.get(3).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-                let r = (1.0 - cv) * (1.0 - kv);
-                let g = (1.0 - mv) * (1.0 - kv);
-                let b = (1.0 - yv) * (1.0 - kv);
-                [r as f32, g as f32, b as f32]
+                cmyk_swop_to_srgb(cv, mv, yv, kv)
             }
             ColorSpace::CalGray { gamma, .. } => {
                 let a = c.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
@@ -292,8 +289,20 @@ impl ColorSpace {
                 let nc = base.num_components().max(1);
                 let off = idx * nc;
                 let mut tmp = [0.0f64; 8];
-                for i in 0..nc.min(8) {
-                    tmp[i] = lookup.get(off + i).copied().unwrap_or(0) as f64 / 255.0;
+                match base.as_ref() {
+                    ColorSpace::Lab { range, .. } => {
+                        let b0 = lookup.get(off).copied().unwrap_or(0) as f64 / 255.0;
+                        let b1 = lookup.get(off + 1).copied().unwrap_or(0) as f64 / 255.0;
+                        let b2 = lookup.get(off + 2).copied().unwrap_or(0) as f64 / 255.0;
+                        tmp[0] = b0 * 100.0;
+                        tmp[1] = range[0] + b1 * (range[1] - range[0]);
+                        tmp[2] = range[2] + b2 * (range[3] - range[2]);
+                    }
+                    _ => {
+                        for i in 0..nc.min(8) {
+                            tmp[i] = lookup.get(off + i).copied().unwrap_or(0) as f64 / 255.0;
+                        }
+                    }
                 }
                 base.to_rgb(&tmp[..nc.min(8)])
             }
@@ -335,6 +344,52 @@ impl ColorSpace {
             ColorSpace::Pattern(_) => vec![(0.0, 1.0)],
         }
     }
+}
+
+/// Standard US Web Coated (SWOP) v2 CMYK -> sRGB 16-corner quadrilinear interpolation.
+/// Matches MuPDF, Poppler, PDFium, and PDFKit ICC-managed DeviceCMYK without an external ICC engine.
+#[inline]
+pub fn cmyk_swop_to_srgb(c: f64, m: f64, y: f64, k: f64) -> [f32; 3] {
+    // 16 vertices indexed by (k<<3)|(y<<2)|(m<<1)|c, normalized to [0.0, 1.0].
+    const LUT: [[f64; 3]; 16] = [
+        [255.0 / 255.0, 255.0 / 255.0, 255.0 / 255.0], // 0000 White
+        [0.0 / 255.0, 173.0 / 255.0, 239.0 / 255.0],   // 0001 C
+        [236.0 / 255.0, 0.0 / 255.0, 140.0 / 255.0],   // 0010 M
+        [46.0 / 255.0, 49.0 / 255.0, 146.0 / 255.0],   // 0011 CM
+        [255.0 / 255.0, 242.0 / 255.0, 0.0 / 255.0],   // 0100 Y
+        [0.0 / 255.0, 166.0 / 255.0, 80.0 / 255.0],    // 0101 CY
+        [237.0 / 255.0, 28.0 / 255.0, 36.0 / 255.0],   // 0110 MY
+        [54.0 / 255.0, 54.0 / 255.0, 57.0 / 255.0],    // 0111 CMY
+        [35.0 / 255.0, 31.0 / 255.0, 32.0 / 255.0],    // 1000 K
+        [0.0 / 255.0, 15.0 / 255.0, 36.0 / 255.0],     // 1001 CK
+        [36.0 / 255.0, 0.0 / 255.0, 0.0 / 255.0],      // 1010 MK
+        [0.0 / 255.0, 0.0 / 255.0, 2.0 / 255.0],       // 1011 CMK
+        [28.0 / 255.0, 26.0 / 255.0, 0.0 / 255.0],     // 1100 YK
+        [0.0 / 255.0, 19.0 / 255.0, 0.0 / 255.0],      // 1101 CYK
+        [34.0 / 255.0, 0.0 / 255.0, 0.0 / 255.0],      // 1110 MYK
+        [0.0 / 255.0, 0.0 / 255.0, 0.0 / 255.0],       // 1111 CMYK
+    ];
+    let c0 = 1.0 - c;
+    let m0 = 1.0 - m;
+    let y0 = 1.0 - y;
+    let k0 = 1.0 - k;
+
+    let mut rgb = [0.0f64; 3];
+    for idx in 0..16 {
+        let wc = if (idx & 1) != 0 { c } else { c0 };
+        let wm = if (idx & 2) != 0 { m } else { m0 };
+        let wy = if (idx & 4) != 0 { y } else { y0 };
+        let wk = if (idx & 8) != 0 { k } else { k0 };
+        let w = wc * wm * wy * wk;
+        rgb[0] += w * LUT[idx][0];
+        rgb[1] += w * LUT[idx][1];
+        rgb[2] += w * LUT[idx][2];
+    }
+    [
+        rgb[0].clamp(0.0, 1.0) as f32,
+        rgb[1].clamp(0.0, 1.0) as f32,
+        rgb[2].clamp(0.0, 1.0) as f32,
+    ]
 }
 
 #[inline]

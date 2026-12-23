@@ -422,6 +422,21 @@ impl<'a> Lexer<'a> {
         if self.data[self.pos..].starts_with(b"endobj") {
             return Ok((obj_num, gen_num, PdfObj::Null));
         }
+        // Recover single corrupted first byte of `<<` dict opener (e.g. `E< /CF ...` in PDFBOX-4352-0)
+        if self.pos + 3 < self.data.len()
+            && self.data[self.pos] != b'<'
+            && self.data[self.pos + 1] == b'<'
+        {
+            let mut k = self.pos + 2;
+            while k < self.data.len() && is_whitespace(self.data[k]) {
+                k += 1;
+            }
+            if k < self.data.len() && self.data[k] == b'/' {
+                self.pos += 2;
+                let obj = self.parse_dict(1)?;
+                return Ok((obj_num, gen_num, obj));
+            }
+        }
 
         let mut obj = self.parse_obj()?;
         self.skip_ws_and_comments();
@@ -464,7 +479,7 @@ impl<'a> Lexer<'a> {
                         let end_pos = data_offset + dl;
                         if end_pos <= self.data.len() && check_endstream_near(self.data, end_pos) {
                             dl
-                        } else if let Some(found) = find_endstream(self.data, data_offset, dl) {
+                        } else if let Some(found) = find_endstream(self.data, data_offset, max_avail) {
                             found
                         } else {
                             dl

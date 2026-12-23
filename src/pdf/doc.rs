@@ -882,6 +882,13 @@ impl Document {
         }
     }
 
+    pub fn resolve_f64(&self, obj: &PdfObj) -> Option<f64> {
+        match obj {
+            PdfObj::Ref(_, _) => self.resolve(obj).ok()?.as_f64(),
+            other => other.as_f64(),
+        }
+    }
+
     fn read_box(&self, obj: &PdfObj, key: &[u8]) -> Option<[f64; 4]> {
         let raw = obj.dict_get(key)?;
         let resolved = self.resolve(raw).ok()?;
@@ -889,10 +896,10 @@ impl Document {
         if arr.len() < 4 {
             return None;
         }
-        let x0 = arr[0].as_f64()?;
-        let y0 = arr[1].as_f64()?;
-        let x1 = arr[2].as_f64()?;
-        let y1 = arr[3].as_f64()?;
+        let x0 = self.resolve_f64(&arr[0])?;
+        let y0 = self.resolve_f64(&arr[1])?;
+        let x1 = self.resolve_f64(&arr[2])?;
+        let y1 = self.resolve_f64(&arr[3])?;
         Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
     }
 }

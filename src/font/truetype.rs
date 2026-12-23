@@ -24,6 +24,8 @@ pub struct TrueTypeFont {
     unicode_cmap: HashMap<u32, u16>,
     /// Single-byte MacRoman / platform 1,0 cmap if present.
     mac_cmap: HashMap<u8, u16>,
+    /// Glyph name -> GID from `post` Format 2.0 table (used when TrueType omits `cmap`).
+    post_names: HashMap<String, u16>,
     /// Optional CFF table offset if OpenType-CFF (`OTTO`).
     pub cff_range: Option<(usize, usize)>,
 }
@@ -91,20 +93,42 @@ impl TrueTypeFont {
             }
         }
 
-        let (head_off, head_len) = tables
+        let (mut head_off, head_len) = tables
             .get(b"head")
             .copied()
             .ok_or_else(|| PdfError::Syntax("ttf: missing head".into()))?;
         if head_len < 54 {
             return Err(PdfError::Syntax("ttf: short head".into()));
         }
+        // Recover from 1-byte shifted table directory offsets (seen in malformed real-world TTF subsets)
+        let mut dir_shift: isize = 0;
+        if head_off + 16 <= data.len() && read_u32(data, head_off + 12) != 0x5F0F_3CF5 {
+            for delta in [-1isize, 1, -2, 2, -3, 3] {
+                let cand = head_off as isize + delta;
+                if cand >= 0 && (cand as usize) + 54 <= data.len() && read_u32(data, cand as usize + 12) == 0x5F0F_3CF5 {
+                    dir_shift = delta;
+                    head_off = cand as usize;
+                    break;
+                }
+            }
+        }
+        let adj = |off: usize| -> usize {
+            if dir_shift != 0 && off >= 50000 {
+                (off as isize + dir_shift).clamp(0, data.len() as isize) as usize
+            } else {
+                off
+            }
+        };
         let units_per_em = (read_u16(data, head_off + 18) as f64).max(16.0);
         let index_to_loc_format = read_i16(data, head_off + 50);
 
         let num_glyphs = tables
             .get(b"maxp")
             .filter(|&&(_, l)| l >= 6)
-            .map(|&(o, _)| read_u16(data, o + 4) as usize)
+            .map(|&(o, _)| {
+                let o = adj(o);
+                if o + 6 <= data.len() { read_u16(data, o + 4) as usize } else { 0 }
+            })
             .unwrap_or(0);
 
         let num_hmetrics = tables
@@ -113,15 +137,28 @@ impl TrueTypeFont {
             .map(|&(o, _)| read_u16(data, o + 34) as usize)
             .unwrap_or(0);
 
-        let loca_off = tables.get(b"loca").map(|&(o, _)| o).unwrap_or(usize::MAX);
+        let loca_off = tables.get(b"loca").map(|&(o, _)| adj(o)).unwrap_or(usize::MAX);
         let glyf_off = tables.get(b"glyf").map(|&(o, _)| o).unwrap_or(usize::MAX);
         let hmtx_off = tables.get(b"hmtx").map(|&(o, _)| o).unwrap_or(usize::MAX);
         let cff_range = tables.get(b"CFF ").copied();
 
         let mut unicode_cmap = HashMap::new();
         let mut mac_cmap = HashMap::new();
-        if let Some(&(cmap_off, cmap_len)) = tables.get(b"cmap") {
-            parse_cmap(&data[cmap_off..cmap_off + cmap_len], &mut unicode_cmap, &mut mac_cmap);
+        if let Some(&(cmap_off_raw, cmap_len)) = tables.get(b"cmap") {
+            let cmap_off = adj(cmap_off_raw);
+            let end = cmap_off.saturating_add(cmap_len).min(data.len());
+            if cmap_off < end {
+                parse_cmap(&data[cmap_off..end], &mut unicode_cmap, &mut mac_cmap);
+            }
+        }
+
+        let mut post_names = HashMap::new();
+        if let Some(&(post_off_raw, post_len)) = tables.get(b"post") {
+            let post_off = adj(post_off_raw);
+            let end = post_off.saturating_add(post_len).min(data.len());
+            if post_off < end {
+                parse_post_names(&data[post_off..end], &mut post_names);
+            }
         }
 
         Ok(Self {
@@ -135,12 +172,21 @@ impl TrueTypeFont {
             hmtx_off,
             unicode_cmap,
             mac_cmap,
+            post_names,
             cff_range,
         })
     }
 
+    pub fn gid_for_name(&self, name: &str) -> Option<u16> {
+        self.post_names.get(name).copied()
+    }
+
     pub fn gid_for_unicode(&self, cp: u32) -> Option<u16> {
         self.unicode_cmap.get(&cp).copied()
+    }
+
+    pub fn has_unicode_cmap(&self) -> bool {
+        !self.unicode_cmap.is_empty()
     }
 
     pub fn gid_for_mac(&self, code: u8) -> Option<u16> {
@@ -502,6 +548,7 @@ fn parse_cmap(cmap: &[u8], unicode: &mut HashMap<u32, u16>, mac: &mut HashMap<u8
     let nsub = read_u16(cmap, 2) as usize;
     let mut best_uni: Option<(u8, usize)> = None;
     let mut mac_sub: Option<usize> = None;
+    let mut sym_sub: Option<usize> = None;
 
     for i in 0..nsub.min(64) {
         let rec = 4 + i * 8;
@@ -515,12 +562,17 @@ fn parse_cmap(cmap: &[u8], unicode: &mut HashMap<u32, u16>, mac: &mut HashMap<u8
             continue;
         }
         let prio = match (pid, eid) {
-            (3, 10) => 4,
-            (0, 4) => 3,
-            (3, 1) => 2,
-            (0, 3) => 1,
+            (3, 10) => 5,
+            (0, 4) => 4,
+            (3, 1) => 3,
+            (0, 3) => 2,
+            (0, 0) | (0, 1) | (0, 2) => 1,
             (1, 0) => {
                 mac_sub = Some(off);
+                0
+            }
+            (3, 0) => {
+                sym_sub = Some(off);
                 0
             }
             _ => 0,
@@ -534,10 +586,26 @@ fn parse_cmap(cmap: &[u8], unicode: &mut HashMap<u32, u16>, mac: &mut HashMap<u8
         parse_cmap_subtable(&cmap[off..], unicode);
     }
     if let Some(off) = mac_sub {
-        let sub = &cmap[off..];
-        if sub.len() >= 262 && read_u16(sub, 0) == 0 {
-            for c in 0..256usize {
-                mac.insert(c as u8, sub[6 + c] as u16);
+        let mut tmp = HashMap::new();
+        parse_cmap_subtable(&cmap[off..], &mut tmp);
+        for (cp, gid) in tmp {
+            if cp <= 255 && gid != 0 {
+                mac.insert(cp as u8, gid);
+            }
+        }
+    }
+    if let Some(off) = sym_sub {
+        let mut tmp = HashMap::new();
+        parse_cmap_subtable(&cmap[off..], &mut tmp);
+        for (cp, gid) in tmp {
+            if gid != 0 {
+                // Microsoft Symbol cmap maps codes either at 0xF000..0xF0FF or directly 0x00..0xFF
+                if (0xF000..=0xF0FF).contains(&cp) {
+                    mac.entry((cp & 0xFF) as u8).or_insert(gid);
+                } else if cp <= 255 {
+                    mac.entry(cp as u8).or_insert(gid);
+                }
+                unicode.entry(cp).or_insert(gid);
             }
         }
     }
@@ -633,6 +701,76 @@ fn parse_cmap_subtable(sub: &[u8], out: &mut HashMap<u32, u16>) {
             }
         }
         _ => {}
+    }
+}
+
+/// Parse TrueType `post` Format 2.0 table (glyph name -> GID) for cmap-less TrueType subsets.
+fn parse_post_names(post: &[u8], out: &mut HashMap<String, u16>) {
+    if post.len() < 34 || read_u32(post, 0) != 0x0002_0000 {
+        return;
+    }
+    const MAC_STD_NAMES: &[&str] = &[
+        ".notdef", ".null", "nonmarkingreturn", "space", "exclam", "quotedbl", "numbersign",
+        "dollar", "percent", "ampersand", "quotesingle", "parenleft", "parenright", "asterisk",
+        "plus", "comma", "hyphen", "period", "slash", "zero", "one", "two", "three", "four",
+        "five", "six", "seven", "eight", "nine", "colon", "semicolon", "less", "equal", "greater",
+        "question", "at", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N",
+        "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "bracketleft", "backslash",
+        "bracketright", "asciicircum", "underscore", "grave", "a", "b", "c", "d", "e", "f", "g",
+        "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y",
+        "z", "braceleft", "bar", "braceright", "asciitilde", "Adieresis", "Aring", "Ccedilla",
+        "Eacute", "Ntilde", "Odieresis", "Udieresis", "aacute", "agrave", "acircumflex",
+        "adieresis", "atilde", "aring", "ccedilla", "eacute", "egrave", "ecircumflex", "edieresis",
+        "iacute", "igrave", "icircumflex", "idieresis", "ntilde", "oacute", "ograve", "ocircumflex",
+        "odieresis", "otilde", "uacute", "ugrave", "ucircumflex", "udieresis", "dagger", "degree",
+        "cent", "sterling", "section", "bullet", "paragraph", "germandbls", "registered",
+        "copyright", "trademark", "acute", "dieresis", "notequal", "AE", "Oslash", "infinity",
+        "plusminus", "lessequal", "greaterequal", "yen", "mu", "partialdiff", "summation",
+        "product", "pi", "integral", "ordfeminine", "ordmasculine", "Omega", "ae", "oslash",
+        "questiondown", "exclamdown", "logicalnot", "radical", "florin", "approxequal", "Delta",
+        "guillemotleft", "guillemotright", "ellipsis", "nonbreakingspace", "Agrave", "Atilde",
+        "Otilde", "OE", "oe", "endash", "emdash", "quotedblleft", "quotedblright", "quoteleft",
+        "quoteright", "divide", "lozenge", "ydieresis", "Ydieresis", "fraction", "currency",
+        "guilsinglleft", "guilsinglright", "fi", "fl", "daggerdbl", "periodcentered",
+        "quotesinglbase", "quotedblbase", "perthousand", "Acircumflex", "Ecircumflex", "Aacute",
+        "Edieresis", "Egrave", "Iacute", "Icircumflex", "Idieresis", "Igrave", "Oacute",
+        "Ocircumflex", "apple", "Ograve", "Uacute", "Ucircumflex", "Ugrave", "dotlessi",
+        "circumflex", "tilde", "macron", "breve", "dotaccent", "ring", "cedilla", "hungarumlaut",
+        "ogonek", "caron", "Lslash", "lslash", "Scaron", "scaron", "Zcaron", "zcaron",
+        "brokenbar", "Eth", "eth", "Yacute", "yacute", "Thorn", "thorn", "minus", "multiply",
+        "onesuperior", "twosuperior", "threesuperior", "onehalf", "onequarter", "threequarters",
+        "franc", "Gbreve", "gbreve", "Idotaccent", "Scedilla", "scedilla", "Cacute", "cacute",
+        "Ccaron", "ccaron", "dcroat",
+    ];
+    let num_glyphs = read_u16(post, 32) as usize;
+    let idx_end = 34 + num_glyphs * 2;
+    if idx_end > post.len() {
+        return;
+    }
+    // Parse Pascal strings after glyphNameIndex array
+    let mut extra: Vec<String> = Vec::new();
+    let mut p = idx_end;
+    while p < post.len() {
+        let slen = post[p] as usize;
+        p += 1;
+        if p + slen > post.len() {
+            break;
+        }
+        extra.push(String::from_utf8_lossy(&post[p..p + slen]).into_owned());
+        p += slen;
+    }
+    for gid in 0..num_glyphs {
+        let name_idx = read_u16(post, 34 + gid * 2) as usize;
+        let name = if name_idx < MAC_STD_NAMES.len() {
+            Some(MAC_STD_NAMES[name_idx].to_string())
+        } else if name_idx >= 258 {
+            extra.get(name_idx - 258).cloned()
+        } else {
+            None
+        };
+        if let Some(n) = name {
+            out.entry(n).or_insert(gid as u16);
+        }
     }
 }
 
