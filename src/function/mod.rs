@@ -307,21 +307,46 @@ impl PdfFunction {
                 if m == 0 || n == 0 || size.len() < m {
                     return 0;
                 }
-                let mut coords = [0.0f64; 8];
-                let mc = m.min(8);
-                for i in 0..mc {
+                // Compute base sample index and collect ONLY active axes where `size[i] > 1 && i0 != i1`.
+                // Avoids 2^m exponential blowup on high-dimensional tables with degenerate `size[i] == 1` axes!
+                let mut base_idx = 0usize;
+                let mut stride = 1usize;
+                let mut active_strides = [0usize; 12];
+                let mut active_fracs = [0.0f64; 12];
+                let mut active_cnt = 0usize;
+
+                for i in 0..m {
+                    let s_i = size[i].max(1);
                     let (d0, d1) = domain[i];
                     let x = input.get(i).copied().unwrap_or(0.0).clamp(d0, d1);
-                    let (e0, e1) = encode.get(i).copied().unwrap_or((0.0, (size[i] - 1) as f64));
+                    let (e0, e1) = encode.get(i).copied().unwrap_or((0.0, (s_i - 1) as f64));
                     let e = if (d1 - d0).abs() > 1e-12 {
                         e0 + (x - d0) * (e1 - e0) / (d1 - d0)
                     } else {
                         e0
                     };
-                    coords[i] = e.clamp(0.0, (size[i].saturating_sub(1)) as f64);
+                    let coord = e.clamp(0.0, (s_i - 1) as f64);
+                    let i0 = (coord.floor() as usize).min(s_i - 1);
+                    let i1 = (i0 + 1).min(s_i - 1);
+                    let frac = coord - i0 as f64;
+
+                    if i0 != i1 && frac > 0.0 {
+                        if active_cnt < 12 {
+                            base_idx = base_idx.saturating_add(i0.saturating_mul(stride));
+                            active_strides[active_cnt] = stride;
+                            active_fracs[active_cnt] = frac;
+                            active_cnt += 1;
+                        } else {
+                            // Nearest-neighbor fallback beyond 12 active simultaneous axes
+                            let ci = if frac >= 0.5 { i1 } else { i0 };
+                            base_idx = base_idx.saturating_add(ci.saturating_mul(stride));
+                        }
+                    } else {
+                        base_idx = base_idx.saturating_add(i0.saturating_mul(stride));
+                    }
+                    stride = stride.saturating_mul(s_i);
                 }
 
-                // Multilinear interpolation over 2^mc corners
                 let max_sample = if *bps >= 32 {
                     u32::MAX as f64
                 } else {
@@ -330,30 +355,23 @@ impl PdfFunction {
                 for j in 0..n {
                     out[j] = 0.0;
                 }
-                let corners = 1usize << mc;
+                let corners = 1usize << active_cnt;
                 for mask in 0..corners {
                     let mut weight = 1.0;
-                    let mut flat_idx = 0usize;
-                    let mut stride = 1usize;
-                    for i in 0..mc {
-                        let i0 = (coords[i].floor() as usize).min(size[i] - 1);
-                        let i1 = (i0 + 1).min(size[i] - 1);
-                        let frac = coords[i] - i0 as f64;
-                        let ci = if (mask & (1 << i)) != 0 {
-                            weight *= frac;
-                            i1
+                    let mut flat_idx = base_idx;
+                    for a in 0..active_cnt {
+                        if (mask & (1 << a)) != 0 {
+                            weight *= active_fracs[a];
+                            flat_idx = flat_idx.saturating_add(active_strides[a]);
                         } else {
-                            weight *= 1.0 - frac;
-                            i0
-                        };
-                        flat_idx += ci * stride;
-                        stride *= size[i];
+                            weight *= 1.0 - active_fracs[a];
+                        }
                     }
                     if weight == 0.0 {
                         continue;
                     }
                     for j in 0..n {
-                        let raw = read_sample_bits(samples, flat_idx * n + j, *bps);
+                        let raw = read_sample_bits(samples, flat_idx.saturating_mul(n) + j, *bps);
                         let (dec0, dec1) = decode.get(j).copied().unwrap_or((0.0, 1.0));
                         let val = dec0 + (raw as f64) * (dec1 - dec0) / max_sample;
                         out[j] += weight * val;

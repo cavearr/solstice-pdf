@@ -303,7 +303,7 @@ fn paint_type1(
     }
 
     let w = surface.width;
-    let mut fout = [0.0f64; 8];
+    let mut fout = [0.0f64; 32];
     for py in bbox[1]..bbox[3] {
         let srow = py * w;
         for px in bbox[0]..bbox[2] {
@@ -372,7 +372,7 @@ fn paint_type2(
         return Ok(());
     };
     let w = surface.width;
-    let mut fout = [0.0f64; 8];
+    let mut fout = [0.0f64; 32];
 
     for py in bbox[1]..bbox[3] {
         let srow = py * w;
@@ -447,7 +447,7 @@ fn paint_type3(
         return Ok(());
     };
     let w = surface.width;
-    let mut fout = [0.0f64; 8];
+    let mut fout = [0.0f64; 32];
 
     for py in bbox[1]..bbox[3] {
         let srow = py * w;
@@ -600,7 +600,7 @@ fn read_mesh_color(
     } else {
         ((1u64 << bpcomp) - 1) as f64
     };
-    let mut vals = [0.0f64; 8];
+    let mut vals = [0.0f64; 32];
     let cnt = ncomp.min(8);
     for i in 0..cnt {
         let raw = br.read_bits(bpcomp)? as f64;
@@ -609,7 +609,7 @@ fn read_mesh_color(
         vals[i] = cmin + (raw / denom) * (cmax - cmin);
     }
     if let Some(f) = func {
-        let mut out = [0.0f64; 8];
+        let mut out = [0.0f64; 32];
         let m = f.eval(&vals[..cnt], &mut out);
         Some(cs.to_rgb(&out[..m]))
     } else {

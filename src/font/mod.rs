@@ -52,6 +52,10 @@ pub struct PdfFont {
     pub program: FontProgram,
     pub is_type0: bool,
     pub cmap: Option<CMap>,
+    /// Optional `/ToUnicode` CMap (used for non-embedded Type0/CID system-font fallback).
+    pub to_unicode: Option<CMap>,
+    /// True when Type0 fell back to a non-embedded system font (CID/code maps via ToUnicode -> Unicode cmap).
+    pub is_system_fallback: bool,
     /// CID -> GID table (None = Identity).
     pub cid_to_gid: Option<Vec<u16>>,
     /// Encoding map for simple fonts: byte code -> glyph name.
@@ -147,6 +151,8 @@ impl PdfFont {
             program,
             is_type0: false,
             cmap: None,
+            to_unicode: None,
+            is_system_fallback: false,
             cid_to_gid: None,
             code_to_name,
             first_char,
@@ -240,10 +246,37 @@ impl PdfFont {
             }
         }
 
+        let mut to_unicode: Option<CMap> = None;
+        if let Some(tu_raw) = fd.dict_get(b"ToUnicode") {
+            if let Ok(tu_obj) = doc.resolve(tu_raw) {
+                if let Some(st) = tu_obj.as_stream() {
+                    if let Ok(data) = doc.decode_stream(st, 2 * 1024 * 1024) {
+                        to_unicode = Some(CMap::parse(&data));
+                    }
+                }
+            }
+        }
+
+        let base_font_name = fd
+            .dict_get(b"BaseFont")
+            .and_then(|o| o.as_name())
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+
+        let mut is_system_fallback = false;
+        if matches!(program, FontProgram::Empty) {
+            if let Some(tt) = load_standard14_font(&base_font_name) {
+                program = FontProgram::TrueType(tt);
+                is_system_fallback = true;
+            }
+        }
+
         Ok(Self {
             program,
             is_type0: true,
             cmap: Some(cmap),
+            to_unicode,
+            is_system_fallback,
             cid_to_gid,
             code_to_name: std::array::from_fn(|_| None),
             first_char: 0,
@@ -319,6 +352,8 @@ impl PdfFont {
             },
             is_type0: false,
             cmap: None,
+            to_unicode: None,
+            is_system_fallback: false,
             cid_to_gid: None,
             code_to_name,
             first_char,
@@ -355,6 +390,13 @@ impl PdfFont {
                     let gid = tt
                         .gid_for_unicode(cp)
                         .or_else(|| tt.gid_for_mac(code))
+                        .or_else(|| {
+                            if (code as usize) < tt.num_glyphs {
+                                Some(code as u16)
+                            } else {
+                                None
+                            }
+                        })
                         .unwrap_or(0);
                     let path = tt.glyph_outline_1000(gid);
                     let adv = pdf_w.or_else(|| tt.advance_width_1000(gid)).unwrap_or(500.0);
@@ -385,10 +427,7 @@ impl PdfFont {
                 return Arc::clone(g);
             }
         }
-        let gid = match &self.cid_to_gid {
-            Some(map) => map.get(cid as usize).copied().unwrap_or(0),
-            None => cid as u16,
-        };
+        let gid = self.resolve_cid_to_gid(cid);
         let (path, prog_w) = self.outline_by_gid(gid);
         let w0 = self
             .cid_widths
@@ -427,10 +466,7 @@ impl PdfFont {
             };
             let vertical = self.is_vertical();
             for (_code, cid) in pairs {
-                let gid = match &self.cid_to_gid {
-                    Some(map) => map.get(cid as usize).copied().unwrap_or(0),
-                    None => cid as u16,
-                };
+                let gid = self.resolve_cid_to_gid(cid);
                 let (path, prog_w) = self.outline_by_gid(gid);
                 let w0 = self
                     .cid_widths
@@ -494,6 +530,13 @@ impl PdfFont {
                     let gid = tt
                         .gid_for_unicode(cp)
                         .or_else(|| tt.gid_for_mac(code))
+                        .or_else(|| {
+                            if (code as usize) < tt.num_glyphs {
+                                Some(code as u16)
+                            } else {
+                                None
+                            }
+                        })
                         .unwrap_or(0);
                     let path = tt.glyph_outline_1000(gid);
                     let adv = pdf_w
@@ -541,6 +584,30 @@ impl PdfFont {
             }
         }
         out
+    }
+
+    fn resolve_cid_to_gid(&self, cid: u32) -> u16 {
+        if self.is_system_fallback {
+            if let FontProgram::TrueType(tt) = &self.program {
+                let uni = self
+                    .to_unicode
+                    .as_ref()
+                    .and_then(|tu| tu.map_code(cid))
+                    .unwrap_or(cid);
+                if let Some(g) = tt.gid_for_unicode(uni) {
+                    return g;
+                }
+            }
+        }
+        if let Some(map) = &self.cid_to_gid {
+            return map.get(cid as usize).copied().unwrap_or(0);
+        }
+        if let FontProgram::Cff(cff) = &self.program {
+            if cff.is_cid {
+                return cff.gid_for_cid(cid) as u16;
+            }
+        }
+        cid as u16
     }
 
     fn outline_by_gid(&self, gid: u16) -> (Path, Option<f64>) {

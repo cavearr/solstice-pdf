@@ -14,7 +14,7 @@ use crate::render::state::Matrix;
 pub struct TrueTypeFont {
     data: Vec<u8>,
     pub units_per_em: f64,
-    num_glyphs: usize,
+    pub num_glyphs: usize,
     index_to_loc_format: i16,
     num_hmetrics: usize,
     loca_off: usize,

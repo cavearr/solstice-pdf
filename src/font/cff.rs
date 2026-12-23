@@ -10,14 +10,28 @@ use crate::render::path::Path;
 /// Strictly bounds-checked against malformed INDEX offsets (no OOB reads!).
 
 #[derive(Clone)]
+pub struct CffPrivate {
+    pub local_subrs: Vec<Vec<u8>>,
+    pub default_width_x: f64,
+    pub nominal_width_x: f64,
+}
+
+#[derive(Clone)]
 pub struct CffFont {
     pub charstrings: Vec<Vec<u8>>,
     pub global_subrs: Vec<Vec<u8>>,
     pub local_subrs: Vec<Vec<u8>>,
     pub default_width_x: f64,
     pub nominal_width_x: f64,
-    /// Glyph name -> GID (from charset + standard strings).
+    /// Per-FD Private DICTs for CID-keyed CFF fonts (`CIDFontType0C`).
+    pub fd_privates: Vec<CffPrivate>,
+    /// GID -> FD index for CID-keyed CFF fonts.
+    pub fd_select: Vec<u8>,
+    pub is_cid: bool,
+    /// Glyph name -> GID (for name-keyed CFF).
     pub name_to_gid: HashMap<String, usize>,
+    /// CID -> GID (for CID-keyed CFF from Charset).
+    pub cid_to_gid: HashMap<u32, usize>,
     /// FontMatrix scale (default 0.001 -> units in 1000-em space).
     pub font_matrix: [f64; 6],
 }
@@ -50,6 +64,7 @@ impl CffFont {
             .ok_or_else(|| PdfError::Syntax("cff: empty Top DICT".into()))?;
         let top = parse_dict(top_bytes);
 
+        let is_cid = top.get_floats(0x0c1e).is_some();
         let cs_off = top.get_int(17).unwrap_or(0) as usize;
         let charset_off = top.get_int(15).unwrap_or(0) as usize;
         let font_matrix = top
@@ -64,33 +79,109 @@ impl CffFont {
             return Err(PdfError::Syntax("cff: missing CharStrings".into()));
         };
 
-        // Private DICT (op 18: [size, offset])
-        let mut local_subrs = Vec::new();
-        let mut default_width_x = 0.0;
-        let mut nominal_width_x = 0.0;
-        if let Some(priv_vals) = top.get_floats(18) {
+        let parse_private = |psize: usize, poff: usize| -> CffPrivate {
+            let mut p = CffPrivate {
+                local_subrs: Vec::new(),
+                default_width_x: 0.0,
+                nominal_width_x: 0.0,
+            };
+            if poff < data.len() && poff.saturating_add(psize) <= data.len() {
+                let pdict = parse_dict(&data[poff..poff + psize]);
+                p.default_width_x = pdict.get_float(20).unwrap_or(0.0);
+                p.nominal_width_x = pdict.get_float(21).unwrap_or(0.0);
+                if let Some(sub_rel) = pdict.get_int(19) {
+                    let sub_off = poff.saturating_add(sub_rel.max(0) as usize);
+                    if sub_off < data.len() {
+                        if let Ok((subs, _)) = parse_index(data, sub_off) {
+                            p.local_subrs = subs;
+                        }
+                    }
+                }
+            }
+            p
+        };
+
+        // Top-level Private DICT (op 18: [size, offset])
+        let top_priv = if let Some(priv_vals) = top.get_floats(18) {
             if priv_vals.len() >= 2 {
-                let psize = priv_vals[0].max(0.0) as usize;
-                let poff = priv_vals[1].max(0.0) as usize;
-                if poff < data.len() && poff.saturating_add(psize) <= data.len() {
-                    let pdict = parse_dict(&data[poff..poff + psize]);
-                    default_width_x = pdict.get_float(20).unwrap_or(0.0);
-                    nominal_width_x = pdict.get_float(21).unwrap_or(0.0);
-                    if let Some(sub_rel) = pdict.get_int(19) {
-                        let sub_off = poff.saturating_add(sub_rel.max(0) as usize);
-                        if sub_off < data.len() {
-                            if let Ok((subs, _)) = parse_index(data, sub_off) {
-                                local_subrs = subs;
+                parse_private(
+                    priv_vals[0].max(0.0) as usize,
+                    priv_vals[1].max(0.0) as usize,
+                )
+            } else {
+                CffPrivate { local_subrs: Vec::new(), default_width_x: 0.0, nominal_width_x: 0.0 }
+            }
+        } else {
+            CffPrivate { local_subrs: Vec::new(), default_width_x: 0.0, nominal_width_x: 0.0 }
+        };
+        let local_subrs = top_priv.local_subrs;
+        let default_width_x = top_priv.default_width_x;
+        let nominal_width_x = top_priv.nominal_width_x;
+
+        // CID-keyed CFF: FDArray (op 12 36 = 0x0c24) + FDSelect (op 12 37 = 0x0c25)
+        let mut fd_privates = Vec::new();
+        let mut fd_select = Vec::new();
+        if is_cid {
+            if let Some(fdarr_off) = top.get_int(0x0c24).map(|v| v.max(0) as usize) {
+                if fdarr_off > 0 && fdarr_off < data.len() {
+                    if let Ok((fd_dicts, _)) = parse_index(data, fdarr_off) {
+                        for fdb in &fd_dicts {
+                            let fd = parse_dict(fdb);
+                            let priv_info = if let Some(pv) = fd.get_floats(18) {
+                                if pv.len() >= 2 {
+                                    parse_private(pv[0].max(0.0) as usize, pv[1].max(0.0) as usize)
+                                } else {
+                                    CffPrivate { local_subrs: Vec::new(), default_width_x: 0.0, nominal_width_x: 0.0 }
+                                }
+                            } else {
+                                CffPrivate { local_subrs: Vec::new(), default_width_x: 0.0, nominal_width_x: 0.0 }
+                            };
+                            fd_privates.push(priv_info);
+                        }
+                    }
+                }
+            }
+            if let Some(fdsel_off) = top.get_int(0x0c25).map(|v| v.max(0) as usize) {
+                let ng = charstrings.len();
+                if fdsel_off > 0 && fdsel_off < data.len() && ng > 0 {
+                    let fmt = data[fdsel_off];
+                    match fmt {
+                        0 => {
+                            let start = fdsel_off + 1;
+                            let end = start.saturating_add(ng).min(data.len());
+                            fd_select = data[start..end].to_vec();
+                        }
+                        3 => {
+                            if fdsel_off + 3 <= data.len() {
+                                let nranges = u16::from_be_bytes([data[fdsel_off + 1], data[fdsel_off + 2]]) as usize;
+                                fd_select = vec![0u8; ng];
+                                let mut p = fdsel_off + 3;
+                                for _ in 0..nranges {
+                                    if p + 5 > data.len() {
+                                        break;
+                                    }
+                                    let first = u16::from_be_bytes([data[p], data[p + 1]]) as usize;
+                                    let fd = data[p + 2];
+                                    let next_first = u16::from_be_bytes([data[p + 3], data[p + 4]]) as usize;
+                                    let end = next_first.min(ng);
+                                    for g in first.min(ng)..end {
+                                        fd_select[g] = fd;
+                                    }
+                                    p += 3;
+                                }
                             }
                         }
+                        _ => {}
                     }
                 }
             }
         }
 
-        // Parse charset (GID -> SID -> glyph name)
+        // Parse charset (GID -> SID/CID)
         let mut name_to_gid = HashMap::new();
         name_to_gid.insert(".notdef".to_string(), 0);
+        let mut cid_to_gid = HashMap::new();
+        cid_to_gid.insert(0u32, 0usize);
         let ng = charstrings.len();
         if charset_off > 2 && charset_off < data.len() && ng > 1 {
             let fmt = data[charset_off];
@@ -101,7 +192,9 @@ impl CffFont {
                     while gid < ng && p + 2 <= data.len() {
                         let sid = u16::from_be_bytes([data[p], data[p + 1]]) as usize;
                         p += 2;
-                        if let Some(name) = cff_string(sid, &strings) {
+                        if is_cid {
+                            cid_to_gid.insert(sid as u32, gid);
+                        } else if let Some(name) = cff_string(sid, &strings) {
                             name_to_gid.insert(name, gid);
                         }
                         gid += 1;
@@ -116,7 +209,9 @@ impl CffFont {
                             if gid >= ng {
                                 break;
                             }
-                            if let Some(name) = cff_string(first + k, &strings) {
+                            if is_cid {
+                                cid_to_gid.insert((first + k) as u32, gid);
+                            } else if let Some(name) = cff_string(first + k, &strings) {
                                 name_to_gid.insert(name, gid);
                             }
                             gid += 1;
@@ -132,7 +227,9 @@ impl CffFont {
                             if gid >= ng {
                                 break;
                             }
-                            if let Some(name) = cff_string(first + k, &strings) {
+                            if is_cid {
+                                cid_to_gid.insert((first + k) as u32, gid);
+                            } else if let Some(name) = cff_string(first + k, &strings) {
                                 name_to_gid.insert(name, gid);
                             }
                             gid += 1;
@@ -149,23 +246,48 @@ impl CffFont {
             local_subrs,
             default_width_x,
             nominal_width_x,
+            fd_privates,
+            fd_select,
+            is_cid,
             name_to_gid,
+            cid_to_gid,
             font_matrix,
         })
     }
 
+    pub fn gid_for_cid(&self, cid: u32) -> usize {
+        if self.is_cid {
+            self.cid_to_gid.get(&cid).copied().unwrap_or(0)
+        } else {
+            cid as usize
+        }
+    }
+
+    fn private_for_gid(&self, gid: usize) -> (&[Vec<u8>], f64, f64) {
+        if !self.fd_privates.is_empty() {
+            let fd = self.fd_select.get(gid).copied().unwrap_or(0) as usize;
+            if let Some(p) = self.fd_privates.get(fd) {
+                return (&p.local_subrs, p.default_width_x, p.nominal_width_x);
+            }
+        }
+        (&self.local_subrs, self.default_width_x, self.nominal_width_x)
+    }
+
     pub fn glyph_outline_1000(&self, gid: usize) -> (Path, f64) {
+        let (lsubrs, def_w, nom_w) = self.private_for_gid(gid);
         let Some(cs) = self.charstrings.get(gid) else {
-            return (Path::new(), self.default_width_x);
+            return (Path::new(), def_w);
         };
         let mut runner = Type2Runner {
             font: self,
+            local_subrs: lsubrs,
+            nominal_width_x: nom_w,
             stack: Vec::with_capacity(64),
             path: Path::new(),
             x: 0.0,
             y: 0.0,
             has_width: false,
-            width: self.default_width_x,
+            width: def_w,
             num_stems: 0,
             open: false,
         };
@@ -346,6 +468,8 @@ fn cff_string(sid: usize, custom: &[Vec<u8>]) -> Option<String> {
 
 struct Type2Runner<'a> {
     font: &'a CffFont,
+    local_subrs: &'a [Vec<u8>],
+    nominal_width_x: f64,
     stack: Vec<f64>,
     path: Path,
     x: f64,
@@ -361,7 +485,7 @@ impl<'a> Type2Runner<'a> {
         if !self.has_width {
             let odd = (self.stack.len() % 2) == 1;
             if odd == expected_even {
-                self.width = self.font.nominal_width_x + self.stack.remove(0);
+                self.width = self.nominal_width_x + self.stack.remove(0);
             }
             self.has_width = true;
         }
@@ -621,9 +745,9 @@ impl<'a> Type2Runner<'a> {
                 10 => {
                     // callsubr
                     if let Some(v) = self.stack.pop() {
-                        let idx = (v as i32) + Self::subr_bias(self.font.local_subrs.len());
-                        if idx >= 0 && (idx as usize) < self.font.local_subrs.len() {
-                            let sub = &self.font.local_subrs[idx as usize];
+                        let idx = (v as i32) + Self::subr_bias(self.local_subrs.len());
+                        if idx >= 0 && (idx as usize) < self.local_subrs.len() {
+                            let sub = &self.local_subrs[idx as usize];
                             self.exec(sub, depth + 1);
                         }
                     }
@@ -640,9 +764,34 @@ impl<'a> Type2Runner<'a> {
                 }
                 11 => return, // return
                 14 => {
-                    // endchar
+                    // endchar (also handles deprecated 4/5-arg SEAC accented composite glyphs!)
+                    if self.stack.len() >= 4 && depth == 0 {
+                        let n = self.stack.len();
+                        if !self.has_width && n >= 5 {
+                            self.width = self.nominal_width_x + self.stack[0];
+                            self.has_width = true;
+                        }
+                        let adx = self.stack[n - 4];
+                        let ady = self.stack[n - 3];
+                        let bchar = self.stack[n - 2] as u8;
+                        let achar = self.stack[n - 1] as u8;
+                        self.stack.clear();
+                        if let Some(bname) = std_encoding_name(bchar) {
+                            if let Some(&bgid) = self.font.name_to_gid.get(bname) {
+                                let (bp, _) = self.font.glyph_outline_1000(bgid);
+                                self.path.extend_transformed(&bp, crate::render::state::Matrix::IDENTITY);
+                            }
+                        }
+                        if let Some(aname) = std_encoding_name(achar) {
+                            if let Some(&agid) = self.font.name_to_gid.get(aname) {
+                                let (ap, _) = self.font.glyph_outline_1000(agid);
+                                self.path.extend_transformed(&ap, crate::render::state::Matrix([1.0, 0.0, 0.0, 1.0, adx, ady]));
+                            }
+                        }
+                        return;
+                    }
                     if !self.has_width && !self.stack.is_empty() {
-                        self.width = self.font.nominal_width_x + self.stack[0];
+                        self.width = self.nominal_width_x + self.stack[0];
                         self.has_width = true;
                     }
                     return;
@@ -686,5 +835,49 @@ impl<'a> Type2Runner<'a> {
                 _ => {}
             }
         }
+    }
+}
+
+/// StandardEncoding glyph name lookup (Adobe Technical Note #5176 Appendix B) for deprecated Type 2 `endchar` SEAC.
+fn std_encoding_name(code: u8) -> Option<&'static str> {
+    match code {
+        32 => Some("space"), 33 => Some("exclam"), 34 => Some("quotedbl"), 35 => Some("numbersign"),
+        36 => Some("dollar"), 37 => Some("percent"), 38 => Some("ampersand"), 39 => Some("quoteright"),
+        40 => Some("parenleft"), 41 => Some("parenright"), 42 => Some("asterisk"), 43 => Some("plus"),
+        44 => Some("comma"), 45 => Some("hyphen"), 46 => Some("period"), 47 => Some("slash"),
+        48 => Some("zero"), 49 => Some("one"), 50 => Some("two"), 51 => Some("three"),
+        52 => Some("four"), 53 => Some("five"), 54 => Some("six"), 55 => Some("seven"),
+        56 => Some("eight"), 57 => Some("nine"), 58 => Some("colon"), 59 => Some("semicolon"),
+        60 => Some("less"), 61 => Some("equal"), 62 => Some("greater"), 63 => Some("question"),
+        64 => Some("at"), 65 => Some("A"), 66 => Some("B"), 67 => Some("C"), 68 => Some("D"),
+        69 => Some("E"), 70 => Some("F"), 71 => Some("G"), 72 => Some("H"), 73 => Some("I"),
+        74 => Some("J"), 75 => Some("K"), 76 => Some("L"), 77 => Some("M"), 78 => Some("N"),
+        79 => Some("O"), 80 => Some("P"), 81 => Some("Q"), 82 => Some("R"), 83 => Some("S"),
+        84 => Some("T"), 85 => Some("U"), 86 => Some("V"), 87 => Some("W"), 88 => Some("X"),
+        89 => Some("Y"), 90 => Some("Z"), 91 => Some("bracketleft"), 92 => Some("backslash"),
+        93 => Some("bracketright"), 94 => Some("asciicircum"), 95 => Some("underscore"), 96 => Some("quoteleft"),
+        97 => Some("a"), 98 => Some("b"), 99 => Some("c"), 100 => Some("d"), 101 => Some("e"),
+        102 => Some("f"), 103 => Some("g"), 104 => Some("h"), 105 => Some("i"), 106 => Some("j"),
+        107 => Some("k"), 108 => Some("l"), 109 => Some("m"), 110 => Some("n"), 111 => Some("o"),
+        112 => Some("p"), 113 => Some("q"), 114 => Some("r"), 115 => Some("s"), 116 => Some("t"),
+        117 => Some("u"), 118 => Some("v"), 119 => Some("w"), 120 => Some("x"), 121 => Some("y"),
+        122 => Some("z"), 123 => Some("braceleft"), 124 => Some("bar"), 125 => Some("braceright"),
+        126 => Some("asciitilde"),
+        161 => Some("exclamdown"), 162 => Some("cent"), 163 => Some("sterling"), 164 => Some("fraction"),
+        165 => Some("yen"), 166 => Some("florin"), 167 => Some("section"), 168 => Some("currency"),
+        169 => Some("quotesingle"), 170 => Some("quotedblleft"), 171 => Some("guillemotleft"),
+        172 => Some("guilsinglleft"), 173 => Some("guilsinglright"), 174 => Some("fi"), 175 => Some("fl"),
+        177 => Some("endash"), 178 => Some("dagger"), 179 => Some("daggerdbl"), 180 => Some("periodcentered"),
+        182 => Some("paragraph"), 183 => Some("bullet"), 184 => Some("quotesinglbase"), 185 => Some("quotedblbase"),
+        186 => Some("quotedblright"), 187 => Some("guillemotright"), 188 => Some("ellipsis"),
+        189 => Some("perthousand"), 191 => Some("questiondown"),
+        193 => Some("grave"), 194 => Some("acute"), 195 => Some("circumflex"), 196 => Some("tilde"),
+        197 => Some("macron"), 198 => Some("breve"), 199 => Some("dotaccent"), 200 => Some("dieresis"),
+        202 => Some("ring"), 203 => Some("cedilla"), 205 => Some("hungarumlaut"), 206 => Some("ogonek"),
+        207 => Some("caron"), 208 => Some("emdash"),
+        225 => Some("AE"), 227 => Some("ordfeminine"), 232 => Some("Lslash"), 233 => Some("Oslash"),
+        234 => Some("OE"), 235 => Some("ordmasculine"), 241 => Some("ae"), 245 => Some("dotlessi"),
+        248 => Some("lslash"), 249 => Some("oslash"), 250 => Some("oe"), 251 => Some("germandbls"),
+        _ => None,
     }
 }

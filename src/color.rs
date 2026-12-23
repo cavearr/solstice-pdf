@@ -299,17 +299,17 @@ impl ColorSpace {
             }
             ColorSpace::Separation { alternate, tint } => {
                 let x = c.first().copied().unwrap_or(1.0).clamp(0.0, 1.0);
-                let mut out = [0.0f64; 8];
+                let mut out = [0.0f64; 32];
                 let n = tint.eval(&[x], &mut out);
                 alternate.to_rgb(&out[..n])
             }
             ColorSpace::DeviceN { n, alternate, tint } => {
-                let mut inp = [0.0f64; 8];
-                let cnt = (*n).min(8);
+                let mut inp = [0.0f64; 32];
+                let cnt = (*n).min(32);
                 for i in 0..cnt {
                     inp[i] = c.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 }
-                let mut out = [0.0f64; 8];
+                let mut out = [0.0f64; 32];
                 let m = tint.eval(&inp[..cnt], &mut out);
                 alternate.to_rgb(&out[..m])
             }

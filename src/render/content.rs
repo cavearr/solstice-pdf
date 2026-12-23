@@ -55,6 +55,8 @@ pub struct Interpreter<'a> {
     pub deferred_clip: DeferredClipFill,
     pub clip_scratch: ClipScratch,
     pub dash_layer: DeferredDashLayer,
+    /// True inside a Type 3 CharProc after `d1` (ISO 32000 §9.6.5: color operators must be ignored).
+    pub in_type3_d1: bool,
     /// Cached active `(resources_ptr, font_name, Arc<PdfFont>)` so 1M+ `Tf`/`Tj` calls do zero dict lookups!
     pub active_font: Option<(usize, Vec<u8>, Arc<PdfFont>)>,
     /// Reusable flattening scratch buffer (eliminates 1M+ `Vec<Subpath>` heap allocs in `abismo`/`cebolla`!).
@@ -136,6 +138,7 @@ impl<'a> Interpreter<'a> {
             deferred_clip: DeferredClipFill::new(),
             clip_scratch: ClipScratch::new(),
             dash_layer: DeferredDashLayer::new(),
+            in_type3_d1: false,
             active_font: None,
             flat_scratch: Vec::with_capacity(8),
             str_scratch: Vec::with_capacity(128),
@@ -662,6 +665,7 @@ impl<'a> Interpreter<'a> {
                     deferred_clip: DeferredClipFill::new(),
                     clip_scratch: ClipScratch::new(),
                     dash_layer: DeferredDashLayer::new(),
+                    in_type3_d1: false,
                     active_font: None,
                     flat_scratch: Vec::with_capacity(8),
                     str_scratch: Vec::with_capacity(128),
@@ -821,46 +825,65 @@ impl<'a> Interpreter<'a> {
                 self.pending_clip = Some(FillRule::EvenOdd);
                 return true;
             }
+            b"d1" => {
+                self.in_type3_d1 = true;
+                return true;
+            }
+            b"d0" => {
+                return true;
+            }
             b"rg" if n >= 3 => {
-                self.state.fill_cs = ColorSpace::DeviceRGB;
-                self.state.fill_pattern = None;
-                self.state.fill_color.clear();
-                self.state.fill_color.extend_from_slice(&a[..3]);
+                if !self.in_type3_d1 {
+                    self.state.fill_cs = ColorSpace::DeviceRGB;
+                    self.state.fill_pattern = None;
+                    self.state.fill_color.clear();
+                    self.state.fill_color.extend_from_slice(&a[..3]);
+                }
                 return true;
             }
             b"RG" if n >= 3 => {
-                self.state.stroke_cs = ColorSpace::DeviceRGB;
-                self.state.stroke_pattern = None;
-                self.state.stroke_color.clear();
-                self.state.stroke_color.extend_from_slice(&a[..3]);
+                if !self.in_type3_d1 {
+                    self.state.stroke_cs = ColorSpace::DeviceRGB;
+                    self.state.stroke_pattern = None;
+                    self.state.stroke_color.clear();
+                    self.state.stroke_color.extend_from_slice(&a[..3]);
+                }
                 return true;
             }
             b"g" if n >= 1 => {
-                self.state.fill_cs = ColorSpace::DeviceGray;
-                self.state.fill_pattern = None;
-                self.state.fill_color.clear();
-                self.state.fill_color.push(a[0]);
+                if !self.in_type3_d1 {
+                    self.state.fill_cs = ColorSpace::DeviceGray;
+                    self.state.fill_pattern = None;
+                    self.state.fill_color.clear();
+                    self.state.fill_color.push(a[0]);
+                }
                 return true;
             }
             b"G" if n >= 1 => {
-                self.state.stroke_cs = ColorSpace::DeviceGray;
-                self.state.stroke_pattern = None;
-                self.state.stroke_color.clear();
-                self.state.stroke_color.push(a[0]);
+                if !self.in_type3_d1 {
+                    self.state.stroke_cs = ColorSpace::DeviceGray;
+                    self.state.stroke_pattern = None;
+                    self.state.stroke_color.clear();
+                    self.state.stroke_color.push(a[0]);
+                }
                 return true;
             }
             b"k" if n >= 4 => {
-                self.state.fill_cs = ColorSpace::DeviceCMYK;
-                self.state.fill_pattern = None;
-                self.state.fill_color.clear();
-                self.state.fill_color.extend_from_slice(&a[..4]);
+                if !self.in_type3_d1 {
+                    self.state.fill_cs = ColorSpace::DeviceCMYK;
+                    self.state.fill_pattern = None;
+                    self.state.fill_color.clear();
+                    self.state.fill_color.extend_from_slice(&a[..4]);
+                }
                 return true;
             }
             b"K" if n >= 4 => {
-                self.state.stroke_cs = ColorSpace::DeviceCMYK;
-                self.state.stroke_pattern = None;
-                self.state.stroke_color.clear();
-                self.state.stroke_color.extend_from_slice(&a[..4]);
+                if !self.in_type3_d1 {
+                    self.state.stroke_cs = ColorSpace::DeviceCMYK;
+                    self.state.stroke_pattern = None;
+                    self.state.stroke_color.clear();
+                    self.state.stroke_color.extend_from_slice(&a[..4]);
+                }
                 return true;
             }
             b"sc" | b"scn" if n >= 1 => {
@@ -1149,75 +1172,98 @@ impl<'a> Interpreter<'a> {
                 }
                 return;
             }
+            b"d1" => {
+                self.in_type3_d1 = true;
+                return;
+            }
+            b"d0" => {
+                return;
+            }
             b"G" if !args.is_empty() => {
-                self.state.stroke_cs = ColorSpace::DeviceGray;
-                self.state.stroke_color = vec![num(args, 0, 0.0)];
-                self.state.stroke_pattern = None;
+                if !self.in_type3_d1 {
+                    self.state.stroke_cs = ColorSpace::DeviceGray;
+                    self.state.stroke_color = vec![num(args, 0, 0.0)];
+                    self.state.stroke_pattern = None;
+                }
                 return;
             }
             b"g" if !args.is_empty() => {
-                self.state.fill_cs = ColorSpace::DeviceGray;
-                self.state.fill_color = vec![num(args, 0, 0.0)];
-                self.state.fill_pattern = None;
+                if !self.in_type3_d1 {
+                    self.state.fill_cs = ColorSpace::DeviceGray;
+                    self.state.fill_color = vec![num(args, 0, 0.0)];
+                    self.state.fill_pattern = None;
+                }
                 return;
             }
             b"RG" if args.len() >= 3 => {
-                self.state.stroke_cs = ColorSpace::DeviceRGB;
-                self.state.stroke_color = vec![num(args, 0, 0.0), num(args, 1, 0.0), num(args, 2, 0.0)];
-                self.state.stroke_pattern = None;
+                if !self.in_type3_d1 {
+                    self.state.stroke_cs = ColorSpace::DeviceRGB;
+                    self.state.stroke_color = vec![num(args, 0, 0.0), num(args, 1, 0.0), num(args, 2, 0.0)];
+                    self.state.stroke_pattern = None;
+                }
                 return;
             }
             b"rg" if args.len() >= 3 => {
-                self.state.fill_cs = ColorSpace::DeviceRGB;
-                self.state.fill_color = vec![num(args, 0, 0.0), num(args, 1, 0.0), num(args, 2, 0.0)];
-                self.state.fill_pattern = None;
+                if !self.in_type3_d1 {
+                    self.state.fill_cs = ColorSpace::DeviceRGB;
+                    self.state.fill_color = vec![num(args, 0, 0.0), num(args, 1, 0.0), num(args, 2, 0.0)];
+                    self.state.fill_pattern = None;
+                }
                 return;
             }
             b"K" if args.len() >= 4 => {
-                self.state.stroke_cs = ColorSpace::DeviceCMYK;
-                self.state.stroke_color = vec![
-                    num(args, 0, 0.0),
-                    num(args, 1, 0.0),
-                    num(args, 2, 0.0),
-                    num(args, 3, 0.0),
-                ];
-                self.state.stroke_pattern = None;
+                if !self.in_type3_d1 {
+                    self.state.stroke_cs = ColorSpace::DeviceCMYK;
+                    self.state.stroke_color = vec![
+                        num(args, 0, 0.0),
+                        num(args, 1, 0.0),
+                        num(args, 2, 0.0),
+                        num(args, 3, 0.0),
+                    ];
+                    self.state.stroke_pattern = None;
+                }
                 return;
             }
             b"k" if args.len() >= 4 => {
-                self.state.fill_cs = ColorSpace::DeviceCMYK;
-                self.state.fill_color = vec![
-                    num(args, 0, 0.0),
-                    num(args, 1, 0.0),
-                    num(args, 2, 0.0),
-                    num(args, 3, 0.0),
-                ];
-                self.state.fill_pattern = None;
+                if !self.in_type3_d1 {
+                    self.state.fill_cs = ColorSpace::DeviceCMYK;
+                    self.state.fill_color = vec![
+                        num(args, 0, 0.0),
+                        num(args, 1, 0.0),
+                        num(args, 2, 0.0),
+                        num(args, 3, 0.0),
+                    ];
+                    self.state.fill_pattern = None;
+                }
                 return;
             }
             b"SC" | b"SCN" => {
-                if let Some(pat) = args.last().and_then(|o| o.as_name()) {
-                    self.state.stroke_pattern = Some(pat.to_vec());
-                    self.state.stroke_color = args[..args.len() - 1]
-                        .iter()
-                        .filter_map(|o| o.as_f64())
-                        .collect();
-                } else {
-                    self.state.stroke_pattern = None;
-                    self.state.stroke_color = args.iter().filter_map(|o| o.as_f64()).collect();
+                if !self.in_type3_d1 {
+                    if let Some(pat) = args.last().and_then(|o| o.as_name()) {
+                        self.state.stroke_pattern = Some(pat.to_vec());
+                        self.state.stroke_color = args[..args.len() - 1]
+                            .iter()
+                            .filter_map(|o| o.as_f64())
+                            .collect();
+                    } else {
+                        self.state.stroke_pattern = None;
+                        self.state.stroke_color = args.iter().filter_map(|o| o.as_f64()).collect();
+                    }
                 }
                 return;
             }
             b"sc" | b"scn" => {
-                if let Some(pat) = args.last().and_then(|o| o.as_name()) {
-                    self.state.fill_pattern = Some(pat.to_vec());
-                    self.state.fill_color = args[..args.len() - 1]
-                        .iter()
-                        .filter_map(|o| o.as_f64())
-                        .collect();
-                } else {
-                    self.state.fill_pattern = None;
-                    self.state.fill_color = args.iter().filter_map(|o| o.as_f64()).collect();
+                if !self.in_type3_d1 {
+                    if let Some(pat) = args.last().and_then(|o| o.as_name()) {
+                        self.state.fill_pattern = Some(pat.to_vec());
+                        self.state.fill_color = args[..args.len() - 1]
+                            .iter()
+                            .filter_map(|o| o.as_f64())
+                            .collect();
+                    } else {
+                        self.state.fill_pattern = None;
+                        self.state.fill_color = args.iter().filter_map(|o| o.as_f64()).collect();
+                    }
                 }
                 return;
             }
@@ -1815,7 +1861,7 @@ impl<'a> Interpreter<'a> {
                 }
                 if do_stroke {
                     let scale = self.state.ctm.avg_scale();
-                    let lw_px = (self.state.line_width * scale).max(1e-6);
+                    let lw_px = if self.state.line_width == 0.0 { 1.0 } else { (self.state.line_width * scale).max(1e-6) };
                     let polys = stroke_to_polygons(
                         &subs,
                         lw_px,
@@ -1862,6 +1908,8 @@ impl<'a> Interpreter<'a> {
                     let saved_state = self.state.clone();
                     let saved_path = std::mem::take(&mut self.path);
                     let saved_clip = self.pending_clip.take();
+                    let saved_d1 = self.in_type3_d1;
+                    self.in_type3_d1 = false;
                     self.state.ctm = trm.concat(t3_mat);
                     self.form_depth += 1;
                     if let Ok(body) = self.doc.decode_stream(t3_st, 4 * 1024 * 1024) {
@@ -1873,6 +1921,7 @@ impl<'a> Interpreter<'a> {
                         let _ = self.execute_stream(&body, res_use);
                     }
                     self.form_depth -= 1;
+                    self.in_type3_d1 = saved_d1;
                     self.state = saved_state;
                     self.path = saved_path;
                     self.pending_clip = saved_clip;
@@ -1941,7 +1990,7 @@ impl<'a> Interpreter<'a> {
                 }
                 if do_stroke {
                     let scale = self.state.ctm.avg_scale();
-                    let lw_px = (self.state.line_width * scale).max(1e-6);
+                    let lw_px = if self.state.line_width == 0.0 { 1.0 } else { (self.state.line_width * scale).max(1e-6) };
                     let polys = stroke_to_polygons(
                         &subs,
                         lw_px,
@@ -2177,7 +2226,7 @@ impl<'a> Interpreter<'a> {
                 self.dash_layer
                     .flush(&mut self.surface, self.state.clip.as_deref());
             }
-            let lw_px = (self.state.line_width * scale).max(1e-6);
+            let lw_px = if self.state.line_width == 0.0 { 1.0 } else { (self.state.line_width * scale).max(1e-6) };
             let Some((mask, duty)) = stroke_path_ops_parallel_analytical(
                 &self.path.ops,
                 self.state.ctm,
@@ -2216,7 +2265,7 @@ impl<'a> Interpreter<'a> {
         }
 
         let subs = flatten_path(&self.path, self.state.ctm, 0.15);
-        let lw_px = (self.state.line_width * scale).max(1e-6);
+        let lw_px = if self.state.line_width == 0.0 { 1.0 } else { (self.state.line_width * scale).max(1e-6) };
         let cb = self.clip_bbox();
         let margin = (lw_px * self.state.miter_limit.max(2.0)).clamp(4.0, 1024.0);
         let dash_clip = Some([
@@ -5628,7 +5677,7 @@ impl<'a> Interpreter<'a> {
                 let stride = bw + 1;
                 let buf_len = bh * stride;
                 let scale = self.state.ctm.avg_scale();
-                let lw_px = (self.state.line_width * scale).max(1e-6);
+                let lw_px = if self.state.line_width == 0.0 { 1.0 } else { (self.state.line_width * scale).max(1e-6) };
                 let (_, duty) =
                     dash_subpaths(&[], &self.state.dash_array, self.state.dash_phase, scale, None);
 

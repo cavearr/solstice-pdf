@@ -431,6 +431,21 @@ fn inflate_raw_serial(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
     let mut br = BitReader::new(input);
     let init_cap = input.len().saturating_mul(3).min(max_out).min(4 * 1024 * 1024);
     let mut out = Vec::with_capacity(init_cap);
+    match inflate_raw_serial_into(&mut br, input, max_out, &mut out) {
+        Ok(()) => Ok(out),
+        // Lenient recovery for real-world PDFs with truncated Flate tails:
+        // if valid bytes were already decoded (and not a memory limit error), return them!
+        Err(PdfError::Syntax(_)) if !out.is_empty() => Ok(out),
+        Err(e) => Err(e),
+    }
+}
+
+fn inflate_raw_serial_into(
+    br: &mut BitReader<'_>,
+    input: &[u8],
+    max_out: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let mut fixed_tables: Option<(HuffTable, HuffTable)> = None;
 
     loop {
@@ -444,7 +459,7 @@ fn inflate_raw_serial(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
                 if len != !nlen {
                     return Err(PdfError::Syntax("flate: stored block length mismatch".into()));
                 }
-                br.read_aligned_bytes(len as usize, &mut out, max_out)?;
+                br.read_aligned_bytes(len as usize, out, max_out)?;
             }
             1 | 2 => {
                 let (lit_ref, dist_ref);
@@ -454,7 +469,7 @@ fn inflate_raw_serial(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
                     lit_ref = &ft.0;
                     dist_ref = &ft.1;
                 } else {
-                    dyn_tables = read_dynamic_tables(&mut br)?;
+                    dyn_tables = read_dynamic_tables(br)?;
                     lit_ref = &dyn_tables.0;
                     dist_ref = &dyn_tables.1;
                 }
@@ -533,7 +548,7 @@ fn inflate_raw_serial(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
                                         (dentry >> 4) as usize
                                     } else {
                                         out.set_len(out_len);
-                                        dist_ref.decode(&mut br)? as usize
+                                        dist_ref.decode(br)? as usize
                                     };
                                     if dsym >= 30 {
                                         out.set_len(out_len);
@@ -570,7 +585,7 @@ fn inflate_raw_serial(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
                                 }
                             }
                             unsafe { out.set_len(out_len); }
-                            let sym = lit_ref.decode(&mut br)?;
+                            let sym = lit_ref.decode(br)?;
                             if sym < 256 {
                                 out.push(sym as u8);
                                 out_len = out.len();
@@ -584,7 +599,7 @@ fn inflate_raw_serial(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
                                 }
                                 let length = LEN_BASE[li] as usize
                                     + br.read_bits(LEN_EXTRA[li] as u32)? as usize;
-                                let dsym = dist_ref.decode(&mut br)? as usize;
+                                let dsym = dist_ref.decode(br)? as usize;
                                 if dsym >= 30 {
                                     return Err(PdfError::Syntax("flate: invalid distance symbol".into()));
                                 }
@@ -608,7 +623,7 @@ fn inflate_raw_serial(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
                         continue;
                     }
 
-                    let sym = lit_ref.decode(&mut br)?;
+                    let sym = lit_ref.decode(br)?;
                     if sym < 256 {
                         if out.len() >= max_out {
                             return Err(PdfError::Limit("flate: output limit exceeded".into()));
@@ -624,7 +639,7 @@ fn inflate_raw_serial(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
                         let length =
                             LEN_BASE[li] as usize + br.read_bits(LEN_EXTRA[li] as u32)? as usize;
 
-                        let dsym = dist_ref.decode(&mut br)? as usize;
+                        let dsym = dist_ref.decode(br)? as usize;
                         if dsym >= 30 {
                             return Err(PdfError::Syntax("flate: invalid distance symbol".into()));
                         }
@@ -670,7 +685,7 @@ fn inflate_raw_serial(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
 /// Streaming zlib/raw-deflate decompressor using a fixed 64 KB sliding ring buffer.

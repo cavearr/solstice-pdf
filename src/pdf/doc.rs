@@ -150,10 +150,50 @@ impl Document {
             .ok_or_else(|| PdfError::Syntax("missing /Pages in catalog".into()))?;
         let pages_ref = pages_val.as_ref().unwrap_or((0, 0));
         let pages_dict = doc.resolve(&pages_val)?;
-        let count = pages_dict
+        let mut count = pages_dict
             .dict_get(b"Count")
             .and_then(|o| o.as_i64())
             .unwrap_or(0);
+        // Some real-world PDFs declare `/Count 0` (or omit `/Count`) despite having valid `/Kids` pages:
+        // fall back to counting actual `/Page` leaves iteratively (cycle-safe and bounded).
+        if count <= 0 {
+            let mut stack: Vec<PdfObj> = vec![pages_dict.clone()];
+            let mut seen_nodes: HashSet<u32> = HashSet::new();
+            if pages_ref.0 != 0 {
+                seen_nodes.insert(pages_ref.0);
+            }
+            let mut leaves = 0i64;
+            let mut steps = 0usize;
+            while let Some(node) = stack.pop() {
+                steps += 1;
+                if steps > 100_000 {
+                    break;
+                }
+                if node.dict_get(b"Type").and_then(|o| o.as_name()) == Some(b"Page") {
+                    leaves += 1;
+                    continue;
+                }
+                if let Some(kids_raw) = node.dict_get(b"Kids") {
+                    if let Ok(kids_res) = doc.resolve(kids_raw) {
+                        if let Some(arr) = kids_res.as_array() {
+                            for kid in arr {
+                                if let Some((kn, _)) = kid.as_ref() {
+                                    if !seen_nodes.insert(kn) {
+                                        continue;
+                                    }
+                                }
+                                if let Ok(kd) = doc.resolve(kid) {
+                                    stack.push(kd);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if leaves > 0 {
+                count = leaves;
+            }
+        }
         if count <= 0 || count > 10_000_000 {
             return Err(PdfError::Syntax(format!("invalid /Count {count}")));
         }
@@ -600,9 +640,25 @@ impl Document {
 
             let typ = cur_obj.dict_get(b"Type").and_then(|o| o.as_name());
             if typ == Some(b"Page") {
-                let media_box = inherited_media.unwrap_or([0.0, 0.0, 612.0, 792.0]);
+                let raw_media = inherited_media.unwrap_or([0.0, 0.0, 612.0, 792.0]);
+                let media_box = if (raw_media[2] - raw_media[0]).abs() < 1e-6
+                    || (raw_media[3] - raw_media[1]).abs() < 1e-6
+                {
+                    [0.0, 0.0, 612.0, 792.0]
+                } else {
+                    raw_media
+                };
                 let crop_box = match inherited_crop {
-                    Some(cb) => intersect_boxes(media_box, cb),
+                    Some(cb) => {
+                        let inter = intersect_boxes(media_box, cb);
+                        if (inter[2] - inter[0]).abs() < 1e-6
+                            || (inter[3] - inter[1]).abs() < 1e-6
+                        {
+                            media_box
+                        } else {
+                            inter
+                        }
+                    }
                     None => media_box,
                 };
                 let user_unit = cur_obj

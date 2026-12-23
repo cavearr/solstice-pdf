@@ -184,6 +184,44 @@ impl CMap {
                         }
                     }
                 }
+                CMapTok::Word(w) if w == "beginbfchar" => {
+                    p += 1;
+                    while p + 1 < toks.len() {
+                        if matches!(&toks[p], CMapTok::Word(e) if e == "endbfchar") {
+                            p += 1;
+                            break;
+                        }
+                        if let (CMapTok::Hex(l, code), CMapTok::Hex(_, uni)) = (&toks[p], &toks[p + 1])
+                        {
+                            cmap.cid_chars.insert((*l, *code), *uni);
+                            p += 2;
+                        } else {
+                            p += 1;
+                        }
+                    }
+                }
+                CMapTok::Word(w) if w == "beginbfrange" => {
+                    p += 1;
+                    while p + 2 < toks.len() {
+                        if matches!(&toks[p], CMapTok::Word(e) if e == "endbfrange") {
+                            p += 1;
+                            break;
+                        }
+                        if let (CMapTok::Hex(l, lo), CMapTok::Hex(_, hi), CMapTok::Hex(_, uni)) =
+                            (&toks[p], &toks[p + 1], &toks[p + 2])
+                        {
+                            cmap.cid_ranges.push(CidRange {
+                                len: *l,
+                                lo: *lo,
+                                hi: *hi,
+                                start_cid: *uni,
+                            });
+                            p += 3;
+                        } else {
+                            p += 1;
+                        }
+                    }
+                }
                 CMapTok::Word(w) if w == "begincidchar" => {
                     p += 1;
                     while p + 1 < toks.len() {
@@ -234,6 +272,23 @@ impl CMap {
             });
         }
         cmap
+    }
+
+    /// Map a single character code to its mapped value (CID or Unicode for ToUnicode CMaps).
+    pub fn map_code(&self, code: u32) -> Option<u32> {
+        for nbytes in 1..=4usize {
+            if let Some(&v) = self.cid_chars.get(&(nbytes, code)) {
+                return Some(v);
+            }
+            if let Some(r) = self
+                .cid_ranges
+                .iter()
+                .find(|r| r.len == nbytes && code >= r.lo && code <= r.hi)
+            {
+                return Some(r.start_cid + (code - r.lo));
+            }
+        }
+        None
     }
 
     /// Decode a PDF string byte slice into a sequence of `(char_code, cid)` pairs.
