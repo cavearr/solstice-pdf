@@ -63,7 +63,9 @@ pub struct PdfFont {
     /// PDF /Widths (simple font): `first_char`, `widths` in 1/1000 em.
     pub first_char: usize,
     pub widths: Vec<f64>,
-    /// CIDFont horizontal widths (`/DW` and `/W`).
+    /// True if `/MissingWidth` was explicitly specified in `/FontDescriptor` (ISO 32000 Table 122).
+    pub has_explicit_missing_w: bool,
+    /// CIDFont horizontal widths (`/DW` and `/W`), or simple font `/MissingWidth` (default 0.0).
     pub default_w: f64,
     pub cid_widths: HashMap<u32, f64>,
     /// CIDFont vertical metrics (`/DW2 = [vy, w1y]`, default `[880, -1000]` and `/W2`).
@@ -143,11 +145,14 @@ impl PdfFont {
 
         // Try loading embedded font program from /FontDescriptor
         let mut program = FontProgram::Empty;
-        let mut missing_w = 500.0;
+        // ISO 32000-1 Table 122: /MissingWidth defaults to 0 when /Widths is provided
+        let mut missing_w = 0.0;
+        let mut has_explicit_missing_w = false;
         if let Some(desc_raw) = fd.dict_get(b"FontDescriptor") {
             if let Ok(desc) = doc.resolve(desc_raw) {
                 if let Some(mw) = desc.dict_get(b"MissingWidth").and_then(|o| doc.resolve_f64(o)) {
                     missing_w = mw;
+                    has_explicit_missing_w = true;
                 }
                 program = load_descriptor_program(doc, &desc);
             }
@@ -183,6 +188,7 @@ impl PdfFont {
             code_to_name,
             first_char,
             widths,
+            has_explicit_missing_w,
             default_w: missing_w,
             cid_widths: HashMap::new(),
             dw2: (880.0, -1000.0),
@@ -307,6 +313,7 @@ impl PdfFont {
             code_to_name: std::array::from_fn(|_| None),
             first_char: 0,
             widths: Vec::new(),
+            has_explicit_missing_w: false,
             default_w,
             cid_widths,
             dw2,
@@ -384,6 +391,7 @@ impl PdfFont {
             code_to_name,
             first_char,
             widths,
+            has_explicit_missing_w: false,
             default_w: 1000.0,
             cid_widths: HashMap::new(),
             dw2: (880.0, -1000.0),
@@ -407,6 +415,9 @@ impl PdfFont {
                 && (code as usize) - self.first_char < self.widths.len()
             {
                 Some(self.widths[(code as usize) - self.first_char])
+            } else if !self.widths.is_empty() || self.has_explicit_missing_w {
+                // ISO 32000-1 §9.6.2.1 & Table 122: codes outside [FirstChar..LastChar] use /MissingWidth (default 0)
+                Some(self.default_w)
             } else {
                 None
             };
@@ -448,7 +459,7 @@ impl PdfFont {
                             .unwrap_or(0)
                     };
                     let path = tt.glyph_outline_1000(gid);
-                    let adv = pdf_w.or_else(|| tt.advance_width_1000(gid)).unwrap_or(self.default_w);
+                    let adv = pdf_w.or_else(|| tt.advance_width_1000(gid)).unwrap_or(500.0);
                     (path, adv)
                 }
                 FontProgram::Cff(cff) => {
@@ -463,14 +474,14 @@ impl PdfFont {
                         })
                         .unwrap_or(0);
                     let (path, w) = cff.glyph_outline_1000(gid);
-                    (path, pdf_w.unwrap_or(if gid == 0 { self.default_w } else { w }))
+                    (path, pdf_w.unwrap_or(if gid == 0 { 500.0 } else { w }))
                 }
                 FontProgram::Type1(t1) => {
                     let name = gname.unwrap_or(".notdef");
                     let (path, w) = t1.glyph_outline_1000(name);
                     (path, pdf_w.unwrap_or(w))
                 }
-                _ => (Path::new(), pdf_w.unwrap_or(self.default_w)),
+                _ => (Path::new(), pdf_w.unwrap_or(500.0)),
             };
             build_cached_glyph(path, (adv, 0.0), (0.0, 0.0))
         })
@@ -484,13 +495,9 @@ impl PdfFont {
             }
         }
         let gid = self.resolve_cid_to_gid(cid);
-        let (path, prog_w) = self.outline_by_gid(gid);
-        let w0 = self
-            .cid_widths
-            .get(&cid)
-            .copied()
-            .or(prog_w)
-            .unwrap_or(self.default_w);
+        let (path, _prog_w) = self.outline_by_gid(gid);
+        // ISO 32000-1 §9.7.4.3: CIDFont horizontal widths come strictly from /W and /DW (never hmtx)
+        let w0 = self.cid_widths.get(&cid).copied().unwrap_or(self.default_w);
         let (advance, origin_offset) = if self.is_vertical() {
             let (w1y, vx, vy) = self
                 .cid_w2
@@ -523,13 +530,8 @@ impl PdfFont {
             let vertical = self.is_vertical();
             for (_code, cid) in pairs {
                 let gid = self.resolve_cid_to_gid(cid);
-                let (path, prog_w) = self.outline_by_gid(gid);
-                let w0 = self
-                    .cid_widths
-                    .get(&cid)
-                    .copied()
-                    .or(prog_w)
-                    .unwrap_or(self.default_w);
+                let (path, _prog_w) = self.outline_by_gid(gid);
+                let w0 = self.cid_widths.get(&cid).copied().unwrap_or(self.default_w);
                 if vertical {
                     let (w1y, vx, vy) = self
                         .cid_w2
@@ -756,6 +758,18 @@ fn load_descriptor_program(doc: &Document, desc: &PdfObj) -> FontProgram {
                 if let Ok(data) = doc.decode_stream(st, 32 * 1024 * 1024) {
                     if let Ok(t1) = Type1Font::parse(&data, len1, len2) {
                         return FontProgram::Type1(Arc::new(t1));
+                    }
+                    // Some non-conformant PDFs embed CFF/OpenType inside `/FontFile` (e.g. `issue5751`)
+                    if let Ok(cff) = CffFont::parse(&data) {
+                        return FontProgram::Cff(Arc::new(cff));
+                    }
+                    if let Ok(tt) = TrueTypeFont::parse(&data) {
+                        if let Some((off, len)) = tt.cff_range {
+                            if let Ok(cff) = CffFont::parse(&data[off..off + len]) {
+                                return FontProgram::Cff(Arc::new(cff));
+                            }
+                        }
+                        return FontProgram::TrueType(Arc::new(tt));
                     }
                 }
             }

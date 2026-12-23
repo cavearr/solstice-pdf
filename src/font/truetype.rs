@@ -19,6 +19,7 @@ pub struct TrueTypeFont {
     num_hmetrics: usize,
     loca_off: usize,
     glyf_off: usize,
+    glyf_len: usize,
     hmtx_off: usize,
     /// Unicode codepoint -> GID (from cmap 3,1 / 3,10 / 0,3 / 0,4 / 1,0).
     unicode_cmap: HashMap<u32, u16>,
@@ -138,7 +139,10 @@ impl TrueTypeFont {
             .unwrap_or(0);
 
         let loca_off = tables.get(b"loca").map(|&(o, _)| adj(o)).unwrap_or(usize::MAX);
-        let glyf_off = tables.get(b"glyf").map(|&(o, _)| o).unwrap_or(usize::MAX);
+        let (glyf_off, glyf_len) = tables
+            .get(b"glyf")
+            .copied()
+            .unwrap_or((usize::MAX, 0));
         let hmtx_off = tables.get(b"hmtx").map(|&(o, _)| o).unwrap_or(usize::MAX);
         let cff_range = tables.get(b"CFF ").copied();
 
@@ -169,6 +173,7 @@ impl TrueTypeFont {
             num_hmetrics,
             loca_off,
             glyf_off,
+            glyf_len,
             hmtx_off,
             unicode_cmap,
             mac_cmap,
@@ -243,12 +248,19 @@ impl TrueTypeFont {
                 read_u32(&self.data, p + 4) as usize,
             )
         };
-        if off1 <= off0 {
+        if off1 == off0 {
+            return None;
+        }
+        // Tolerate non-monotonic/unsorted `loca` tables (e.g. Apache FOP subsets) where
+        // `loca[gid + 1] < loca[gid]`: extend slice to end of `glyf` since simple/compound
+        // glyph parsers stop cleanly at `npts` / end-of-components.
+        let eff_off1 = if off1 < off0 { self.glyf_len } else { off1 };
+        if eff_off1 <= off0 {
             return None;
         }
         let start = self.glyf_off.checked_add(off0)?;
-        let end = self.glyf_off.checked_add(off1)?;
-        if end > self.data.len() {
+        let end = self.glyf_off.checked_add(eff_off1)?.min(self.data.len());
+        if start >= end {
             return None;
         }
         Some((start, end))

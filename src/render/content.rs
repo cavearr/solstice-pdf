@@ -179,9 +179,13 @@ impl<'a> Interpreter<'a> {
     /// stack `[f64; 8]` array with ZERO `PdfObj` allocations, falling back seamlessly to `Lexer` for
     /// names, strings, arrays, dicts, and inline images.
     pub fn execute_stream(&mut self, data: &[u8], resources: &PdfObj) -> Result<()> {
+        // Invalidate raw-pointer font cache across stream boundaries: nested forms, soft masks,
+        // Type 3 glyphs, and patterns pass stack-allocated `PdfObj` resources that can reuse the
+        // exact same stack address across sequential invocations.
+        self.active_font = None;
         // For huge top-level streams (>= 16 MB, e.g. `abismo` 515 MB / `helipuerto` 685 MB),
         // run our Blelloch parallel pure-segment executor across all CPU cores!
-        if data.len() >= 16 * 1024 * 1024
+        let res = if data.len() >= 16 * 1024 * 1024
             && self.form_depth == 0
             && self.hidden_depth == 0
             && self.surface.isolated
@@ -189,9 +193,12 @@ impl<'a> Interpreter<'a> {
             && self.surface.width * self.surface.height <= 4_000_000
             && crate::pool::num_threads() >= 2
         {
-            return self.execute_stream_parallel(data, resources);
-        }
-        self.execute_stream_serial(data, resources)
+            self.execute_stream_parallel(data, resources)
+        } else {
+            self.execute_stream_serial(data, resources)
+        };
+        self.active_font = None;
+        res
     }
 
     fn execute_stream_serial(&mut self, data: &[u8], resources: &PdfObj) -> Result<()> {
@@ -3141,6 +3148,50 @@ impl<'a> Interpreter<'a> {
         if w > 500_000 || h > 500_000 {
             return;
         }
+        // Direct `/JPXDecode` fast path: supports omitted `/ColorSpace`/`/BitsPerComponent` (ISO 32000 §7.4.9)
+        // and native JPEG 2000 multi-resolution DWT downscaling for giant images (e.g. 12608×16806)!
+        let is_direct_jpx = dict_get(&st.dict, b"Filter")
+            .and_then(|o| self.doc.resolve(o).ok())
+            .map(|o| match o {
+                PdfObj::Name(n) => n == b"JPXDecode",
+                PdfObj::Array(a) if a.len() == 1 => a[0].as_name() == Some(b"JPXDecode"),
+                _ => false,
+            })
+            .unwrap_or(false);
+        if is_direct_jpx {
+            let payload = self.doc.stream_decrypted_bytes(st);
+            let pdf_cs = dict_get(&st.dict, b"ColorSpace")
+                .and_then(|cso| ColorSpace::from_obj(self.doc, cso, Some(resources)).ok());
+            let pdf_ncomp = pdf_cs.as_ref().map(|c| c.num_components());
+            let pdf_bpc = dict_get(&st.dict, b"BitsPerComponent")
+                .and_then(|o| o.as_i64())
+                .map(|v| v.clamp(1, 16) as usize);
+            let hint = self.surface.width.max(self.surface.height).max(1024);
+            let Ok(jpx_img) = crate::filter::jpx::decode_jpx_image(
+                &payload,
+                Some(hint),
+                pdf_ncomp,
+                pdf_bpc,
+                256 * 1024 * 1024,
+            ) else {
+                return;
+            };
+            let mut synth_dict = st.dict.clone();
+            if pdf_cs.is_none() {
+                let cs_name: &[u8] = match jpx_img.ncomp {
+                    1 => b"DeviceGray",
+                    4 => b"DeviceCMYK",
+                    _ => b"DeviceRGB",
+                };
+                synth_dict.push((b"ColorSpace".to_vec(), PdfObj::Name(cs_name.to_vec())));
+            }
+            if pdf_bpc.is_none() {
+                synth_dict.push((b"BitsPerComponent".to_vec(), PdfObj::Int(jpx_img.bpc as i64)));
+            }
+            self.blit_image(&synth_dict, &jpx_img.data, jpx_img.width, jpx_img.height, resources);
+            return;
+        }
+
         let pixels = (w as u64).saturating_mul(h as u64);
         if pixels > MAX_IMAGE_PIXELS {
             // Giant image (e.g. `gigapixel` 46,341 × 46,341 = 6 GB): streaming Inflate + exact box-filter downsampling!
@@ -3963,13 +4014,15 @@ impl<'a> Interpreter<'a> {
             .and_then(|sm_st| {
                 let sw = dict_get(&sm_st.dict, b"Width")?.as_i64()? as usize;
                 let sh = dict_get(&sm_st.dict, b"Height")?.as_i64()? as usize;
-                if sw == 0 || sh == 0 || (sw as u64) * (sh as u64) > MAX_IMAGE_PIXELS {
-                    return None;
-                }
                 let sbpc = dict_get(&sm_st.dict, b"BitsPerComponent")
                     .and_then(|o| o.as_i64())
                     .unwrap_or(8)
                     .clamp(1, 16) as usize;
+                let srow_bytes = (sw.saturating_mul(sbpc) + 7) / 8;
+                let sbytes = (srow_bytes as u64).saturating_mul(sh as u64);
+                if sw == 0 || sh == 0 || sbytes > 64 * 1024 * 1024 {
+                    return None;
+                }
                 let (sd0, sd1) = dict_get(&sm_st.dict, b"Decode")
                     .and_then(|o| self.doc.resolve(o).ok())
                     .and_then(|o| o.as_array().map(|a| a.to_vec()))
@@ -3989,17 +4042,50 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 let sdata = self.doc.decode_stream(&sm_st, 64 * 1024 * 1024).ok()?;
-                let srow_bytes = (sw * sbpc + 7) / 8;
                 let maxv = ((1u32 << sbpc) - 1) as f64;
-                let mut alphas = Vec::with_capacity(sw * sh);
-                for y in 0..sh {
-                    for x in 0..sw {
-                        let s = read_pixel_component(&sdata, y * srow_bytes, x, sbpc) as f64;
-                        let v = sd0 + (s / maxv) * (sd1 - sd0);
-                        alphas.push(v.clamp(0.0, 1.0) as f32);
+                if sw <= 2048 && sh <= 2048 && (sw as u64) * (sh as u64) <= 4_194_304 {
+                    let mut alphas = Vec::with_capacity(sw * sh);
+                    for y in 0..sh {
+                        for x in 0..sw {
+                            let s = read_pixel_component(&sdata, y * srow_bytes, x, sbpc) as f64;
+                            let v = sd0 + (s / maxv) * (sd1 - sd0);
+                            alphas.push(v.clamp(0.0, 1.0) as f32);
+                        }
                     }
+                    Some((sw, sh, alphas))
+                } else {
+                    // Box-downsample huge /SMask streams (e.g. 34862×4332 1-bit) smoothly into <= 2048px!
+                    let scale = (2048.0 / sw.max(sh) as f64).min(1.0);
+                    let tw = ((sw as f64 * scale).round() as usize).clamp(1, 2048);
+                    let th = ((sh as f64 * scale).round() as usize).clamp(1, 2048);
+                    let mut alphas = vec![0.0f32; tw * th];
+                    for ty in 0..th {
+                        let sy0 = (ty * sh) / th;
+                        let sy1 = (((ty + 1) * sh) / th).max(sy0 + 1).min(sh);
+                        let step_y = ((sy1 - sy0) / 8).max(1);
+                        for tx in 0..tw {
+                            let sx0 = (tx * sw) / tw;
+                            let sx1 = (((tx + 1) * sw) / tw).max(sx0 + 1).min(sw);
+                            let step_x = ((sx1 - sx0) / 8).max(1);
+                            let mut sum = 0.0f64;
+                            let mut cnt = 0u32;
+                            let mut sy = sy0;
+                            while sy < sy1 {
+                                let mut sx = sx0;
+                                while sx < sx1 {
+                                    let s = read_pixel_component(&sdata, sy * srow_bytes, sx, sbpc) as f64;
+                                    let v = (sd0 + (s / maxv) * (sd1 - sd0)).clamp(0.0, 1.0);
+                                    sum += v;
+                                    cnt += 1;
+                                    sx += step_x;
+                                }
+                                sy += step_y;
+                            }
+                            alphas[ty * tw + tx] = if cnt > 0 { (sum / cnt as f64) as f32 } else { 0.0 };
+                        }
+                    }
+                    Some((tw, th, alphas))
                 }
-                Some((sw, sh, alphas))
             });
 
         // Optional /Mask: either color-key array `[min0 max0 ...]` OR explicit stencil mask Image stream (ISO 32000 §8.9.6.3)
@@ -4039,13 +4125,18 @@ impl<'a> Interpreter<'a> {
                 let mdata = self.doc.decode_stream(&m_st, 64 * 1024 * 1024).ok()?;
                 let mrow_bytes = (mw * mbpc + 7) / 8;
                 let maxv = ((1u32 << mbpc) - 1) as f64;
+                let is_img_mask = dict_get(&m_st.dict, b"ImageMask")
+                    .and_then(|o| o.as_bool())
+                    .unwrap_or(false);
                 let mut vis = Vec::with_capacity(mw * mh);
                 for y in 0..mh {
                     for x in 0..mw {
                         let s = read_pixel_component(&mdata, y * mrow_bytes, x, mbpc) as f64;
                         let v = md0 + (s / maxv) * (md1 - md0);
-                        // ISO 32000-1 §8.9.6.3: for an explicit /Mask image stream, decoded 1 paints (visible), 0 masks out
-                        vis.push(if v >= 0.5 { 1 } else { 0 });
+                        // ISO 32000-1 §8.9.6.4: when /ImageMask true, decoded 0 paints (visible) and 1 masks out;
+                        // non-conformant /Mask streams without /ImageMask true (e.g. DeviceGray mask) use 1 = visible.
+                        let visible = if is_img_mask { v < 0.5 } else { v >= 0.5 };
+                        vis.push(if visible { 1 } else { 0 });
                     }
                 }
                 Some((mw, mh, vis))
@@ -4094,9 +4185,22 @@ impl<'a> Interpreter<'a> {
         let dst_w = x1 - x0;
         let dst_h = y1 - y0;
         let is_axis_aligned = self.state.ctm.0[1].abs() < 1e-6 && self.state.ctm.0[2].abs() < 1e-6;
+        let (eff_w, eff_h) = {
+            let mut ew = iw;
+            let mut eh = ih;
+            if let Some((mw, mh, _)) = explicit_mask {
+                ew = ew.max(mw);
+                eh = eh.max(mh);
+            }
+            if let Some((sw, sh, _)) = img_smask {
+                ew = ew.max(sw);
+                eh = eh.max(sh);
+            }
+            (ew, eh)
+        };
         let use_box_filter = is_axis_aligned
-            && (iw > dst_w.saturating_mul(3) / 2 || ih > dst_h.saturating_mul(3) / 2)
-            && (iw as u64) * (ih as u64) <= 16_000_000;
+            && (eff_w > dst_w.saturating_mul(3) / 2 || eff_h > dst_h.saturating_mul(3) / 2)
+            && (eff_w as u64) * (eff_h as u64) <= 16_000_000;
 
         // If an ImageMask is painted with a Pattern fill (`issue13372`, `issue13561_reduced`),
         // collect the exact mask coverage into a `CoverageMask` and paint with `paint_pattern`!
@@ -4123,8 +4227,8 @@ impl<'a> Interpreter<'a> {
                     continue;
                 }
                 let frac_y = ((v_hi - v_lo) / v_span).clamp(0.0, 1.0) as f32;
-                let iy0 = (((1.0 - v_hi) * ih as f64).floor() as usize).min(ih - 1);
-                let iy1 = (((1.0 - v_lo) * ih as f64).ceil() as usize).clamp(iy0 + 1, ih);
+                let iy0 = (((1.0 - v_hi) * eff_h as f64).floor() as usize).min(eff_h - 1);
+                let iy1 = (((1.0 - v_lo) * eff_h as f64).ceil() as usize).clamp(iy0 + 1, eff_h);
 
                 for px in x0..x1 {
                     let clip_a = match &clip_ref {
@@ -4143,8 +4247,8 @@ impl<'a> Interpreter<'a> {
                         continue;
                     }
                     let frac_x = ((u_hi - u_lo) / u_span).clamp(0.0, 1.0) as f32;
-                    let ix0 = ((u_lo * iw as f64).floor() as usize).min(iw - 1);
-                    let ix1 = ((u_hi * iw as f64).ceil() as usize).clamp(ix0 + 1, iw);
+                    let ix0 = ((u_lo * eff_w as f64).floor() as usize).min(eff_w - 1);
+                    let ix1 = ((u_hi * eff_w as f64).ceil() as usize).clamp(ix0 + 1, eff_w);
 
                     // Bound inner tap count to at most 8×8 strided grid for very huge ratios
                     let step_x = ((ix1 - ix0) / 8).max(1);
@@ -4156,11 +4260,13 @@ impl<'a> Interpreter<'a> {
                     let mut a_sum = 0.0f32;
                     let mut total = 0u32;
 
-                    let mut iy = iy0;
-                    while iy < iy1 {
+                    let mut ey = iy0;
+                    while ey < iy1 {
+                        let iy = ((ey * ih) / eff_h).min(ih - 1);
                         let roff = iy * row_bytes;
-                        let mut ix = ix0;
-                        while ix < ix1 {
+                        let mut ex = ix0;
+                        while ex < ix1 {
+                            let ix = ((ex * iw) / eff_w).min(iw - 1);
                             total += 1;
                             for c in 0..ncomp.min(8) {
                                 let s = read_pixel_component(data, roff, ix * ncomp + c, bpc);
@@ -4181,8 +4287,8 @@ impl<'a> Interpreter<'a> {
                                 }
                                 if !masked {
                                     if let Some((mw, mh, ref mvis)) = explicit_mask {
-                                        let mx = ((ix * mw) / iw).min(mw - 1);
-                                        let my = ((iy * mh) / ih).min(mh - 1);
+                                        let mx = ((ex * mw) / eff_w).min(mw - 1);
+                                        let my = ((ey * mh) / eff_h).min(mh - 1);
                                         if mvis[my * mw + mx] == 0 {
                                             masked = true;
                                         }
@@ -4191,8 +4297,8 @@ impl<'a> Interpreter<'a> {
                                 if !masked {
                                     let mut sa_val = 1.0f32;
                                     if let Some((sw, sh, ref sa)) = img_smask {
-                                        let sx = ((ix * sw) / iw).min(sw - 1);
-                                        let sy = ((iy * sh) / ih).min(sh - 1);
+                                        let sx = ((ex * sw) / eff_w).min(sw - 1);
+                                        let sy = ((ey * sh) / eff_h).min(sh - 1);
                                         sa_val = sa[sy * sw + sx];
                                     }
                                     let mut rgb = cs.to_rgb(&comp_vals[..ncomp.min(8)]);
@@ -4209,9 +4315,9 @@ impl<'a> Interpreter<'a> {
                                     a_sum += sa_val;
                                 }
                             }
-                            ix += step_x;
+                            ex += step_x;
                         }
-                        iy += step_y;
+                        ey += step_y;
                     }
 
                     if total > 0 && a_sum > 1e-6 {

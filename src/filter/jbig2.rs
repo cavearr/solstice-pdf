@@ -1271,8 +1271,25 @@ fn decode_text_region(
     let mut stript: i64 = -init_dt.wrapping_mul(strips);
     let mut firsts: i64 = 0;
     let mut n_inst = 0usize;
+    let mut eof_iters = 0usize;
 
     while n_inst < p.num_instances {
+        if let Some(ref m) = mq {
+            if m.pos >= m.data.len() {
+                eof_iters += 1;
+                if eof_iters > 64 {
+                    break;
+                }
+            }
+        }
+        if let Some(ref b) = br {
+            if b.byte_pos() >= b.data.len() {
+                eof_iters += 1;
+                if eof_iters > 64 {
+                    break;
+                }
+            }
+        }
         let dt = if p.huff {
             match p.huff_dt.unwrap().decode(br.as_deref_mut().unwrap())? {
                 Some(v) => v,
@@ -2494,6 +2511,9 @@ impl Jbig2Decoder {
         let num_instances =
             u32::from_be_bytes([body[off], body[off + 1], body[off + 2], body[off + 3]]) as usize;
         off += 4;
+        if num_instances > MAX_SYMBOLS {
+            return Err(PdfError::Limit("jbig2: text num_instances exceeds limit".into()));
+        }
 
         // Collect symbols from referred-to symbol dictionaries
         let mut syms: Vec<Bitmap> = Vec::new();

@@ -108,7 +108,8 @@ pub fn paint_shading(
             [ax0.min(ax1), ay0.min(ay1), ax0.max(ax1), ay0.max(ay1)]
         });
 
-    // Optional /Background (painted only when invoked via PatternType 2)
+    // Optional /Background (ISO 32000-1 §8.7.4.5.1: painted ONLY for areas outside the shading
+    // itself when invoked via PatternType 2, NEVER double-composited underneath covered pixels!).
     let bg_rgb: Option<[f32; 3]> = if allow_background {
         sh.dict_get(b"Background")
             .and_then(|o| doc.resolve(o).ok())
@@ -121,20 +122,8 @@ pub fn paint_shading(
         None
     };
 
-    if let Some(bg) = bg_rgb {
-        let w = surface.width;
-        for py in y0..y1 {
-            let srow = py * w;
-            for px in x0..x1 {
-                let cov = pixel_cov(px, py, w, path_mask, clip);
-                if cov > 0.0 {
-                    surface.composite_pixel(srow + px, bg, cov, opacity, mode, smask);
-                }
-            }
-        }
-    }
-
-    // Restrict device bbox by shading /BBox if present
+    // Restrict device bbox by shading /BBox if present AND no /Background is required outside /BBox.
+    let [mut sx0, mut sy0, mut sx1, mut sy1] = [x0, y0, x1, y1];
     if let Some(bb) = sh_bbox {
         let corners = [
             ctm.transform(bb[0], bb[1]),
@@ -146,27 +135,99 @@ pub fn paint_shading(
         let max_x = corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
         let min_y = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
         let max_y = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
-        x0 = x0.max(min_x.floor().max(0.0) as usize);
-        y0 = y0.max(min_y.floor().max(0.0) as usize);
-        x1 = x1.min(max_x.ceil().max(0.0) as usize);
-        y1 = y1.min(max_y.ceil().max(0.0) as usize);
-        if x0 >= x1 || y0 >= y1 {
+        sx0 = sx0.max(min_x.floor().max(0.0) as usize);
+        sy0 = sy0.max(min_y.floor().max(0.0) as usize);
+        sx1 = sx1.min(max_x.ceil().max(0.0) as usize);
+        sy1 = sy1.min(max_y.ceil().max(0.0) as usize);
+        if bg_rgb.is_none() {
+            x0 = sx0;
+            y0 = sy0;
+            x1 = sx1;
+            y1 = sy1;
+            if x0 >= x1 || y0 >= y1 {
+                return Ok(());
+            }
+        }
+    }
+
+    // For mesh shadings (Types 4–7) with /Background, paint the mesh over an opaque /Background
+    // scratch surface first and composite ONCE with `(cov, opacity, mode, smask)` to prevent
+    // double-blending at partial coverage or alpha < 1.0.
+    if let (Some(bg), 4..=7) = (bg_rgb, stype) {
+        let bw = x1 - x0;
+        let bh = y1 - y0;
+        if bw.saturating_mul(bh) <= 16_000_000 {
+            let mut local = Surface {
+                width: bw,
+                height: bh,
+                pixels: vec![[bg[0], bg[1], bg[2], 1.0]; bw * bh],
+                rgb8: None,
+                initial_backdrop: None,
+                group_shape: None,
+                group_alpha: None,
+                isolated: true,
+                knockout: false,
+                pending_bg: None,
+            };
+            let mut shifted_ctm = ctm;
+            shifted_ctm.0[4] -= x0 as f64;
+            shifted_ctm.0[5] -= y0 as f64;
+            let lbbox = if sx0 < sx1 && sy0 < sy1 {
+                [sx0 - x0, sy0 - y0, sx1 - x0, sy1 - y0]
+            } else {
+                [0, 0, 0, 0]
+            };
+            if lbbox[0] < lbbox[2] && lbbox[1] < lbbox[3] {
+                match stype {
+                    4 => paint_type4(
+                        doc, &sh, &cs, shifted_ctm, &mut local, None, None, lbbox, 1.0,
+                        BlendMode::Normal, None,
+                    )?,
+                    5 => paint_type5(
+                        doc, &sh, &cs, shifted_ctm, &mut local, None, None, lbbox, 1.0,
+                        BlendMode::Normal, None,
+                    )?,
+                    6 => paint_type6_or_7(
+                        doc, &sh, &cs, shifted_ctm, false, &mut local, None, None, lbbox, 1.0,
+                        BlendMode::Normal, None,
+                    )?,
+                    7 => paint_type6_or_7(
+                        doc, &sh, &cs, shifted_ctm, true, &mut local, None, None, lbbox, 1.0,
+                        BlendMode::Normal, None,
+                    )?,
+                    _ => {}
+                }
+            }
+            let w = surface.width;
+            for dy in 0..bh {
+                let py = y0 + dy;
+                let srow = py * w;
+                let lrow = dy * bw;
+                for dx in 0..bw {
+                    let px = x0 + dx;
+                    let cov = pixel_cov(px, py, w, path_mask, clip);
+                    if cov > 0.0 {
+                        let p = local.pixels[lrow + dx];
+                        surface.composite_pixel(srow + px, [p[0], p[1], p[2]], cov, opacity, mode, smask);
+                    }
+                }
+            }
             return Ok(());
         }
     }
 
     match stype {
         1 => paint_type1(
-            doc, &sh, &cs, ctm, sh_bbox, surface, path_mask, clip, [x0, y0, x1, y1], opacity, mode,
-            smask,
+            doc, &sh, &cs, ctm, sh_bbox, bg_rgb, surface, path_mask, clip, [x0, y0, x1, y1],
+            opacity, mode, smask,
         ),
         2 => paint_type2(
-            doc, &sh, &cs, ctm, sh_bbox, surface, path_mask, clip, [x0, y0, x1, y1], opacity, mode,
-            smask,
+            doc, &sh, &cs, ctm, sh_bbox, bg_rgb, surface, path_mask, clip, [x0, y0, x1, y1],
+            opacity, mode, smask,
         ),
         3 => paint_type3(
-            doc, &sh, &cs, ctm, sh_bbox, surface, path_mask, clip, [x0, y0, x1, y1], opacity, mode,
-            smask,
+            doc, &sh, &cs, ctm, sh_bbox, bg_rgb, surface, path_mask, clip, [x0, y0, x1, y1],
+            opacity, mode, smask,
         ),
         4 => paint_type4(
             doc, &sh, &cs, ctm, surface, path_mask, clip, [x0, y0, x1, y1], opacity, mode, smask,
@@ -217,6 +278,7 @@ fn paint_type1(
     cs: &ColorSpace,
     ctm: Matrix,
     sh_bbox: Option<[f64; 4]>,
+    bg_rgb: Option<[f32; 3]>,
     surface: &mut Surface,
     path_mask: Option<&CoverageMask>,
     clip: Option<&ClipMask>,
@@ -279,11 +341,17 @@ fn paint_type1(
                             }
                             let g = grid[dy_i * bw + dx_i];
                             if g[3] <= 0.5 {
+                                if let Some(bg) = bg_rgb {
+                                    surface.composite_pixel(srow + px, bg, cov, opacity, mode, smask);
+                                }
                                 continue;
                             }
                             if let (Some(bb), Some(ic)) = (sh_bbox, inv_ctm) {
                                 let (sx, sy) = ic.transform(px as f64 + 0.5, py as f64 + 0.5);
                                 if sx < bb[0] || sx > bb[2] || sy < bb[1] || sy > bb[3] {
+                                    if let Some(bg) = bg_rgb {
+                                        surface.composite_pixel(srow + px, bg, cov, opacity, mode, smask);
+                                    }
                                     continue;
                                 }
                             }
@@ -314,11 +382,17 @@ fn paint_type1(
             if let (Some(bb), Some(ic)) = (sh_bbox, inv_ctm) {
                 let (sx, sy) = ic.transform(px as f64 + 0.5, py as f64 + 0.5);
                 if sx < bb[0] || sx > bb[2] || sy < bb[1] || sy > bb[3] {
+                    if let Some(bg) = bg_rgb {
+                        surface.composite_pixel(srow + px, bg, cov, opacity, mode, smask);
+                    }
                     continue;
                 }
             }
             let (dx, dy) = inv.transform(px as f64 + 0.5, py as f64 + 0.5);
             if dx < xmin || dx > xmax || dy < ymin || dy > ymax {
+                if let Some(bg) = bg_rgb {
+                    surface.composite_pixel(srow + px, bg, cov, opacity, mode, smask);
+                }
                 continue;
             }
             let n = func.eval(&[dx, dy], &mut fout);
@@ -336,6 +410,7 @@ fn paint_type2(
     cs: &ColorSpace,
     ctm: Matrix,
     sh_bbox: Option<[f64; 4]>,
+    bg_rgb: Option<[f32; 3]>,
     surface: &mut Surface,
     path_mask: Option<&CoverageMask>,
     clip: Option<&ClipMask>,
@@ -384,14 +459,31 @@ fn paint_type2(
             let (sx, sy) = inv.transform(px as f64 + 0.5, py as f64 + 0.5);
             if let Some(bb) = sh_bbox {
                 if sx < bb[0] || sx > bb[2] || sy < bb[1] || sy > bb[3] {
+                    if let Some(bg) = bg_rgb {
+                        surface.composite_pixel(srow + px, bg, cov, opacity, mode, smask);
+                    }
                     continue;
                 }
             }
             let s = ((sx - ax0) * dx + (sy - ay0) * dy) / d2;
             let s_clamped = if s < 0.0 {
-                if ext0 { 0.0 } else { continue }
+                if ext0 {
+                    0.0
+                } else {
+                    if let Some(bg) = bg_rgb {
+                        surface.composite_pixel(srow + px, bg, cov, opacity, mode, smask);
+                    }
+                    continue;
+                }
             } else if s > 1.0 {
-                if ext1 { 1.0 } else { continue }
+                if ext1 {
+                    1.0
+                } else {
+                    if let Some(bg) = bg_rgb {
+                        surface.composite_pixel(srow + px, bg, cov, opacity, mode, smask);
+                    }
+                    continue;
+                }
             } else {
                 s
             };
@@ -411,6 +503,7 @@ fn paint_type3(
     cs: &ColorSpace,
     ctm: Matrix,
     sh_bbox: Option<[f64; 4]>,
+    bg_rgb: Option<[f32; 3]>,
     surface: &mut Surface,
     path_mask: Option<&CoverageMask>,
     clip: Option<&ClipMask>,
@@ -459,6 +552,9 @@ fn paint_type3(
             let (sx, sy) = inv.transform(px as f64 + 0.5, py as f64 + 0.5);
             if let Some(bb) = sh_bbox {
                 if sx < bb[0] || sx > bb[2] || sy < bb[1] || sy > bb[3] {
+                    if let Some(bg) = bg_rgb {
+                        surface.composite_pixel(srow + px, bg, cov, opacity, mode, smask);
+                    }
                     continue;
                 }
             }
@@ -500,11 +596,30 @@ fn paint_type3(
                 }
             };
 
-            let Some(s) = s_opt else { continue };
+            let Some(s) = s_opt else {
+                if let Some(bg) = bg_rgb {
+                    surface.composite_pixel(srow + px, bg, cov, opacity, mode, smask);
+                }
+                continue;
+            };
             let s_clamped = if s < 0.0 {
-                if ext0 { 0.0 } else { continue }
+                if ext0 {
+                    0.0
+                } else {
+                    if let Some(bg) = bg_rgb {
+                        surface.composite_pixel(srow + px, bg, cov, opacity, mode, smask);
+                    }
+                    continue;
+                }
             } else if s > 1.0 {
-                if ext1 { 1.0 } else { continue }
+                if ext1 {
+                    1.0
+                } else {
+                    if let Some(bg) = bg_rgb {
+                        surface.composite_pixel(srow + px, bg, cov, opacity, mode, smask);
+                    }
+                    continue;
+                }
             } else {
                 s
             };

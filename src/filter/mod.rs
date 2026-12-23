@@ -6,6 +6,7 @@ pub mod ccitt;
 pub mod flate;
 pub mod jbig2;
 pub mod jpeg;
+pub mod jpx;
 pub mod lzw;
 
 use crate::error::{PdfError, Result};
@@ -120,6 +121,7 @@ fn decode_one(
                 .and_then(|o| o.as_str());
             jbig2::decode_jbig2(input, globals, max_out)
         }
+        b"JPXDecode" => jpx::decode_jpx(input, max_out),
         _ => Err(PdfError::Unsupported(format!(
             "filter /{}",
             String::from_utf8_lossy(name)

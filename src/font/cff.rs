@@ -35,6 +35,8 @@ pub struct CffFont {
     pub cid_to_gid: HashMap<u32, usize>,
     /// FontMatrix scale (default 0.001 -> units in 1000-em space).
     pub font_matrix: [f64; 6],
+    /// Whether the Top DICT explicitly specified a `FontMatrix` (Adobe CFF #5176 §18).
+    pub top_has_explicit_fm: bool,
 }
 
 impl CffFont {
@@ -68,9 +70,9 @@ impl CffFont {
         let is_cid = top.get_floats(0x0c1e).is_some();
         let cs_off = top.get_int(17).unwrap_or(0) as usize;
         let charset_off = top.get_int(15).unwrap_or(0) as usize;
-        let font_matrix = top
-            .get_floats(0x0c07)
-            .filter(|v| v.len() >= 6)
+        let top_fm_opt = top.get_floats(0x0c07).filter(|v| v.len() >= 6);
+        let top_has_explicit_fm = top_fm_opt.is_some();
+        let font_matrix = top_fm_opt
             .map(|v| [v[0], v[1], v[2], v[3], v[4], v[5]])
             .unwrap_or([0.001, 0.0, 0.0, 0.001, 0.0, 0.0]);
 
@@ -304,6 +306,7 @@ impl CffFont {
             name_to_gid,
             cid_to_gid,
             font_matrix,
+            top_has_explicit_fm,
         })
     }
 
@@ -319,7 +322,26 @@ impl CffFont {
         if !self.fd_privates.is_empty() {
             let fd = self.fd_select.get(gid).copied().unwrap_or(0) as usize;
             if let Some(p) = self.fd_privates.get(fd) {
-                let fm = p.font_matrix.unwrap_or(self.font_matrix);
+                // Adobe CFF Tech Note #5176 §18: when an FD DICT specifies FontMatrix, it is
+                // concatenated with the Top DICT FontMatrix ONLY if Top DICT explicitly provided one;
+                // otherwise the omitted Top DICT FontMatrix defaults to identity for that FD.
+                let fm = if let Some(fdm) = p.font_matrix {
+                    if self.top_has_explicit_fm {
+                        let tm = self.font_matrix;
+                        [
+                            fdm[0] * tm[0] + fdm[1] * tm[2],
+                            fdm[0] * tm[1] + fdm[1] * tm[3],
+                            fdm[2] * tm[0] + fdm[3] * tm[2],
+                            fdm[2] * tm[1] + fdm[3] * tm[3],
+                            fdm[4] * tm[0] + fdm[5] * tm[2] + tm[4],
+                            fdm[4] * tm[1] + fdm[5] * tm[3] + tm[5],
+                        ]
+                    } else {
+                        fdm
+                    }
+                } else {
+                    self.font_matrix
+                };
                 return (&p.local_subrs, p.default_width_x, p.nominal_width_x, fm);
             }
         }
@@ -343,6 +365,7 @@ impl CffFont {
             width: def_w,
             num_stems: 0,
             open: false,
+            transient: [0.0; 32],
         };
         runner.exec(cs, 0);
         if runner.open {
@@ -598,6 +621,7 @@ struct Type2Runner<'a> {
     width: f64,
     num_stems: usize,
     open: bool,
+    transient: [f64; 32],
 }
 
 impl<'a> Type2Runner<'a> {
@@ -918,8 +942,262 @@ impl<'a> Type2Runner<'a> {
                 }
                 12 => {
                     if i < cs.len() {
-                        let _esc = cs[i];
+                        let esc = cs[i];
                         i += 1;
+                        match esc {
+                            3 => {
+                                // and
+                                if self.stack.len() >= 2 {
+                                    let b = self.stack.pop().unwrap();
+                                    let a = self.stack.pop().unwrap();
+                                    self.stack.push(if a != 0.0 && b != 0.0 { 1.0 } else { 0.0 });
+                                }
+                            }
+                            4 => {
+                                // or
+                                if self.stack.len() >= 2 {
+                                    let b = self.stack.pop().unwrap();
+                                    let a = self.stack.pop().unwrap();
+                                    self.stack.push(if a != 0.0 || b != 0.0 { 1.0 } else { 0.0 });
+                                }
+                            }
+                            5 => {
+                                // not
+                                if let Some(a) = self.stack.pop() {
+                                    self.stack.push(if a == 0.0 { 1.0 } else { 0.0 });
+                                }
+                            }
+                            9 => {
+                                // abs
+                                if let Some(a) = self.stack.pop() {
+                                    self.stack.push(a.abs());
+                                }
+                            }
+                            10 => {
+                                // add
+                                if self.stack.len() >= 2 {
+                                    let b = self.stack.pop().unwrap();
+                                    let a = self.stack.pop().unwrap();
+                                    self.stack.push(a + b);
+                                }
+                            }
+                            11 => {
+                                // sub
+                                if self.stack.len() >= 2 {
+                                    let b = self.stack.pop().unwrap();
+                                    let a = self.stack.pop().unwrap();
+                                    self.stack.push(a - b);
+                                }
+                            }
+                            12 => {
+                                // div
+                                if self.stack.len() >= 2 {
+                                    let b = self.stack.pop().unwrap();
+                                    let a = self.stack.pop().unwrap();
+                                    self.stack.push(if b != 0.0 { a / b } else { 0.0 });
+                                }
+                            }
+                            14 => {
+                                // neg
+                                if let Some(a) = self.stack.pop() {
+                                    self.stack.push(-a);
+                                }
+                            }
+                            15 => {
+                                // eq
+                                if self.stack.len() >= 2 {
+                                    let b = self.stack.pop().unwrap();
+                                    let a = self.stack.pop().unwrap();
+                                    self.stack.push(if a == b { 1.0 } else { 0.0 });
+                                }
+                            }
+                            18 => {
+                                // drop
+                                self.stack.pop();
+                            }
+                            20 => {
+                                // put
+                                if self.stack.len() >= 2 {
+                                    let idx = self.stack.pop().unwrap() as usize;
+                                    let val = self.stack.pop().unwrap();
+                                    if idx < self.transient.len() {
+                                        self.transient[idx] = val;
+                                    }
+                                }
+                            }
+                            21 => {
+                                // get
+                                if let Some(v) = self.stack.pop() {
+                                    let idx = v as usize;
+                                    self.stack.push(self.transient.get(idx).copied().unwrap_or(0.0));
+                                }
+                            }
+                            22 => {
+                                // ifelse
+                                if self.stack.len() >= 4 {
+                                    let v2 = self.stack.pop().unwrap();
+                                    let v1 = self.stack.pop().unwrap();
+                                    let s2 = self.stack.pop().unwrap();
+                                    let s1 = self.stack.pop().unwrap();
+                                    self.stack.push(if v1 <= v2 { s1 } else { s2 });
+                                }
+                            }
+                            23 => {
+                                // random (deterministic non-zero in (0, 1])
+                                self.stack.push(0.5);
+                            }
+                            24 => {
+                                // mul
+                                if self.stack.len() >= 2 {
+                                    let b = self.stack.pop().unwrap();
+                                    let a = self.stack.pop().unwrap();
+                                    self.stack.push(a * b);
+                                }
+                            }
+                            26 => {
+                                // sqrt
+                                if let Some(a) = self.stack.pop() {
+                                    self.stack.push(if a > 0.0 { a.sqrt() } else { 0.0 });
+                                }
+                            }
+                            27 => {
+                                // dup
+                                if let Some(&a) = self.stack.last() {
+                                    self.stack.push(a);
+                                }
+                            }
+                            28 => {
+                                // exch
+                                let len = self.stack.len();
+                                if len >= 2 {
+                                    self.stack.swap(len - 1, len - 2);
+                                }
+                            }
+                            29 => {
+                                // index
+                                if let Some(v) = self.stack.pop() {
+                                    let idx = (v as isize).max(0) as usize;
+                                    let len = self.stack.len();
+                                    if len > 0 {
+                                        let pos = len.saturating_sub(1 + idx);
+                                        self.stack.push(self.stack[pos]);
+                                    }
+                                }
+                            }
+                            30 => {
+                                // roll
+                                if self.stack.len() >= 2 {
+                                    let j = self.stack.pop().unwrap() as isize;
+                                    let n = (self.stack.pop().unwrap() as isize).max(0) as usize;
+                                    let len = self.stack.len();
+                                    if n > 1 && n <= len {
+                                        let slice = &mut self.stack[len - n..len];
+                                        let shift = ((-j).rem_euclid(n as isize)) as usize;
+                                        slice.rotate_left(shift);
+                                    }
+                                }
+                            }
+                            34 => {
+                                // hflex: dx1 dx2 dy2 dx3 dx4 dx5 dx6
+                                if self.stack.len() >= 7 {
+                                    let y0 = self.y;
+                                    let x1 = self.x + self.stack[0];
+                                    let y1 = y0;
+                                    let x2 = x1 + self.stack[1];
+                                    let y2 = y1 + self.stack[2];
+                                    let x3 = x2 + self.stack[3];
+                                    let y3 = y2;
+                                    self.path.cubic_to(x1, y1, x2, y2, x3, y3);
+                                    let x4 = x3 + self.stack[4];
+                                    let y4 = y3;
+                                    let x5 = x4 + self.stack[5];
+                                    let y5 = y0;
+                                    let x6 = x5 + self.stack[6];
+                                    let y6 = y0;
+                                    self.path.cubic_to(x4, y4, x5, y5, x6, y6);
+                                    self.x = x6;
+                                    self.y = y6;
+                                }
+                                self.stack.clear();
+                            }
+                            35 => {
+                                // flex: dx1 dy1 dx2 dy2 dx3 dy3 dx4 dy4 dx5 dy5 dx6 dy6 fd
+                                if self.stack.len() >= 13 {
+                                    let x1 = self.x + self.stack[0];
+                                    let y1 = self.y + self.stack[1];
+                                    let x2 = x1 + self.stack[2];
+                                    let y2 = y1 + self.stack[3];
+                                    let x3 = x2 + self.stack[4];
+                                    let y3 = y2 + self.stack[5];
+                                    self.path.cubic_to(x1, y1, x2, y2, x3, y3);
+                                    let x4 = x3 + self.stack[6];
+                                    let y4 = y3 + self.stack[7];
+                                    let x5 = x4 + self.stack[8];
+                                    let y5 = y4 + self.stack[9];
+                                    let x6 = x5 + self.stack[10];
+                                    let y6 = y5 + self.stack[11];
+                                    self.path.cubic_to(x4, y4, x5, y5, x6, y6);
+                                    self.x = x6;
+                                    self.y = y6;
+                                }
+                                self.stack.clear();
+                            }
+                            36 => {
+                                // hflex1: dx1 dy1 dx2 dy2 dx3 dx4 dx5 dy5 dx6
+                                if self.stack.len() >= 9 {
+                                    let y0 = self.y;
+                                    let x1 = self.x + self.stack[0];
+                                    let y1 = y0 + self.stack[1];
+                                    let x2 = x1 + self.stack[2];
+                                    let y2 = y1 + self.stack[3];
+                                    let x3 = x2 + self.stack[4];
+                                    let y3 = y2;
+                                    self.path.cubic_to(x1, y1, x2, y2, x3, y3);
+                                    let x4 = x3 + self.stack[5];
+                                    let y4 = y3;
+                                    let x5 = x4 + self.stack[6];
+                                    let y5 = y4 + self.stack[7];
+                                    let x6 = x5 + self.stack[8];
+                                    let y6 = y0;
+                                    self.path.cubic_to(x4, y4, x5, y5, x6, y6);
+                                    self.x = x6;
+                                    self.y = y6;
+                                }
+                                self.stack.clear();
+                            }
+                            37 => {
+                                // flex1: dx1 dy1 dx2 dy2 dx3 dy3 dx4 dy4 dx5 dy5 d6
+                                if self.stack.len() >= 11 {
+                                    let x0 = self.x;
+                                    let y0 = self.y;
+                                    let x1 = x0 + self.stack[0];
+                                    let y1 = y0 + self.stack[1];
+                                    let x2 = x1 + self.stack[2];
+                                    let y2 = y1 + self.stack[3];
+                                    let x3 = x2 + self.stack[4];
+                                    let y3 = y2 + self.stack[5];
+                                    self.path.cubic_to(x1, y1, x2, y2, x3, y3);
+                                    let x4 = x3 + self.stack[6];
+                                    let y4 = y3 + self.stack[7];
+                                    let x5 = x4 + self.stack[8];
+                                    let y5 = y4 + self.stack[9];
+                                    let dx = x5 - x0;
+                                    let dy = y5 - y0;
+                                    let (x6, y6) = if dx.abs() > dy.abs() {
+                                        (x5 + self.stack[10], y0)
+                                    } else {
+                                        (x0, y5 + self.stack[10])
+                                    };
+                                    self.path.cubic_to(x4, y4, x5, y5, x6, y6);
+                                    self.x = x6;
+                                    self.y = y6;
+                                }
+                                self.stack.clear();
+                            }
+                            _ => {
+                                self.stack.clear();
+                            }
+                        }
                     }
                 }
                 28 => {

@@ -116,6 +116,8 @@ impl Type1Font {
             x: 0.0,
             y: 0.0,
             width: 500.0,
+            in_flex: false,
+            flex_pts: Vec::new(),
         };
         runner.exec(cs, 0);
         let fm = self.font_matrix;
@@ -373,6 +375,8 @@ struct Type1Runner<'a> {
     x: f64,
     y: f64,
     width: f64,
+    in_flex: bool,
+    flex_pts: Vec<(f64, f64)>,
 }
 
 impl<'a> Type1Runner<'a> {
@@ -390,7 +394,11 @@ impl<'a> Type1Runner<'a> {
                     // vmoveto
                     if let Some(&dy) = self.stack.last() {
                         self.y += dy;
-                        self.path.move_to(self.x, self.y);
+                        if self.in_flex {
+                            self.flex_pts.push((self.x, self.y));
+                        } else {
+                            self.path.move_to(self.x, self.y);
+                        }
                     }
                     self.stack.clear();
                 }
@@ -475,13 +483,65 @@ impl<'a> Type1Runner<'a> {
                             }
                         }
                         16 => {
-                            // callothersubr
+                            // callothersubr (Adobe Type 1 Black Book §7.2 Flex: othersubrs 1, 2, 0)
                             if self.stack.len() >= 2 {
-                                let _idx = self.stack.pop().unwrap() as i32;
+                                let idx = self.stack.pop().unwrap() as i32;
                                 let n = (self.stack.pop().unwrap() as usize).min(self.stack.len());
-                                for _ in 0..n {
-                                    if let Some(v) = self.stack.pop() {
-                                        self.ps_stack.push(v);
+                                match idx {
+                                    1 => {
+                                        // Start flex
+                                        self.in_flex = true;
+                                        self.flex_pts.clear();
+                                        for _ in 0..n {
+                                            if let Some(v) = self.stack.pop() {
+                                                self.ps_stack.push(v);
+                                            }
+                                        }
+                                    }
+                                    2 => {
+                                        // Record flex point (already captured in rmoveto/hmoveto/vmoveto while in_flex)
+                                        for _ in 0..n {
+                                            if let Some(v) = self.stack.pop() {
+                                                self.ps_stack.push(v);
+                                            }
+                                        }
+                                    }
+                                    0 => {
+                                        // End flex: stack args are [fd, x_end, y_end] -> emit 2 cubics and
+                                        // push (y_end, x_end) onto ps_stack so `pop pop setcurrentpoint` sets (x_end, y_end).
+                                        self.in_flex = false;
+                                        let mut args = Vec::with_capacity(n);
+                                        for _ in 0..n {
+                                            if let Some(v) = self.stack.pop() {
+                                                args.push(v);
+                                            }
+                                        }
+                                        // args[0] = y_end, args[1] = x_end, args[2] = fd
+                                        if self.flex_pts.len() >= 7 {
+                                            let p = &self.flex_pts;
+                                            self.path.cubic_to(p[1].0, p[1].1, p[2].0, p[2].1, p[3].0, p[3].1);
+                                            self.path.cubic_to(p[4].0, p[4].1, p[5].0, p[5].1, p[6].0, p[6].1);
+                                            self.x = p[6].0;
+                                            self.y = p[6].1;
+                                        } else if self.flex_pts.len() == 6 {
+                                            let p = &self.flex_pts;
+                                            self.path.cubic_to(p[0].0, p[0].1, p[1].0, p[1].1, p[2].0, p[2].1);
+                                            self.path.cubic_to(p[3].0, p[3].1, p[4].0, p[4].1, p[5].0, p[5].1);
+                                            self.x = p[5].0;
+                                            self.y = p[5].1;
+                                        }
+                                        self.flex_pts.clear();
+                                        if args.len() >= 2 {
+                                            self.ps_stack.push(args[0]); // y_end (popped second)
+                                            self.ps_stack.push(args[1]); // x_end (popped first)
+                                        }
+                                    }
+                                    _ => {
+                                        for _ in 0..n {
+                                            if let Some(v) = self.stack.pop() {
+                                                self.ps_stack.push(v);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -518,7 +578,11 @@ impl<'a> Type1Runner<'a> {
                     if self.stack.len() >= 2 {
                         self.x += self.stack[0];
                         self.y += self.stack[1];
-                        self.path.move_to(self.x, self.y);
+                        if self.in_flex {
+                            self.flex_pts.push((self.x, self.y));
+                        } else {
+                            self.path.move_to(self.x, self.y);
+                        }
                     }
                     self.stack.clear();
                 }
@@ -526,7 +590,11 @@ impl<'a> Type1Runner<'a> {
                     // hmoveto
                     if let Some(&dx) = self.stack.first() {
                         self.x += dx;
-                        self.path.move_to(self.x, self.y);
+                        if self.in_flex {
+                            self.flex_pts.push((self.x, self.y));
+                        } else {
+                            self.path.move_to(self.x, self.y);
+                        }
                     }
                     self.stack.clear();
                 }

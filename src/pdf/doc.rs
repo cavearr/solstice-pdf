@@ -574,6 +574,16 @@ impl Document {
     }
 
     /// Decrypt and decode a PDF stream with explicit output cap.
+    pub fn stream_decrypted_bytes(&self, st: &PdfStream) -> Vec<u8> {
+        let raw = self.stream_raw_bytes(st);
+        if let Some(sec) = &self.security {
+            if sec.stream_method != CryptMethod::None && sec.encrypt_obj_num != Some(st.obj_num) {
+                return sec.decrypt_bytes(raw, st.obj_num, st.gen_num, sec.stream_method);
+            }
+        }
+        raw.to_vec()
+    }
+
     pub fn decode_stream(&self, st: &PdfStream, max_out: usize) -> Result<Vec<u8>> {
         let raw = self.stream_raw_bytes(st);
         let decrypted_owned;
@@ -868,14 +878,12 @@ impl Document {
         };
         let contents = self.resolve(contents_raw)?;
         match contents {
-            PdfObj::Stream(st) => {
-                let data = self.decode_stream(&st, max_total)?;
-                if data.is_empty() {
-                    Ok(Vec::new())
-                } else {
-                    Ok(vec![data])
-                }
-            }
+            PdfObj::Stream(st) => match self.decode_stream(&st, max_total) {
+                Ok(data) if !data.is_empty() => Ok(vec![data]),
+                Ok(_) => Ok(Vec::new()),
+                Err(e @ PdfError::Limit(_)) => Err(e),
+                Err(_) => Ok(Vec::new()),
+            },
             PdfObj::Array(arr) => {
                 let mut parts: Vec<Vec<u8>> = Vec::with_capacity(arr.len());
                 let mut total_len = 0usize;
@@ -886,7 +894,11 @@ impl Document {
                         if rem == 0 {
                             return Err(PdfError::Limit("page contents size limit exceeded".into()));
                         }
-                        let chunk = self.decode_stream(&st, rem)?;
+                        let chunk = match self.decode_stream(&st, rem) {
+                            Ok(c) => c,
+                            Err(e @ PdfError::Limit(_)) => return Err(e),
+                            Err(_) => continue,
+                        };
                         if !chunk.is_empty() {
                             total_len += chunk.len();
                             parts.push(chunk);
