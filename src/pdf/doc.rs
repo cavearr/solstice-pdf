@@ -593,12 +593,40 @@ impl Document {
             Some(f) => Some(self.resolve(f)?),
             None => None,
         };
-        let parms_obj = match dict_get(&st.dict, b"DecodeParms") {
+        let mut parms_obj = match dict_get(&st.dict, b"DecodeParms") {
             Some(p) => Some(self.resolve(p)?),
             None => None,
         };
 
+        // Resolve indirect `/JBIG2Globals` stream inside `/DecodeParms` (dict or array of dicts)
+        if let Some(ref mut po) = parms_obj {
+            self.resolve_jbig2_globals_in_parms(po);
+        }
+
         filter::decode_filters(payload, filter_obj.as_ref(), parms_obj.as_ref(), max_out)
+    }
+
+    fn resolve_jbig2_globals_in_parms(&self, po: &mut PdfObj) {
+        match po {
+            PdfObj::Dict(entries) => {
+                if let Some(glob_ref) = dict_get(entries, b"JBIG2Globals").cloned() {
+                    if let Ok(PdfObj::Stream(gst)) = self.resolve(&glob_ref) {
+                        if let Ok(gbytes) = self.decode_stream(&gst, 64 * 1024 * 1024) {
+                            entries.push((b"__JBIG2GlobalsBytes".to_vec(), PdfObj::Str(gbytes)));
+                        }
+                    }
+                }
+            }
+            PdfObj::Array(arr) => {
+                for item in arr.iter_mut() {
+                    if let Ok(mut resolved) = self.resolve(item) {
+                        self.resolve_jbig2_globals_in_parms(&mut resolved);
+                        *item = resolved;
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Iterative page tree lookup (1-indexed page number `page_1based`).

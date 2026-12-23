@@ -1026,8 +1026,7 @@ impl<'a> Interpreter<'a> {
                     self.path.close();
                 }
                 if self.hidden_depth == 0 {
-                    self.paint_fill(rule, resources);
-                    self.paint_stroke(resources);
+                    self.paint_fill_and_stroke(rule, resources);
                 }
                 self.apply_pending_clip();
                 self.path.clear();
@@ -1366,16 +1365,14 @@ impl<'a> Interpreter<'a> {
             }
             b"B" => {
                 if self.hidden_depth == 0 {
-                    self.paint_fill(FillRule::NonZero, resources);
-                    self.paint_stroke(resources);
+                    self.paint_fill_and_stroke(FillRule::NonZero, resources);
                 }
                 self.apply_pending_clip();
                 self.path.clear();
             }
             b"B*" => {
                 if self.hidden_depth == 0 {
-                    self.paint_fill(FillRule::EvenOdd, resources);
-                    self.paint_stroke(resources);
+                    self.paint_fill_and_stroke(FillRule::EvenOdd, resources);
                 }
                 self.apply_pending_clip();
                 self.path.clear();
@@ -1383,8 +1380,7 @@ impl<'a> Interpreter<'a> {
             b"b" => {
                 self.path.close();
                 if self.hidden_depth == 0 {
-                    self.paint_fill(FillRule::NonZero, resources);
-                    self.paint_stroke(resources);
+                    self.paint_fill_and_stroke(FillRule::NonZero, resources);
                 }
                 self.apply_pending_clip();
                 self.path.clear();
@@ -1392,8 +1388,7 @@ impl<'a> Interpreter<'a> {
             b"b*" => {
                 self.path.close();
                 if self.hidden_depth == 0 {
-                    self.paint_fill(FillRule::EvenOdd, resources);
-                    self.paint_stroke(resources);
+                    self.paint_fill_and_stroke(FillRule::EvenOdd, resources);
                 }
                 self.apply_pending_clip();
                 self.path.clear();
@@ -2059,6 +2054,47 @@ impl<'a> Interpreter<'a> {
         );
     }
 
+    /// ISO 32000-1 §11.7.4.4: Combined fill-and-stroke (`B`/`B*`/`b`/`b*`) is a single graphics object.
+    /// When transparent, non-Normal blend, soft-masked, or inside a non-isolated/knockout group,
+    /// fill and stroke are composited inside an implicit non-isolated knockout group so the stroke
+    /// knocks out the underlying fill rather than blending over it.
+    fn paint_fill_and_stroke(&mut self, rule: FillRule, resources: &PdfObj) {
+        if self.path.is_empty() {
+            return;
+        }
+        let needs_knockout = self.state.stroke_alpha < 0.9999
+            || self.state.fill_alpha < 0.9999
+            || self.state.blend_mode != BlendMode::Normal
+            || self.state.soft_mask.is_some()
+            || self.state.stroke_pattern.is_some()
+            || !self.surface.isolated
+            || self.surface.knockout;
+
+        if !needs_knockout {
+            self.paint_fill(rule, resources);
+            self.paint_stroke(resources);
+            return;
+        }
+
+        self.flush_pending_clip_fill();
+        self.surface.promote_to_f32();
+        let saved_smask = self.state.soft_mask.take();
+        let child_surf = Surface::new_group(&self.surface, false, true);
+        let parent_surf = std::mem::replace(&mut self.surface, child_surf);
+
+        self.paint_fill(rule, resources);
+        self.paint_stroke(resources);
+
+        let finished_child = std::mem::replace(&mut self.surface, parent_surf);
+        self.surface.composite_group(
+            &finished_child,
+            1.0,
+            BlendMode::Normal,
+            saved_smask.as_deref(),
+        );
+        self.state.soft_mask = saved_smask;
+    }
+
     fn paint_fill(&mut self, rule: FillRule, resources: &PdfObj) {
         if self.path.is_empty() {
             return;
@@ -2193,36 +2229,41 @@ impl<'a> Interpreter<'a> {
         }
         let scale = self.state.ctm.avg_scale();
 
-        // Direct zero-length round-cap disk stamper (ISO 32000 §8.4.3.3; crushes `helipuerto` 22.5M points!):
+        // Direct zero-length round-cap disk stamper (ISO 32000 §8.5.3.2; crushes `helipuerto` 22.5M points!):
         if self.state.line_cap == 1
             && self.state.dash_array.is_empty()
             && self.state.stroke_pattern.is_none()
             && self.path.ops.len() == 2
         {
-            if let (PathOp::MoveTo(x0, y0), PathOp::LineTo(x1, y1)) =
-                (self.path.ops[0], self.path.ops[1])
-            {
-                if (x1 - x0).abs() <= 1e-9 && (y1 - y0).abs() <= 1e-9 {
-                    if self.dash_layer.active {
-                        self.dash_layer
-                            .flush(&mut self.surface, self.state.clip.as_deref());
-                    }
-                    let (cx, cy) = self.state.ctm.transform(x0, y0);
-                    let r = (0.5 * self.state.line_width * scale).max(1e-6);
-                    stamp_disk_direct(
-                        &mut self.surface,
-                        cx,
-                        cy,
-                        r,
-                        self.state.stroke_rgb(),
-                        self.state.stroke_alpha,
-                        self.state.blend_mode,
-                        bbox,
-                        self.state.clip.as_deref(),
-                        self.state.soft_mask.as_deref(),
-                    );
-                    return;
+            let zero_pt = match (self.path.ops[0], self.path.ops[1]) {
+                (PathOp::MoveTo(x0, y0), PathOp::LineTo(x1, y1))
+                    if (x1 - x0).abs() <= 1e-9 && (y1 - y0).abs() <= 1e-9 =>
+                {
+                    Some((x0, y0))
                 }
+                (PathOp::MoveTo(x0, y0), PathOp::Close) => Some((x0, y0)),
+                _ => None,
+            };
+            if let Some((x0, y0)) = zero_pt {
+                if self.dash_layer.active {
+                    self.dash_layer
+                        .flush(&mut self.surface, self.state.clip.as_deref());
+                }
+                let (cx, cy) = self.state.ctm.transform(x0, y0);
+                let r = (0.5 * self.state.line_width * scale).max(1e-6);
+                stamp_disk_direct(
+                    &mut self.surface,
+                    cx,
+                    cy,
+                    r,
+                    self.state.stroke_rgb(),
+                    self.state.stroke_alpha,
+                    self.state.blend_mode,
+                    bbox,
+                    self.state.clip.as_deref(),
+                    self.state.soft_mask.as_deref(),
+                );
+                return;
             }
         }
 

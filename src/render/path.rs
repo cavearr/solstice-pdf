@@ -601,7 +601,7 @@ pub fn stroke_subpaths_into_edges<F>(
         }
 
         if pts.len() <= 1 {
-            if sp.pts.len() >= 2 && line_cap == 1 {
+            if (sp.pts.len() >= 2 || sp.closed) && line_cap == 1 {
                 let d = make_disk_poly(pts[0], hw);
                 let n = d.pts.len();
                 for i in 0..n {
@@ -810,10 +810,10 @@ pub fn stroke_to_polygons(
             }
         }
 
-        // ISO 32000 §8.4.3.3: zero-length subpath with round cap (`1 J`) paints a circle of diameter line_width!
-        // With butt (`0 J`) or square (`2 J`) cap, zero-length subpath paints nothing (except closed? Spec: only round cap paints).
+        // ISO 32000 §8.5.3.2: zero-length subpath (`x y m x y l` or closed `x y m h`) with round cap (`1 J`)
+        // paints a filled circle of diameter line_width; with butt (`0 J`) or square (`2 J`) cap paints nothing.
         if pts.len() <= 1 {
-            if sp.pts.len() >= 2 && line_cap == 1 {
+            if (sp.pts.len() >= 2 || sp.closed) && line_cap == 1 {
                 polys.push(make_disk_poly(pts[0], hw));
             }
             continue;

@@ -4,6 +4,7 @@
 pub mod ascii;
 pub mod ccitt;
 pub mod flate;
+pub mod jbig2;
 pub mod jpeg;
 pub mod lzw;
 
@@ -113,6 +114,12 @@ fn decode_one(
             )
         }
         b"DCTDecode" | b"DCT" => jpeg::decode_jpeg(input, max_out),
+        b"JBIG2Decode" => {
+            let globals = parms
+                .and_then(|p| p.dict_get(b"__JBIG2GlobalsBytes"))
+                .and_then(|o| o.as_str());
+            jbig2::decode_jbig2(input, globals, max_out)
+        }
         _ => Err(PdfError::Unsupported(format!(
             "filter /{}",
             String::from_utf8_lossy(name)

@@ -667,3 +667,63 @@ fn pack_row(cur_line: &[u8], black_is_1: bool, out: &mut Vec<u8>) {
         out.push(byte);
     }
 }
+
+/// Decode a raw ITU-T T.6 MMR (Group 4) bitmap for JBIG2 generic/halftone/symbol regions.
+/// Returns `(packed_rows_black_is_1, bytes_consumed)`.
+pub fn decode_mmr_raw(input: &[u8], width: usize, height: usize) -> Result<(Vec<u8>, usize)> {
+    if width == 0 || height == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let stride = (width + 7) / 8;
+    let total_bytes = stride
+        .checked_mul(height)
+        .ok_or_else(|| PdfError::Limit("jbig2 mmr: size overflow".into()))?;
+    if width > 16_777_216 || height > 262_144 || total_bytes > 128 * 1024 * 1024 {
+        return Err(PdfError::Limit(format!(
+            "jbig2 mmr: bitmap {width}x{height} exceeds limit"
+        )));
+    }
+
+    let white_trie = build_run_trie(WHITE_TERM, WHITE_MAKEUP);
+    let black_trie = build_run_trie(BLACK_TERM, BLACK_MAKEUP);
+    let mode_trie = build_mode_trie();
+
+    let mut br = MsbBitReader::new(input);
+    let mut ref_line = vec![0u8; width];
+    let mut cur_line = vec![0u8; width];
+    let mut out = Vec::with_capacity(total_bytes);
+
+    for _ in 0..height {
+        if br.remaining() == 0 {
+            out.resize(out.len() + stride, 0);
+            continue;
+        }
+        if br.peek_bits(24) == Some(0x001001) {
+            break;
+        }
+        cur_line.fill(0);
+        if !decode_2d_line(
+            &mut br,
+            &ref_line,
+            &mut cur_line,
+            width,
+            &mode_trie,
+            &white_trie,
+            &black_trie,
+        ) {
+            out.resize(out.len() + stride, 0);
+            break;
+        }
+        pack_row(&cur_line, true, &mut out);
+        std::mem::swap(&mut ref_line, &mut cur_line);
+    }
+    if out.len() < total_bytes {
+        out.resize(total_bytes, 0);
+    }
+    // Consume optional trailing EOFB (24 bits: 000000000001 000000000001) per ITU-T T.88 §6.2.6
+    if br.peek_bits(24) == Some(0x001001) {
+        br.bit_pos += 24;
+    }
+    let consumed = ((br.bit_pos + 7) / 8).min(input.len());
+    Ok((out, consumed))
+}
