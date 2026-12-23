@@ -2980,6 +2980,38 @@ impl<'a> Interpreter<'a> {
             return;
         }
 
+        // Parse optional `/DecodeParms` (supports TIFF Predictor 2 and PNG Predictors 10..=15)
+        let decode_parms = dict_get(&st.dict, b"DecodeParms")
+            .and_then(|o| self.doc.resolve(o).ok())
+            .and_then(|o| match o {
+                PdfObj::Dict(_) => Some(o),
+                PdfObj::Array(a) if !a.is_empty() => self.doc.resolve(&a[0]).ok(),
+                _ => None,
+            });
+        let predictor = decode_parms
+            .as_ref()
+            .and_then(|p| p.dict_get(b"Predictor"))
+            .and_then(|o| o.as_i64())
+            .unwrap_or(1);
+        let is_png_pred = (10..=15).contains(&predictor);
+        let is_tiff_pred = predictor == 2;
+        if predictor > 1 && !is_png_pred && !is_tiff_pred {
+            return;
+        }
+        let pred_colors = decode_parms
+            .as_ref()
+            .and_then(|p| p.dict_get(b"Colors"))
+            .and_then(|o| o.as_i64())
+            .map(|v| v.max(1) as usize)
+            .unwrap_or(ncomp);
+        let pred_bpc = decode_parms
+            .as_ref()
+            .and_then(|p| p.dict_get(b"BitsPerComponent"))
+            .and_then(|o| o.as_i64())
+            .map(|v| v.max(1) as usize)
+            .unwrap_or(bpc as usize);
+        let pred_bpp = ((pred_colors * pred_bpc) + 7) / 8;
+
         // Compute destination bounding box on device surface
         let corners = [
             self.state.ctm.transform(0.0, 0.0),
@@ -3069,10 +3101,174 @@ impl<'a> Interpreter<'a> {
         let mut acc = vec![[0.0f64; 4]; dst_w * dst_h];
         let mut cov_xy = vec![0.0f64; dst_w * dst_h];
         let row_bytes = iw * ncomp;
-        let mut row_buf = Vec::with_capacity(row_bytes);
+        let in_row_bytes = if is_png_pred { row_bytes + 1 } else { row_bytes };
+        let mut row_buf = Vec::with_capacity(in_row_bytes);
+        let mut prev_decoded = if is_png_pred { vec![0u8; row_bytes] } else { Vec::new() };
+        let mut cur_decoded = if is_png_pred || is_tiff_pred { vec![0u8; row_bytes] } else { Vec::new() };
         let mut cur_row = 0usize;
         let dy_per_src = span_y / ih as f64;
         let col_spans_ref = &col_spans;
+
+        // Fast register-carried streaming unpredictor for PNG (10..=15) and TIFF (2) scanlines
+        #[inline]
+        fn unpredict_png_row(src: &[u8], prev: &[u8], dst: &mut [u8], bpp: usize) {
+            let filter = src[0];
+            let payload = &src[1..];
+            let n = dst.len();
+            match filter {
+                0 => {
+                    dst.copy_from_slice(payload);
+                }
+                1 => {
+                    // Sub
+                    if bpp == 3 {
+                        let (mut r, mut g, mut b) = (0u8, 0u8, 0u8);
+                        let mut i = 0;
+                        while i + 3 <= n {
+                            r = r.wrapping_add(payload[i]);
+                            g = g.wrapping_add(payload[i + 1]);
+                            b = b.wrapping_add(payload[i + 2]);
+                            dst[i] = r;
+                            dst[i + 1] = g;
+                            dst[i + 2] = b;
+                            i += 3;
+                        }
+                        while i < n {
+                            dst[i] = payload[i].wrapping_add(if i >= 3 { dst[i - 3] } else { 0 });
+                            i += 1;
+                        }
+                    } else if bpp == 1 {
+                        let mut a = 0u8;
+                        for i in 0..n {
+                            a = a.wrapping_add(payload[i]);
+                            dst[i] = a;
+                        }
+                    } else {
+                        for i in 0..bpp.min(n) {
+                            dst[i] = payload[i];
+                        }
+                        for i in bpp..n {
+                            dst[i] = payload[i].wrapping_add(dst[i - bpp]);
+                        }
+                    }
+                }
+                2 => {
+                    // Up — auto-vectorizes cleanly to NEON `vaddq_u8` (16 bytes/cycle)!
+                    for i in 0..n {
+                        dst[i] = payload[i].wrapping_add(prev[i]);
+                    }
+                }
+                3 => {
+                    // Average
+                    if bpp == 3 {
+                        let (mut r, mut g, mut b) = (0u16, 0u16, 0u16);
+                        let mut i = 0;
+                        while i + 3 <= n {
+                            r = (payload[i] as u16 + ((r + prev[i] as u16) >> 1)) & 0xFF;
+                            g = (payload[i + 1] as u16 + ((g + prev[i + 1] as u16) >> 1)) & 0xFF;
+                            b = (payload[i + 2] as u16 + ((b + prev[i + 2] as u16) >> 1)) & 0xFF;
+                            dst[i] = r as u8;
+                            dst[i + 1] = g as u8;
+                            dst[i + 2] = b as u8;
+                            i += 3;
+                        }
+                        while i < n {
+                            let a = if i >= 3 { dst[i - 3] as u16 } else { 0 };
+                            dst[i] = payload[i].wrapping_add(((a + prev[i] as u16) >> 1) as u8);
+                            i += 1;
+                        }
+                    } else {
+                        for i in 0..n {
+                            let a = if i >= bpp { dst[i - bpp] as u16 } else { 0 };
+                            let b = prev[i] as u16;
+                            dst[i] = payload[i].wrapping_add(((a + b) >> 1) as u8);
+                        }
+                    }
+                }
+                4 => {
+                    // Paeth
+                    #[inline(always)]
+                    fn paeth(a: i32, b: i32, c: i32) -> u8 {
+                        let p = a + b - c;
+                        let pa = (p - a).abs();
+                        let pb = (p - b).abs();
+                        let pc = (p - c).abs();
+                        if pa <= pb && pa <= pc {
+                            a as u8
+                        } else if pb <= pc {
+                            b as u8
+                        } else {
+                            c as u8
+                        }
+                    }
+                    if bpp == 3 {
+                        let (mut ar, mut ag, mut ab) = (0i32, 0i32, 0i32);
+                        let (mut cr, mut cg, mut cb) = (0i32, 0i32, 0i32);
+                        let mut i = 0;
+                        while i + 3 <= n {
+                            let br = prev[i] as i32;
+                            let bg = prev[i + 1] as i32;
+                            let bb = prev[i + 2] as i32;
+                            let nr = payload[i].wrapping_add(paeth(ar, br, cr));
+                            let ng = payload[i + 1].wrapping_add(paeth(ag, bg, cg));
+                            let nb = payload[i + 2].wrapping_add(paeth(ab, bb, cb));
+                            dst[i] = nr;
+                            dst[i + 1] = ng;
+                            dst[i + 2] = nb;
+                            ar = nr as i32; ag = ng as i32; ab = nb as i32;
+                            cr = br; cg = bg; cb = bb;
+                            i += 3;
+                        }
+                        while i < n {
+                            let a = if i >= 3 { dst[i - 3] as i32 } else { 0 };
+                            let b = prev[i] as i32;
+                            let c = if i >= 3 { prev[i - 3] as i32 } else { 0 };
+                            dst[i] = payload[i].wrapping_add(paeth(a, b, c));
+                            i += 1;
+                        }
+                    } else {
+                        for i in 0..n {
+                            let a = if i >= bpp { dst[i - bpp] as i32 } else { 0 };
+                            let b = prev[i] as i32;
+                            let c = if i >= bpp { prev[i - bpp] as i32 } else { 0 };
+                            dst[i] = payload[i].wrapping_add(paeth(a, b, c));
+                        }
+                    }
+                }
+                _ => {
+                    dst.copy_from_slice(payload);
+                }
+            }
+        }
+
+        #[inline]
+        fn unpredict_tiff_row(src: &[u8], dst: &mut [u8], bpp: usize) {
+            let n = dst.len();
+            if bpp == 3 {
+                let (mut r, mut g, mut b) = (0u8, 0u8, 0u8);
+                let mut i = 0;
+                while i + 3 <= n {
+                    r = r.wrapping_add(src[i]);
+                    g = g.wrapping_add(src[i + 1]);
+                    b = b.wrapping_add(src[i + 2]);
+                    dst[i] = r;
+                    dst[i + 1] = g;
+                    dst[i + 2] = b;
+                    i += 3;
+                }
+                while i < n {
+                    dst[i] = src[i].wrapping_add(if i >= 3 { dst[i - 3] } else { 0 });
+                    i += 1;
+                }
+            } else {
+                for i in 0..bpp.min(n) {
+                    dst[i] = src[i];
+                }
+                for i in bpp..n {
+                    dst[i] = src[i].wrapping_add(dst[i - bpp]);
+                }
+            }
+        }
 
         let reduce_row = |src_row: &[u8], row_rgb: &mut [[f64; 4]]| {
             if ncomp == 3 {
@@ -3141,24 +3337,41 @@ impl<'a> Interpreter<'a> {
         };
 
         let mut single_row_rgb = vec![[0.0f64; 4]; dst_w];
+        // Reusable small staging buffer for batch-parallel reduction of PNG-predicted rows (64 rows ~ 9 MB in L3!)
+        let batch_cap = 64usize;
+        let mut png_batch: Vec<u8> = if is_png_pred {
+            Vec::with_capacity(batch_cap * row_bytes)
+        } else {
+            Vec::new()
+        };
         let raw = self.doc.stream_raw_bytes(st);
         let _ = crate::filter::flate::inflate_zlib_streaming(raw, |chunk| {
             let mut off = 0usize;
 
             // Complete any partial row carried over from the previous chunk
             if !row_buf.is_empty() && cur_row < ih {
-                let need = row_bytes - row_buf.len();
+                let need = in_row_bytes - row_buf.len();
                 let take = need.min(chunk.len());
                 row_buf.extend_from_slice(&chunk[..take]);
                 off += take;
-                if row_buf.len() == row_bytes {
+                if row_buf.len() == in_row_bytes {
+                    let src_row: &[u8] = if is_png_pred {
+                        unpredict_png_row(&row_buf, &prev_decoded, &mut cur_decoded, pred_bpp);
+                        std::mem::swap(&mut prev_decoded, &mut cur_decoded);
+                        &prev_decoded
+                    } else if is_tiff_pred {
+                        unpredict_tiff_row(&row_buf, &mut cur_decoded, pred_bpp);
+                        &cur_decoded
+                    } else {
+                        &row_buf
+                    };
                     let ry = if flip_y { ih - 1 - cur_row } else { cur_row };
                     let y_top = min_y + ry as f64 * dy_per_src;
                     let y_bot = y_top + dy_per_src;
                     let py_start = (y_top.floor().max(0.0) as usize).max(dy0).min(dy1);
                     let py_end = (y_bot.ceil().max(0.0) as usize).max(py_start).min(dy1);
                     if py_start < py_end {
-                        reduce_row(&row_buf, &mut single_row_rgb);
+                        reduce_row(src_row, &mut single_row_rgb);
                         for py in py_start..py_end {
                             let wy = ((py + 1) as f64).min(y_bot) - (py as f64).max(y_top);
                             if wy <= 0.0 { continue; }
@@ -3181,9 +3394,121 @@ impl<'a> Interpreter<'a> {
                 }
             }
 
-            // Process all complete rows in `chunk[off..]` IN PARALLEL across all 10 cores (ZERO copy!)
-            let avail_rows = ((chunk.len() - off) / row_bytes).min(ih - cur_row);
-            if avail_rows >= 8 {
+            // Process all complete rows in `chunk[off..]`
+            let avail_rows = ((chunk.len() - off) / in_row_bytes).min(ih - cur_row);
+            if is_png_pred {
+                // Unpredict in cache-friendly batches of up to 64 rows, then reduce each batch in parallel across all cores!
+                let mut rem = avail_rows;
+                while rem > 0 {
+                    let take_rows = rem.min(batch_cap);
+                    let base_row = cur_row;
+                    png_batch.clear();
+                    png_batch.resize(take_rows * row_bytes, 0);
+                    for r in 0..take_rows {
+                        let raw_r = &chunk[off + r * in_row_bytes..off + (r + 1) * in_row_bytes];
+                        let dst_r = &mut png_batch[r * row_bytes..(r + 1) * row_bytes];
+                        unpredict_png_row(raw_r, &prev_decoded, dst_r, pred_bpp);
+                        prev_decoded.copy_from_slice(dst_r);
+                    }
+                    if take_rows >= 8 {
+                        let batch_slice = png_batch.as_slice();
+                        let n_threads = crate::pool::num_threads().min(take_rows);
+                        let per_t = (take_rows + n_threads - 1) / n_threads;
+                        let n_tasks = (take_rows + per_t - 1) / per_t;
+                        let partials: Vec<std::sync::Mutex<Vec<(usize, Vec<[f64; 4]>, f64)>>> =
+                            (0..n_tasks).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+                        crate::pool::parallel_for(n_tasks, |tid| {
+                            let r0 = tid * per_t;
+                            let r1 = (r0 + per_t).min(take_rows);
+                            let mut tmp_rgb = vec![[0.0f64; 4]; dst_w];
+                            let mut local_py: Vec<(usize, Vec<[f64; 4]>, f64)> = Vec::with_capacity(8);
+                            for r in r0..r1 {
+                                let srow_idx = base_row + r;
+                                let ry = if flip_y { ih - 1 - srow_idx } else { srow_idx };
+                                let y_top = min_y + ry as f64 * dy_per_src;
+                                let y_bot = y_top + dy_per_src;
+                                let py_start = (y_top.floor().max(0.0) as usize).max(dy0).min(dy1);
+                                let py_end = (y_bot.ceil().max(0.0) as usize).max(py_start).min(dy1);
+                                if py_start >= py_end { continue; }
+                                let src_row = &batch_slice[r * row_bytes..(r + 1) * row_bytes];
+                                reduce_row(src_row, &mut tmp_rgb);
+                                for py in py_start..py_end {
+                                    let wy = ((py + 1) as f64).min(y_bot) - (py as f64).max(y_top);
+                                    if wy <= 0.0 { continue; }
+                                    let entry = if let Some(last) = local_py.last_mut().filter(|e| e.0 == py) {
+                                        last
+                                    } else if let Some(found) = local_py.iter_mut().find(|e| e.0 == py) {
+                                        found
+                                    } else {
+                                        local_py.push((py, vec![[0.0f64; 4]; dst_w], 0.0));
+                                        local_py.last_mut().unwrap()
+                                    };
+                                    entry.2 += wy;
+                                    for c in 0..dst_w {
+                                        let rr = tmp_rgb[c];
+                                        if rr[3] > 0.0 {
+                                            let a = &mut entry.1[c];
+                                            a[0] += rr[0] * wy;
+                                            a[1] += rr[1] * wy;
+                                            a[2] += rr[2] * wy;
+                                            a[3] += rr[3] * wy;
+                                        }
+                                    }
+                                }
+                            }
+                            *partials[tid].lock().unwrap() = local_py;
+                        });
+                        for m in partials {
+                            for (py, row_acc, wy_sum) in m.into_inner().unwrap() {
+                                let arow = (py - dy0) * dst_w;
+                                for c in 0..dst_w {
+                                    let rr = row_acc[c];
+                                    if rr[3] > 0.0 {
+                                        let a = &mut acc[arow + c];
+                                        a[0] += rr[0];
+                                        a[1] += rr[1];
+                                        a[2] += rr[2];
+                                        a[3] += rr[3];
+                                        cov_xy[arow + c] += wy_sum * col_spans_ref[c].cov_x;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for r in 0..take_rows {
+                            let srow_idx = base_row + r;
+                            let ry = if flip_y { ih - 1 - srow_idx } else { srow_idx };
+                            let y_top = min_y + ry as f64 * dy_per_src;
+                            let y_bot = y_top + dy_per_src;
+                            let py_start = (y_top.floor().max(0.0) as usize).max(dy0).min(dy1);
+                            let py_end = (y_bot.ceil().max(0.0) as usize).max(py_start).min(dy1);
+                            if py_start < py_end {
+                                let src_row = &png_batch[r * row_bytes..(r + 1) * row_bytes];
+                                reduce_row(src_row, &mut single_row_rgb);
+                                for py in py_start..py_end {
+                                    let wy = ((py + 1) as f64).min(y_bot) - (py as f64).max(y_top);
+                                    if wy <= 0.0 { continue; }
+                                    let arow = (py - dy0) * dst_w;
+                                    for c in 0..dst_w {
+                                        let rr = single_row_rgb[c];
+                                        if rr[3] > 0.0 {
+                                            let a = &mut acc[arow + c];
+                                            a[0] += rr[0] * wy;
+                                            a[1] += rr[1] * wy;
+                                            a[2] += rr[2] * wy;
+                                            a[3] += rr[3] * wy;
+                                            cov_xy[arow + c] += wy * col_spans_ref[c].cov_x;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    off += take_rows * in_row_bytes;
+                    cur_row += take_rows;
+                    rem -= take_rows;
+                }
+            } else if avail_rows >= 8 {
                 let rows_slice = &chunk[off..off + avail_rows * row_bytes];
                 let base_row = cur_row;
                 let n_threads = crate::pool::num_threads().min(avail_rows);
@@ -3197,6 +3522,7 @@ impl<'a> Interpreter<'a> {
                     let r0 = tid * per_t;
                     let r1 = (r0 + per_t).min(avail_rows);
                     let mut tmp_rgb = vec![[0.0f64; 4]; dst_w];
+                    let mut tiff_tmp = if is_tiff_pred { vec![0u8; row_bytes] } else { Vec::new() };
                     let mut local_py: Vec<(usize, Vec<[f64; 4]>, f64)> = Vec::with_capacity(16);
 
                     for r in r0..r1 {
@@ -3209,7 +3535,13 @@ impl<'a> Interpreter<'a> {
                         if py_start >= py_end {
                             continue;
                         }
-                        let src_row = &rows_slice[r * row_bytes..(r + 1) * row_bytes];
+                        let raw_row = &rows_slice[r * row_bytes..(r + 1) * row_bytes];
+                        let src_row = if is_tiff_pred {
+                            unpredict_tiff_row(raw_row, &mut tiff_tmp, pred_bpp);
+                            &tiff_tmp
+                        } else {
+                            raw_row
+                        };
                         reduce_row(src_row, &mut tmp_rgb);
                         for py in py_start..py_end {
                             let wy = ((py + 1) as f64).min(y_bot) - (py as f64).max(y_top);
@@ -3258,7 +3590,13 @@ impl<'a> Interpreter<'a> {
                 cur_row += avail_rows;
             } else {
                 for _ in 0..avail_rows {
-                    let src_row = &chunk[off..off + row_bytes];
+                    let raw_row = &chunk[off..off + row_bytes];
+                    let src_row = if is_tiff_pred {
+                        unpredict_tiff_row(raw_row, &mut cur_decoded, pred_bpp);
+                        &cur_decoded
+                    } else {
+                        raw_row
+                    };
                     let ry = if flip_y { ih - 1 - cur_row } else { cur_row };
                     let y_top = min_y + ry as f64 * dy_per_src;
                     let y_bot = y_top + dy_per_src;

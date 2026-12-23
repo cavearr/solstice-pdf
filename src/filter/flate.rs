@@ -1942,8 +1942,8 @@ where
     F: FnMut(&[u8]) -> Result<()>,
 {
     let total_bits = payload.len() * 8;
-    // Target ~16 MB compressed per segment (~48 MB decompressed -> ~480 MB peak across 10 threads!)
-    let target_seg_bytes = 16 * 1024 * 1024;
+    // Target ~2 MB compressed per segment (keeps peak RSS bounded ~150-350 MB even at 20:1 PNG-predicted ratios!)
+    let target_seg_bytes = 2 * 1024 * 1024;
     let total_segs = (payload.len() / target_seg_bytes).max(n_threads);
     let seg_bits = total_bits / total_segs;
 
