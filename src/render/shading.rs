@@ -325,7 +325,7 @@ fn paint_type1(
             && xmax <= fn_domain[0].1 + 1e-12
             && ymin >= fn_domain[1].0 - 1e-12
             && ymax <= fn_domain[1].1 + 1e-12;
-        if ops.len() >= 32 && bw * bh >= 64 && sh_in_fn {
+        if ops.len() >= 128 && bw * bh >= 64 && sh_in_fn {
             let sh_domain = [(xmin, xmax), (ymin, ymax)];
             if let Some(compiled) =
                 crate::function::ps4_compiler::compile_ps4(ops, &sh_domain, range)
@@ -390,7 +390,7 @@ fn paint_type1(
     let ss: usize = if is_ps4 {
         if bw * bh <= 5_000 {
             8
-        } else if bw * bh <= 140_000 {
+        } else if bw * bh <= 450_000 {
             4
         } else {
             1
@@ -545,6 +545,14 @@ fn paint_type2(
         .dict_get(b"Function")
         .ok_or_else(|| PdfError::Syntax("Type 2 shading missing /Function".into()))?;
     let func = ShadingFunc::from_obj(doc, func_obj)?;
+    // ISO 32000 §8.7.4.5.3: Type 2 axial shading requires 1-input function(s).
+    match &func {
+        ShadingFunc::Single(f) if matches!(f.input_dim(), Some(d) if d != 1) => return Ok(()),
+        ShadingFunc::Array(fs) if fs.iter().any(|f| matches!(f.input_dim(), Some(d) if d != 1)) => {
+            return Ok(());
+        }
+        _ => {}
+    }
 
     let Some(inv) = ctm.invert() else {
         return Ok(());
@@ -638,6 +646,14 @@ fn paint_type3(
         .dict_get(b"Function")
         .ok_or_else(|| PdfError::Syntax("Type 3 shading missing /Function".into()))?;
     let func = ShadingFunc::from_obj(doc, func_obj)?;
+    // ISO 32000 §8.7.4.5.4: Type 3 radial shading requires 1-input function(s).
+    match &func {
+        ShadingFunc::Single(f) if matches!(f.input_dim(), Some(d) if d != 1) => return Ok(()),
+        ShadingFunc::Array(fs) if fs.iter().any(|f| matches!(f.input_dim(), Some(d) if d != 1)) => {
+            return Ok(());
+        }
+        _ => {}
+    }
 
     let Some(inv) = ctm.invert() else {
         return Ok(());

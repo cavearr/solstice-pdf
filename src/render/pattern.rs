@@ -193,13 +193,51 @@ pub fn paint_pattern(
                 saved_state.fill_rgb()
             };
 
+            // ISO 32000 §8.7.3.1: each tiling pattern cell is clipped to its `/BBox`.
+            let mut tile_bbox_path = Path::new();
+            tile_bbox_path.rect(bb[0], bb[1], bb[2] - bb[0], bb[3] - bb[1]);
+            let mask_bb = [mask.x0, mask.y0, mask.x1, mask.y1];
+
             interp.form_depth += 1;
             for iy in iy0..=iy1 {
                 for ix in ix0..=ix1 {
                     let tx = ix as f64 * xstep;
                     let ty = iy as f64 * ystep;
                     let tile_ctm = full_pat_ctm.concat(Matrix([1.0, 0.0, 0.0, 1.0, tx, ty]));
+                    let bbox_subs = flatten_path(&tile_bbox_path, tile_ctm, 0.15);
+                    let Some(tile_cov) = rasterize_subpaths(&bbox_subs, w, h, mask_bb, FillRule::NonZero) else {
+                        continue;
+                    };
+                    let mut clip_alpha = vec![0.0f32; w * h];
+                    let mut row_x0 = vec![w; h];
+                    let mut row_x1 = vec![0usize; h];
+                    let tbw = tile_cov.x1 - tile_cov.x0;
+                    for py in tile_cov.y0..tile_cov.y1 {
+                        let srow = py * w;
+                        let mrow = (py - tile_cov.y0) * tbw;
+                        let mut r0 = w;
+                        let mut r1 = 0usize;
+                        for px in tile_cov.x0..tile_cov.x1 {
+                            let v = tile_cov.cov[mrow + (px - tile_cov.x0)];
+                            if v > 0.0 {
+                                clip_alpha[srow + px] = v;
+                                if px < r0 { r0 = px; }
+                                if px + 1 > r1 { r1 = px + 1; }
+                            }
+                        }
+                        row_x0[py] = r0;
+                        row_x1[py] = r1;
+                    }
+                    let tile_clip = std::sync::Arc::new(crate::render::state::ClipMask {
+                        width: w,
+                        height: h,
+                        bbox: [tile_cov.x0, tile_cov.y0, tile_cov.x1, tile_cov.y1],
+                        row_x0,
+                        row_x1,
+                        alpha: clip_alpha,
+                    });
                     let mut st_tile = GraphicsState::new(tile_ctm);
+                    st_tile.clip = Some(tile_clip);
                     if paint_type == 2 {
                         st_tile.fill_cs = ColorSpace::DeviceRGB;
                         st_tile.stroke_cs = ColorSpace::DeviceRGB;

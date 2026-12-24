@@ -137,8 +137,11 @@ impl<'a> Interpreter<'a> {
             (wpt_raw, hpt_raw)
         };
         let (wpx, hpx) = crate::fit_pixels(wpt, hpt, max_side);
-        let scale_x = wpx as f64 / wpt;
-        let scale_y = hpx as f64 / hpt;
+        // Uniform aspect-preserving scale (`max_side / max(wpt, hpt)`): prevents subpixel
+        // anisotropic stretch on non-square pages when the minor dimension rounds to an integer.
+        let scale = max_side as f64 / wpt.max(hpt);
+        let scale_x = scale;
+        let scale_y = scale;
 
         // Initial CTM maps PDF page user space (CropBox, Y-up) to device pixels (0..wpx, 0..hpx, Y-down)
         let base_ctm = match page.rotate {
@@ -1773,7 +1776,15 @@ impl<'a> Interpreter<'a> {
         let buf_len = bh * stride;
         let scale = self.state.ctm.avg_scale();
         let lw_px = if self.state.line_width == 0.0 { 1.0 } else { (self.state.line_width * scale).max(1e-6) };
-        let (_, duty) = dash_subpaths(&[], &self.state.dash_array, self.state.dash_phase, scale, None);
+        let (_, duty) = dash_subpaths(
+            &[],
+            &self.state.dash_array,
+            self.state.dash_phase,
+            scale,
+            self.state.line_cap,
+            lw_px,
+            None,
+        );
 
         let ctm = self.state.ctm;
         let dash_array = &self.state.dash_array;
@@ -3239,6 +3250,17 @@ impl<'a> Interpreter<'a> {
                 return Some(Arc::clone(font));
             }
         }
+        // Synthetic font set via `/ExtGState /Font [obj_ref size]` (ISO 32000 §8.4.5 Table 58)
+        if let Some(rest) = fname.strip_prefix(b"__gs_font_") {
+            if let Ok(obj_num) = std::str::from_utf8(rest).unwrap_or("").parse::<u32>() {
+                if let Some(cached) = self.cache.fonts.get(&obj_num) {
+                    let f = Arc::clone(cached);
+                    self.active_font = Some((res_ptr, fname.clone(), Arc::clone(&f)));
+                    return Some(f);
+                }
+            }
+            return None;
+        }
         let fdict_raw = resources.dict_get(b"Font")?;
         let fdict = self.doc.resolve(fdict_raw).ok()?;
         let entry = fdict.dict_get(fname)?;
@@ -4273,6 +4295,8 @@ impl<'a> Interpreter<'a> {
                 &self.state.dash_array,
                 self.state.dash_phase,
                 1.0,
+                self.state.line_cap,
+                self.state.line_width,
                 None,
             );
             if duty <= 0.0 || dashed_u.is_empty() {
@@ -4335,6 +4359,8 @@ impl<'a> Interpreter<'a> {
             &self.state.dash_array,
             self.state.dash_phase,
             scale,
+            self.state.line_cap,
+            lw_px,
             dash_clip,
         );
         if duty <= 0.0 || dashed.is_empty() {
@@ -4463,7 +4489,8 @@ impl<'a> Interpreter<'a> {
             self.flush_fill_batch();
         }
         let mut subs = std::mem::take(&mut self.flat_scratch);
-        flatten_path_into(&self.path, self.state.ctm, 0.15, &mut subs);
+        let clip_tol = if self.path.ops.len() <= 32 { 0.04 } else { 0.15 };
+        flatten_path_into(&self.path, self.state.ctm, clip_tol, &mut subs);
         if self.state.clip.as_ref().map_or(false, |c| Arc::strong_count(c) > 1) {
             self.flush_pending_clip_fill();
         }
@@ -4514,6 +4541,40 @@ impl<'a> Interpreter<'a> {
         }
         if let Some(ml) = gs.dict_get(b"ML").and_then(|o| o.as_f64()) {
             self.state.miter_limit = ml.max(1.0);
+        }
+        if let Some(d_raw) = gs.dict_get(b"D") {
+            if let Ok(PdfObj::Array(arr)) = self.doc.resolve(d_raw) {
+                if arr.len() >= 2 {
+                    if let Ok(PdfObj::Array(dash_arr)) = self.doc.resolve(&arr[0]) {
+                        let mut vals = Vec::with_capacity(dash_arr.len().min(4096));
+                        for item in dash_arr.iter().take(4096) {
+                            vals.push(self.doc.resolve_f64(item).unwrap_or(0.0).max(0.0));
+                        }
+                        self.state.dash_array = Arc::from(vals);
+                    }
+                    self.state.dash_phase = self.doc.resolve_f64(&arr[1]).unwrap_or(0.0);
+                }
+            }
+        }
+        if let Some(font_raw) = gs.dict_get(b"Font") {
+            if let Ok(PdfObj::Array(arr)) = self.doc.resolve(font_raw) {
+                if arr.len() >= 2 {
+                    let size = self.doc.resolve_f64(&arr[1]).unwrap_or(12.0);
+                    if let Some(fname) = arr[0].as_name() {
+                        self.state.text.font_name.clear();
+                        self.state.text.font_name.extend_from_slice(fname);
+                        self.state.text.font_size = size;
+                    } else if let Some((obj_num, _)) = arr[0].as_ref() {
+                        if !self.cache.fonts.contains_key(&obj_num) {
+                            if let Ok(f) = PdfFont::from_obj(self.doc, &arr[0]) {
+                                self.cache.fonts.insert(obj_num, Arc::new(f));
+                            }
+                        }
+                        self.state.text.font_name = format!("__gs_font_{obj_num}").into_bytes();
+                        self.state.text.font_size = size;
+                    }
+                }
+            }
         }
         if let Some(bm_obj) = gs.dict_get(b"BM") {
             let bm_res = self.doc.resolve(bm_obj).ok();
@@ -4849,11 +4910,11 @@ impl<'a> Interpreter<'a> {
                     let edge_h = (corners[3].0 - corners[0].0).hypot(corners[3].1 - corners[0].1);
                     let screen_w = edge_w * self.screen_scale;
                     let screen_h = edge_h * self.screen_scale;
-                    if screen_w <= 650.0 && screen_h <= 650.0 {
-                        const BUCKETS: [usize; 5] = [64, 128, 256, 512, 1024];
+                    if screen_w <= 750.0 && screen_h <= 750.0 {
+                        const BUCKETS: [usize; 5] = [128, 256, 512, 1024, 2048];
                         let pick_bucket = |s: f64| -> usize {
-                            let target = (s * 2.0).ceil().max(64.0) as usize;
-                            BUCKETS.iter().copied().find(|&b| b >= target).unwrap_or(1024)
+                            let target = (s * 3.5).ceil().max(128.0) as usize;
+                            BUCKETS.iter().copied().find(|&b| b >= target).unwrap_or(2048)
                         };
                         let rw = pick_bucket(screen_w);
                         let rh = pick_bucket(screen_h);
@@ -7312,19 +7373,41 @@ fn stamp_disk_direct(
             } else if d_c - 0.7072 >= r {
                 0.0f32
             } else {
-                // 4×4 subpixel circle coverage
-                let mut hits = 0u32;
-                for sy in 0..4 {
-                    let fy = py as f64 + (sy as f64 + 0.5) * 0.25 - cy;
-                    let fy2 = fy * fy;
-                    for sx in 0..4 {
-                        let fx = px as f64 + (sx as f64 + 0.5) * 0.25 - cx;
-                        if fx * fx + fy2 <= r2 {
-                            hits += 1;
-                        }
+                let fx0 = px as f64;
+                let fx1 = fx0 + 1.0;
+                let fy0 = py as f64;
+                let fy1 = fy0 + 1.0;
+                if cx - r >= fx0 && cx + r <= fx1 && cy - r >= fy0 && cy + r <= fy1 {
+                    (std::f64::consts::PI * r2) as f32
+                } else {
+                    let y_lo = fy0.max(cy - r);
+                    let y_hi = fy1.min(cy + r);
+                    if y_hi <= y_lo {
+                        0.0f32
+                    } else {
+                        // 4-point Gauss-Legendre analytical horizontal chord quadrature over `[y_lo, y_hi]`
+                        const X0: f64 = 0.3399810435848563;
+                        const W0: f64 = 0.6521451548625461;
+                        const X1: f64 = 0.8611363115940526;
+                        const W1: f64 = 0.3478548451374538;
+                        let y_mid = 0.5 * (y_lo + y_hi);
+                        let half = 0.5 * (y_hi - y_lo);
+                        let chord = |y: f64| -> f64 {
+                            let dy = y - cy;
+                            let rem = r2 - dy * dy;
+                            if rem <= 0.0 {
+                                0.0
+                            } else {
+                                let dx = rem.sqrt();
+                                ((cx + dx).min(fx1) - (cx - dx).max(fx0)).max(0.0)
+                            }
+                        };
+                        let area = half
+                            * (W0 * (chord(y_mid - half * X0) + chord(y_mid + half * X0))
+                                + W1 * (chord(y_mid - half * X1) + chord(y_mid + half * X1)));
+                        (area as f32).clamp(0.0, 1.0)
                     }
                 }
-                hits as f32 * 0.0625
             };
             if cov <= 0.0 {
                 continue;
@@ -9688,8 +9771,15 @@ impl<'a> Interpreter<'a> {
                 let buf_len = bh * stride;
                 let scale = self.state.ctm.avg_scale();
                 let lw_px = if self.state.line_width == 0.0 { 1.0 } else { (self.state.line_width * scale).max(1e-6) };
-                let (_, duty) =
-                    dash_subpaths(&[], &self.state.dash_array, self.state.dash_phase, scale, None);
+                let (_, duty) = dash_subpaths(
+                    &[],
+                    &self.state.dash_array,
+                    self.state.dash_phase,
+                    scale,
+                    self.state.line_cap,
+                    lw_px,
+                    None,
+                );
 
                 let ctm = self.state.ctm;
                 let dash_array = &self.state.dash_array;

@@ -93,6 +93,16 @@ pub enum PsOp {
 }
 
 impl PdfFunction {
+    /// Expected number of inputs (`Domain.len() / 2`), or `None` for `Identity`.
+    pub fn input_dim(&self) -> Option<usize> {
+        match self {
+            PdfFunction::Identity => None,
+            PdfFunction::Sampled { domain, .. } => Some(domain.len()),
+            PdfFunction::Exponential { .. } | PdfFunction::Stitching { .. } => Some(1),
+            PdfFunction::PostScript { domain, .. } => Some(domain.len()),
+        }
+    }
+
     pub fn from_obj(doc: &Document, obj: &PdfObj) -> Result<Self> {
         Self::from_obj_depth(doc, obj, 0)
     }

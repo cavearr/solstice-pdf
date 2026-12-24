@@ -875,6 +875,14 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
             "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
             "C:\\Windows\\Fonts\\symbol.ttf",
         ]
+    } else if key.contains("impact") {
+        &[
+            "/System/Library/Fonts/Supplemental/Impact.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Black.ttf",
+            "/usr/share/fonts/truetype/msttcorefonts/Impact.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "C:\\Windows\\Fonts\\impact.ttf",
+        ]
     } else if narrow && !key.contains("courier") && !key.contains("times") {
         if bold {
             &[
@@ -921,8 +929,8 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
     } else if key.contains("times") {
         if bold {
             &[
-                "/System/Library/Fonts/Times.ttc",
                 "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf",
+                "/System/Library/Fonts/Times.ttc",
                 "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
                 "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
                 "/usr/share/fonts/liberation-serif/LiberationSerif-Bold.ttf",
@@ -933,8 +941,8 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
             ]
         } else {
             &[
-                "/System/Library/Fonts/Times.ttc",
                 "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+                "/System/Library/Fonts/Times.ttc",
                 "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
                 "/usr/share/fonts/liberation-serif/LiberationSerif-Regular.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
@@ -944,10 +952,10 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
             ]
         }
     } else if bold {
-        // Helvetica-Bold / Arial-Bold / sans-serif bold
+        // Helvetica-Bold / Arial-Bold / sans-serif bold (prefer Arial Bold for full Unicode/Cyrillic + true Bold weight)
         &[
-            "/System/Library/Fonts/Helvetica.ttc",
             "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
             "/System/Library/Fonts/Supplemental/Arial.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
             "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
@@ -957,6 +965,19 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
             "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
             "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
             "C:\\Windows\\Fonts\\arialbd.ttf",
+        ]
+    } else if key.contains("arial") {
+        &[
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "C:\\Windows\\Fonts\\arial.ttf",
         ]
     } else {
         // Helvetica / Arial / sans-serif default

@@ -77,7 +77,15 @@ impl Path {
         if !self.has_cur {
             self.move_to(x1, y1);
         }
-        self.ops.push(PathOp::CubicTo(x1, y1, x2, y2, x3, y3));
+        if (x1 - self.cur_x).abs() <= 1e-12
+            && (y1 - self.cur_y).abs() <= 1e-12
+            && (x2 - x3).abs() <= 1e-12
+            && (y2 - y3).abs() <= 1e-12
+        {
+            self.ops.push(PathOp::LineTo(x3, y3));
+        } else {
+            self.ops.push(PathOp::CubicTo(x1, y1, x2, y2, x3, y3));
+        }
         self.cur_x = x3;
         self.cur_y = y3;
     }
@@ -352,6 +360,8 @@ pub fn dash_subpaths_into(
     dash_array: &[f64],
     dash_phase: f64,
     scale: f64,
+    line_cap: u8,
+    line_width_px: f64,
     clip_bbox: Option<[f64; 4]>,
     out: &mut Vec<Subpath>,
 ) -> (bool, f32) {
@@ -392,8 +402,20 @@ pub fn dash_subpaths_into(
         return (false, 1.0);
     }
     let on_sum: f64 = pat.iter().step_by(2).sum();
-    let duty = (on_sum / period).clamp(0.0, 1.0) as f32;
     if period < 0.05 {
+        let duty = if line_cap == 1 || line_cap == 2 {
+            // Round/projecting square caps extend each dash by `line_width_px / 2` on both ends,
+            // closing gaps shorter than `line_width_px` into a solid stroke (ISO 32000 §8.4.3.3/§8.4.3.6).
+            let eff_off: f64 = pat
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .map(|&g| (g - line_width_px).max(0.0))
+                .sum();
+            (1.0 - eff_off / period).clamp(0.0, 1.0) as f32
+        } else {
+            (on_sum / period).clamp(0.0, 1.0) as f32
+        };
         out.clear();
         return (false, duty);
     }
@@ -579,10 +601,21 @@ pub fn dash_subpaths(
     dash_array: &[f64],
     dash_phase: f64,
     scale: f64,
+    line_cap: u8,
+    line_width_px: f64,
     clip_bbox: Option<[f64; 4]>,
 ) -> (Vec<Subpath>, f32) {
     let mut out = Vec::new();
-    let (used_out, duty) = dash_subpaths_into(subpaths, dash_array, dash_phase, scale, clip_bbox, &mut out);
+    let (used_out, duty) = dash_subpaths_into(
+        subpaths,
+        dash_array,
+        dash_phase,
+        scale,
+        line_cap,
+        line_width_px,
+        clip_bbox,
+        &mut out,
+    );
     if used_out {
         (out, duty)
     } else {

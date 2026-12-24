@@ -2354,7 +2354,7 @@ pub fn stroke_path_ops_parallel_analytical(
     let stride = bw + 1;
 
     // Precompute exact analytical duty cycle once (handles period < 0.05 or empty dash cleanly)
-    let (_, duty) = dash_subpaths(&[], dash_array, dash_phase, scale, None);
+    let (_, duty) = dash_subpaths(&[], dash_array, dash_phase, scale, line_cap, lw_px, None);
     if duty <= 0.0 {
         return None;
     }
@@ -2761,6 +2761,8 @@ pub fn accumulate_stroke_ops_batch(
             dash_array,
             dash_phase,
             scale,
+            line_cap,
+            lw_px,
             dash_clip,
             dash_scratch,
         );
