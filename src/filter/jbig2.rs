@@ -1530,20 +1530,13 @@ impl Jbig2Decoder {
 
     fn decode_stream_bytes(&mut self, data: &[u8]) -> Result<()> {
         let mut pos = 0usize;
-        let mut random_access = false;
+        let random_access = false;
 
-        // Handle optional standalone JBIG2 file header (`97 4A 42 32 0D 0A 1A 0A`)
-        if data.len() >= 9 && &data[..8] == b"\x97JB2\r\n\x1A\n" {
-            let file_flags = data[8];
-            random_access = (file_flags & 1) == 0;
-            pos = 9;
-            if (file_flags & 2) == 0 {
-                // Number of pages (4 bytes)
-                if pos + 4 > data.len() {
-                    return Ok(());
-                }
-                pos += 4;
-            }
+        // ISO 32000-1 §7.4.7: PDF /JBIG2Decode streams shall not contain the standalone JBIG2 file header.
+        if data.len() >= 8 && &data[..8] == b"\x97JB2\r\n\x1A\n" {
+            return Err(PdfError::Syntax(
+                "JBIG2 file header not permitted in PDF JBIG2Decode stream".into(),
+            ));
         }
 
         if random_access {

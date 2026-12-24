@@ -118,6 +118,7 @@ impl Type1Font {
             width: 500.0,
             in_flex: false,
             flex_pts: Vec::new(),
+            steps: 0,
         };
         runner.exec(cs, 0);
         let fm = self.font_matrix;
@@ -377,15 +378,21 @@ struct Type1Runner<'a> {
     width: f64,
     in_flex: bool,
     flex_pts: Vec<(f64, f64)>,
+    steps: usize,
 }
 
 impl<'a> Type1Runner<'a> {
     fn exec(&mut self, cs: &[u8], depth: usize) {
-        if depth > 16 {
+        const MAX_STEPS: usize = 65_536;
+        if depth > 16 || self.steps >= MAX_STEPS {
             return;
         }
         let mut i = 0usize;
         while i < cs.len() {
+            if self.steps >= MAX_STEPS {
+                return;
+            }
+            self.steps += 1;
             let b0 = cs[i];
             i += 1;
             match b0 {

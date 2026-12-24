@@ -906,9 +906,23 @@ pub fn stroke_to_polygons(
         }
 
         if sp.closed {
-            // Two closed contours: outer (left offset) and inner (right offset, reversed)
-            let mut left = Vec::with_capacity(n * 2);
-            let mut right = Vec::with_capacity(n * 2);
+            // Emit each segment as a positively-oriented convex quad and each outer vertex join as
+            // a positively-oriented convex polygon (NonZero union). Immune to inside-out offset
+            // holes when `line_width` exceeds the polygon's inradius!
+            for i in 0..n {
+                let a = pts[i];
+                let b = pts[(i + 1) % n];
+                let nm = normals[i];
+                polys.push(Subpath {
+                    pts: vec![
+                        (a.0 - nm.0 * hw, a.1 - nm.1 * hw),
+                        (b.0 - nm.0 * hw, b.1 - nm.1 * hw),
+                        (b.0 + nm.0 * hw, b.1 + nm.1 * hw),
+                        (a.0 + nm.0 * hw, a.1 + nm.1 * hw),
+                    ],
+                    closed: true,
+                });
+            }
             for i in 0..n {
                 let prev_s = (i + n - 1) % n;
                 let next_s = i;
@@ -918,37 +932,25 @@ pub fn stroke_to_polygons(
                 let t0 = tangents[prev_s];
                 let t1 = tangents[next_s];
                 let cross = t0.0 * t1.1 - t0.1 * t1.0;
-
-                if cross < 0.0 {
-                    // Right turn: left side is outer join, right side is inner bevel
-                    add_join(&mut left, p, n0, n1, hw, line_join, miter_limit, false);
-                    right.push((p.0 - n0.0 * hw, p.1 - n0.1 * hw));
-                    right.push((p.0 - n1.0 * hw, p.1 - n1.1 * hw));
-                } else {
-                    // Left turn: right side is outer join, left side is inner bevel
-                    left.push((p.0 + n0.0 * hw, p.1 + n0.1 * hw));
-                    left.push((p.0 + n1.0 * hw, p.1 + n1.1 * hw));
-                    add_join(
-                        &mut right,
-                        p,
-                        (-n0.0, -n0.1),
-                        (-n1.0, -n1.1),
-                        hw,
-                        line_join,
-                        miter_limit,
-                        true,
-                    );
+                if cross.abs() < 1e-12 {
+                    continue;
                 }
+                // Orient join fan CCW (positive signed area, matching segment quads!) from `u0` to `u1`.
+                let (u0, u1) = if cross < 0.0 {
+                    // Right turn: outer side is +n; n1 × n0 = -cross > 0 -> CCW from n1 to n0
+                    (n1, n0)
+                } else {
+                    // Left turn: outer side is -n; (-n0) × (-n1) = cross > 0 -> CCW from -n0 to -n1
+                    ((-n0.0, -n0.1), (-n1.0, -n1.1))
+                };
+                let mut jp = Vec::with_capacity(8);
+                jp.push(p);
+                add_join(&mut jp, p, u0, u1, hw, line_join, miter_limit, true);
+                polys.push(Subpath {
+                    pts: jp,
+                    closed: true,
+                });
             }
-            right.reverse();
-            polys.push(Subpath {
-                pts: left,
-                closed: true,
-            });
-            polys.push(Subpath {
-                pts: right,
-                closed: true,
-            });
         } else {
             // Single closed outline polygon for an open polyline
             let mut poly = Vec::with_capacity(n * 4 + 8);

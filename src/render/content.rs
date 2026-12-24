@@ -61,6 +61,10 @@ pub struct Interpreter<'a> {
     pub pending_clip: Option<FillRule>,
     pub text_clip_path: Path,
     pub form_depth: usize,
+    /// Active Form XObject object numbers on the current call stack (prevents O(2^d) cycle blowup like `form_doble`).
+    pub active_forms: Vec<u32>,
+    /// Active PatternType 1 object numbers on the current call stack (prevents recursive pattern blowup like `patron_propio`).
+    pub active_patterns: Vec<u32>,
     /// True screen pixels per pixel of `self.surface` (1.0 at page root; tracks true screen-space
     /// footprint across nested cached Form XObject DAGs so deep sub-pixel Forms stay bounded & Nyquist-exact).
     pub screen_scale: f64,
@@ -191,6 +195,8 @@ impl<'a> Interpreter<'a> {
             pending_clip: None,
             text_clip_path: Path::new(),
             form_depth: 0,
+            active_forms: Vec::new(),
+            active_patterns: Vec::new(),
             screen_scale: 1.0,
             oc_stack: Vec::new(),
             hidden_depth: 0,
@@ -1195,7 +1201,8 @@ impl<'a> Interpreter<'a> {
         let w = self.surface.width;
         let h = self.surface.height;
         let total_px = w * h;
-        let batch_cap = if n_threads >= 6 { n_threads * 2 - 2 } else { n_threads };
+        // Match wave width + bridge (`28` on 10 cores) so every wave executes in ONE single speculative batch!
+        let batch_cap = (n_threads * 2 + 8).clamp(20, 28);
         let layer_pool = &mut wave_st.layer_pool;
 
         let is_pure_path_head = |s: &[u8]| -> bool {
@@ -1395,6 +1402,8 @@ impl<'a> Interpreter<'a> {
                     pending_clip: None,
                     text_clip_path: Path::new(),
                     form_depth: 1,
+                    active_forms: Vec::new(),
+                    active_patterns: Vec::new(),
                     screen_scale: 1.0,
                     oc_stack: Vec::new(),
                     hidden_depth: 0,
@@ -2046,7 +2055,8 @@ impl<'a> Interpreter<'a> {
         let h = self.surface.height;
         let total_px = w * h;
         // Reusable worker layer buffers (allocated at most ONCE per worker slot across all batches!)
-        let batch_cap = if n_threads >= 6 { n_threads * 2 - 2 } else { n_threads };
+        // Match wave width + bridge (`28` on 10 cores) so every wave executes in ONE single speculative batch!
+        let batch_cap = (n_threads * 2 + 8).clamp(20, 28);
         let mut layer_pool: Vec<Vec<[f32; 4]>> = Vec::with_capacity(batch_cap);
 
         // 3) Execute segments in exact order, parallelizing contiguous pure runs!
@@ -2145,6 +2155,8 @@ impl<'a> Interpreter<'a> {
                     pending_clip: None,
                     text_clip_path: Path::new(),
                     form_depth: 1,
+                    active_forms: Vec::new(),
+                    active_patterns: Vec::new(),
                     screen_scale: 1.0,
                     oc_stack: Vec::new(),
                     hidden_depth: 0,
@@ -3840,6 +3852,7 @@ impl<'a> Interpreter<'a> {
                 if self.hidden_depth == 0
                     && (do_fill || do_stroke)
                     && self.form_depth < MAX_FORM_DEPTH
+                    && (t3_st.obj_num == 0 || !self.active_forms.contains(&t3_st.obj_num))
                 {
                     let saved_state = self.state.clone();
                     let saved_path = std::mem::take(&mut self.path);
@@ -3848,6 +3861,9 @@ impl<'a> Interpreter<'a> {
                     self.in_type3_d1 = false;
                     self.state.ctm = trm.concat(t3_mat);
                     self.form_depth += 1;
+                    if t3_st.obj_num != 0 {
+                        self.active_forms.push(t3_st.obj_num);
+                    }
                     if let Ok(body) = self.doc.decode_stream(t3_st, 4 * 1024 * 1024) {
                         let res_use = if t3_res.as_dict().map(|d| !d.is_empty()).unwrap_or(false) {
                             t3_res
@@ -3855,6 +3871,9 @@ impl<'a> Interpreter<'a> {
                             resources
                         };
                         let _ = self.execute_stream(&body, res_use);
+                    }
+                    if t3_st.obj_num != 0 {
+                        self.active_forms.pop();
                     }
                     self.form_depth -= 1;
                     self.in_type3_d1 = saved_d1;
@@ -4190,28 +4209,34 @@ impl<'a> Interpreter<'a> {
         }
         let scale = self.state.ctm.avg_scale();
 
-        // Direct zero-length round-cap disk stamper (ISO 32000 §8.5.3.2; crushes `helipuerto` 22.5M points!):
+        // Direct zero-length & ultra-short round-cap disk stamper (ISO 32000 §8.5.3.2; crushes `helipuerto` 22.5M points!):
         if self.state.line_cap == 1
             && self.state.dash_array.is_empty()
             && self.state.stroke_pattern.is_none()
             && self.path.ops.len() == 2
         {
-            let zero_pt = match (self.path.ops[0], self.path.ops[1]) {
-                (PathOp::MoveTo(x0, y0), PathOp::LineTo(x1, y1))
-                    if (x1 - x0).abs() <= 1e-9 && (y1 - y0).abs() <= 1e-9 =>
-                {
-                    Some((x0, y0))
+            let r = (0.5 * self.state.line_width * scale).max(1e-6);
+            let disk_center = match (self.path.ops[0], self.path.ops[1]) {
+                (PathOp::MoveTo(x0, y0), PathOp::LineTo(x1, y1)) => {
+                    let (cx0, cy0) = self.state.ctm.transform(x0, y0);
+                    let (cx1, cy1) = self.state.ctm.transform(x1, y1);
+                    let dx = cx1 - cx0;
+                    let dy = cy1 - cy0;
+                    let tol = 0.08 * r;
+                    if dx * dx + dy * dy <= tol * tol {
+                        Some((0.5 * (cx0 + cx1), 0.5 * (cy0 + cy1)))
+                    } else {
+                        None
+                    }
                 }
-                (PathOp::MoveTo(x0, y0), PathOp::Close) => Some((x0, y0)),
+                (PathOp::MoveTo(x0, y0), PathOp::Close) => Some(self.state.ctm.transform(x0, y0)),
                 _ => None,
             };
-            if let Some((x0, y0)) = zero_pt {
+            if let Some((cx, cy)) = disk_center {
                 if self.dash_layer.active {
                     self.dash_layer
                         .flush(&mut self.surface, self.state.clip.as_deref());
                 }
-                let (cx, cy) = self.state.ctm.transform(x0, y0);
-                let r = (0.5 * self.state.line_width * scale).max(1e-6);
                 stamp_disk_direct(
                     &mut self.surface,
                     cx,
@@ -4608,6 +4633,9 @@ impl<'a> Interpreter<'a> {
         let g_raw = sm_dict.dict_get(b"G")?;
         let g_obj = self.doc.resolve(g_raw).ok()?;
         let g_stream = g_obj.as_stream()?;
+        if g_stream.obj_num != 0 && self.active_forms.contains(&g_stream.obj_num) {
+            return None;
+        }
 
         // Optional backdrop color /BC: ISO 32000 §11.6.5.2 defaults to all-zeros in /G's Group /CS
         // (for DeviceCMYK, [0,0,0,0] is WHITE [1,1,1]; for RGB/Gray it is BLACK [0,0,0]).
@@ -4684,7 +4712,13 @@ impl<'a> Interpreter<'a> {
         self.state.blend_mode = BlendMode::Normal;
         self.state.clip = None;
         self.form_depth += 1;
+        if g_stream.obj_num != 0 {
+            self.active_forms.push(g_stream.obj_num);
+        }
         let _ = self.render_form_body(g_stream, parent_res);
+        if g_stream.obj_num != 0 {
+            self.active_forms.pop();
+        }
         self.form_depth -= 1;
         self.state = saved_state;
         child_surf = std::mem::replace(&mut self.surface, saved_surf);
@@ -4858,6 +4892,9 @@ impl<'a> Interpreter<'a> {
         if self.form_depth >= MAX_FORM_DEPTH {
             return;
         }
+        if st.obj_num != 0 && self.active_forms.contains(&st.obj_num) {
+            return;
+        }
         if let Some(oc) = dict_get(&st.dict, b"OC") {
             if !self.doc.is_oc_visible(oc) {
                 return;
@@ -4970,6 +5007,9 @@ impl<'a> Interpreter<'a> {
                             self.base_ctm = local_ctm;
                             self.screen_scale = (screen_w / rw as f64).max(screen_h / rh as f64);
                             self.form_depth += 1;
+                            if st.obj_num != 0 {
+                                self.active_forms.push(st.obj_num);
+                            }
                             let form_res = match dict_get(&st.dict, b"Resources") {
                                 Some(r) => self.doc.resolve(r).unwrap_or_else(|_| parent_res.clone()),
                                 None => parent_res.clone(),
@@ -4978,6 +5018,9 @@ impl<'a> Interpreter<'a> {
                                 let _ = self.execute_stream(&body, &form_res);
                             }
                             self.flush_pending_clip_fill();
+                            if st.obj_num != 0 {
+                                self.active_forms.pop();
+                            }
                             self.form_depth -= 1;
 
                             let done = std::mem::replace(&mut self.surface, saved_surf);
@@ -5076,7 +5119,13 @@ impl<'a> Interpreter<'a> {
                 let saved_path = std::mem::take(&mut self.path);
                 let saved_clip = self.pending_clip.take();
                 self.form_depth += 1;
+                if st.obj_num != 0 {
+                    self.active_forms.push(st.obj_num);
+                }
                 let _ = self.render_form_body(st, parent_res);
+                if st.obj_num != 0 {
+                    self.active_forms.pop();
+                }
                 self.form_depth -= 1;
                 let done = std::mem::replace(&mut self.surface, saved_surf);
                 self.state = saved_state;
@@ -5114,6 +5163,9 @@ impl<'a> Interpreter<'a> {
         let saved_path = std::mem::take(&mut self.path);
         let saved_clip = self.pending_clip.take();
         self.form_depth += 1;
+        if st.obj_num != 0 {
+            self.active_forms.push(st.obj_num);
+        }
 
         if let Some(gdict) = group_info {
             self.flush_pending_clip_fill();
@@ -5147,6 +5199,9 @@ impl<'a> Interpreter<'a> {
             let _ = self.render_form_body(st, parent_res);
         }
 
+        if st.obj_num != 0 {
+            self.active_forms.pop();
+        }
         self.form_depth -= 1;
         self.state = saved_state;
         self.path = saved_path;
@@ -7095,15 +7150,20 @@ fn blit_cached_form(
     let base_tpp = base_du_dx.hypot(base_dv_dx).max(base_du_dy.hypot(base_dv_dy));
     let mut mip_idx = 0usize;
     let mut cur_tpp = base_tpp;
-    while mip_idx + 1 < src.mips.len() && cur_tpp * 0.5 >= 1.0 {
+    while mip_idx + 1 < src.mips.len() && cur_tpp * 0.5 >= 2.25 {
         mip_idx += 1;
         cur_tpp *= 0.5;
     }
     let (sw, sh, ref mip_px) = src.mips[mip_idx];
     let inv_bw = sw as f64 / bw_pt;
     let inv_bh = sh as f64 / bh_pt;
-    // 2×2 supersampled bilinear on the exact selected mip level (eliminates border smear & rotation jaggedness!)
-    let ns = (cur_tpp.ceil() as usize).clamp(2, 4);
+    // Exact 1× bilinear at 1:1 Form-to-Form scale (avoids compounding tent-filter blur across
+    // nested transparency DAGs), and up to 4×4 supersampled bilinear when minifying onto screen!
+    let ns = if cur_tpp <= 1.15 {
+        1
+    } else {
+        (cur_tpp.ceil() as usize).clamp(2, 4)
+    };
     let inv_ns = 1.0 / ns as f64;
     let inv_n2 = 1.0f32 / (ns * ns) as f32;
     let sw_i = sw as isize;

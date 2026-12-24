@@ -74,6 +74,9 @@ pub fn paint_pattern(
             if interp.form_depth >= 24 {
                 return Ok(());
             }
+            if pat_obj_num != 0 && interp.active_patterns.contains(&pat_obj_num) {
+                return Ok(());
+            }
             let Some(st) = pat_obj.as_stream() else {
                 return Ok(());
             };
@@ -199,6 +202,9 @@ pub fn paint_pattern(
             let mask_bb = [mask.x0, mask.y0, mask.x1, mask.y1];
 
             interp.form_depth += 1;
+            if pat_obj_num != 0 {
+                interp.active_patterns.push(pat_obj_num);
+            }
             for iy in iy0..=iy1 {
                 for ix in ix0..=ix1 {
                     let tx = ix as f64 * xstep;
@@ -250,6 +256,9 @@ pub fn paint_pattern(
                     interp.path.clear();
                     let _ = interp.execute_stream(&body, &pat_res);
                 }
+            }
+            if pat_obj_num != 0 {
+                interp.active_patterns.pop();
             }
             interp.form_depth -= 1;
 

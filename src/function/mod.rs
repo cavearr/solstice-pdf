@@ -104,13 +104,46 @@ impl PdfFunction {
     }
 
     pub fn from_obj(doc: &Document, obj: &PdfObj) -> Result<Self> {
-        Self::from_obj_depth(doc, obj, 0)
+        let mut visiting = Vec::new();
+        let mut budget = 1024usize;
+        Self::from_obj_depth(doc, obj, 0, &mut visiting, &mut budget)
     }
 
-    fn from_obj_depth(doc: &Document, obj: &PdfObj, depth: usize) -> Result<Self> {
-        if depth > 16 {
-            return Err(PdfError::Limit("function nesting too deep".into()));
+    fn from_obj_depth(
+        doc: &Document,
+        obj: &PdfObj,
+        depth: usize,
+        visiting: &mut Vec<u32>,
+        budget: &mut usize,
+    ) -> Result<Self> {
+        if depth > 16 || *budget == 0 {
+            return Err(PdfError::Limit("function nesting or complexity limit exceeded".into()));
         }
+        *budget -= 1;
+        let ref_num = match obj {
+            PdfObj::Ref(n, _) => Some(*n),
+            _ => None,
+        };
+        if let Some(n) = ref_num {
+            if visiting.contains(&n) {
+                return Err(PdfError::Limit("cyclic function reference".into()));
+            }
+            visiting.push(n);
+        }
+        let res = Self::from_obj_inner(doc, obj, depth, visiting, budget);
+        if ref_num.is_some() {
+            visiting.pop();
+        }
+        res
+    }
+
+    fn from_obj_inner(
+        doc: &Document,
+        obj: &PdfObj,
+        depth: usize,
+        visiting: &mut Vec<u32>,
+        budget: &mut usize,
+    ) -> Result<Self> {
         let resolved = doc.resolve(obj)?;
         if let Some(name) = resolved.as_name() {
             if name == b"Identity" {
@@ -193,9 +226,9 @@ impl PdfFunction {
                 let arr = funcs_res
                     .as_array()
                     .ok_or_else(|| PdfError::Syntax("Type 3 /Functions not array".into()))?;
-                let mut functions = Vec::with_capacity(arr.len());
+                let mut functions = Vec::with_capacity(arr.len().min(*budget));
                 for f in arr {
-                    functions.push(Self::from_obj_depth(doc, f, depth + 1)?);
+                    functions.push(Self::from_obj_depth(doc, f, depth + 1, visiting, budget)?);
                 }
                 let bounds = read_f64_vec(doc, &resolved, b"Bounds").unwrap_or_default();
                 let encode = read_pairs(doc, &resolved, b"Encode")?;

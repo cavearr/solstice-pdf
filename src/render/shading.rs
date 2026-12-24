@@ -388,7 +388,7 @@ fn paint_type1(
     // Anti-aliased supersampling for procedural PostScript Type 1 shadings on small/medium regions
     // (eliminates Nyquist moiré in high-frequency trigonometric shadings inside cached Forms & witnesses!).
     let ss: usize = if is_ps4 {
-        if bw * bh <= 5_000 {
+        if bw * bh <= 30_000 {
             8
         } else if bw * bh <= 450_000 {
             4

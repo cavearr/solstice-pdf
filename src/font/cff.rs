@@ -432,6 +432,7 @@ impl CffFont {
             open: false,
             transient: [0.0; 32],
             seac_depth,
+            steps: 0,
         };
         runner.exec(cs, 0);
         if runner.open {
@@ -689,6 +690,7 @@ struct Type2Runner<'a> {
     open: bool,
     transient: [f64; 32],
     seac_depth: usize,
+    steps: usize,
 }
 
 impl<'a> Type2Runner<'a> {
@@ -715,11 +717,16 @@ impl<'a> Type2Runner<'a> {
     }
 
     fn exec(&mut self, cs: &[u8], depth: usize) {
-        if depth > 16 {
+        const MAX_STEPS: usize = 65_536;
+        if depth > 16 || self.steps >= MAX_STEPS {
             return;
         }
         let mut i = 0usize;
         while i < cs.len() {
+            if self.steps >= MAX_STEPS {
+                return;
+            }
+            self.steps += 1;
             let b0 = cs[i];
             i += 1;
             match b0 {

@@ -427,12 +427,20 @@ impl PdfFont {
     pub fn simple_subpixel_metrics(&self) -> &[(f32, f32, f32, f32); 256] {
         self.subpixel_metrics.get_or_init(|| {
             let mut arr = Box::new([(0.0f32, 0.0f32, 0.0f32, 0.0f32); 256]);
-            for code in 0..=255u8 {
-                let cg = self.get_simple_cached(code);
-                let cx = (0.5 * (cg.bbox[0] + cg.bbox[2]) + cg.origin_offset.0) as f32;
-                let cy = (0.5 * (cg.bbox[1] + cg.bbox[3]) + cg.origin_offset.1) as f32;
-                arr[code as usize] = (cg.area_1000 as f32, cg.advance.0 as f32, cx, cy);
-            }
+            let ptr = arr.as_mut_ptr() as usize;
+            crate::pool::parallel_for(8, |band| {
+                let start = band * 32;
+                let end = start + 32;
+                let base = ptr as *mut (f32, f32, f32, f32);
+                for code in start..end {
+                    let cg = self.get_simple_cached(code as u8);
+                    let cx = (0.5 * (cg.bbox[0] + cg.bbox[2]) + cg.origin_offset.0) as f32;
+                    let cy = (0.5 * (cg.bbox[1] + cg.bbox[3]) + cg.origin_offset.1) as f32;
+                    unsafe {
+                        *base.add(code) = (cg.area_1000 as f32, cg.advance.0 as f32, cx, cy);
+                    }
+                }
+            });
             arr
         })
     }
@@ -457,16 +465,13 @@ impl PdfFont {
                     let cp = gname
                         .and_then(glyph_name_to_unicode)
                         .or_else(|| {
-                            if self.is_system_fallback {
-                                self.to_unicode.as_ref().and_then(|tu| tu.map_code(code as u32))
-                            } else {
-                                None
-                            }
+                            self.to_unicode.as_ref().and_then(|tu| tu.map_code(code as u32))
                         })
                         .unwrap_or(code as u32);
                     let gid = if !tt.has_unicode_cmap() {
                         gname
                             .and_then(|n| tt.gid_for_name(n))
+                            .or_else(|| gname.and_then(|n| parse_gid_glyph_name(n, tt.num_glyphs)))
                             .or_else(|| tt.gid_for_mac(code))
                             .or_else(|| {
                                 if (code as usize) < tt.num_glyphs {
@@ -477,8 +482,18 @@ impl PdfFont {
                             })
                             .unwrap_or(0)
                     } else {
-                        tt.gid_for_unicode(cp)
-                            .or_else(|| gname.and_then(|n| tt.gid_for_name(n)))
+                        gname
+                            .and_then(|n| tt.gid_for_name(n))
+                            .or_else(|| {
+                                gname.and_then(|n| {
+                                    if glyph_name_to_unicode(n).is_none() {
+                                        parse_gid_glyph_name(n, tt.num_glyphs)
+                                    } else {
+                                        None
+                                    }
+                                })
+                            })
+                            .or_else(|| tt.gid_for_unicode(cp))
                             .or_else(|| tt.gid_for_mac(code))
                             .or_else(|| {
                                 if (code as usize) < tt.num_glyphs {
@@ -645,10 +660,16 @@ impl PdfFont {
                     });
                 }
                 FontProgram::TrueType(tt) => {
-                    let cp = gname.and_then(glyph_name_to_unicode).unwrap_or(code as u32);
+                    let cp = gname
+                        .and_then(glyph_name_to_unicode)
+                        .or_else(|| {
+                            self.to_unicode.as_ref().and_then(|tu| tu.map_code(code as u32))
+                        })
+                        .unwrap_or(code as u32);
                     let gid = if !tt.has_unicode_cmap() {
                         gname
                             .and_then(|n| tt.gid_for_name(n))
+                            .or_else(|| gname.and_then(|n| parse_gid_glyph_name(n, tt.num_glyphs)))
                             .or_else(|| tt.gid_for_mac(code))
                             .or_else(|| {
                                 if (code as usize) < tt.num_glyphs {
@@ -659,8 +680,18 @@ impl PdfFont {
                             })
                             .unwrap_or(0)
                     } else {
-                        tt.gid_for_unicode(cp)
-                            .or_else(|| gname.and_then(|n| tt.gid_for_name(n)))
+                        gname
+                            .and_then(|n| tt.gid_for_name(n))
+                            .or_else(|| {
+                                gname.and_then(|n| {
+                                    if glyph_name_to_unicode(n).is_none() {
+                                        parse_gid_glyph_name(n, tt.num_glyphs)
+                                    } else {
+                                        None
+                                    }
+                                })
+                            })
+                            .or_else(|| tt.gid_for_unicode(cp))
                             .or_else(|| tt.gid_for_mac(code))
                             .or_else(|| {
                                 if (code as usize) < tt.num_glyphs {
@@ -926,11 +957,46 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
                 "C:\\Windows\\Fonts\\cour.ttf",
             ]
         }
-    } else if key.contains("times") {
-        if bold {
+    } else if key.contains("timesnewroman") || key.contains("times new roman") {
+        if bold && italic {
+            &[
+                "/System/Library/Fonts/Supplemental/Times New Roman Bold Italic.ttf",
+                "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf",
+                "/System/Library/Fonts/Times.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-BoldItalic.ttf",
+                "C:\\Windows\\Fonts\\timesbi.ttf",
+            ]
+        } else if bold {
             &[
                 "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf",
                 "/System/Library/Fonts/Times.ttc",
+                "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+                "C:\\Windows\\Fonts\\timesbd.ttf",
+            ]
+        } else if italic {
+            &[
+                "/System/Library/Fonts/Supplemental/Times New Roman Italic.ttf",
+                "/System/Library/Fonts/Times.ttc",
+                "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf",
+                "C:\\Windows\\Fonts\\timesi.ttf",
+            ]
+        } else {
+            &[
+                "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+                "/System/Library/Fonts/Times.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+                "C:\\Windows\\Fonts\\times.ttf",
+            ]
+        }
+    } else if key.contains("times") {
+        if bold {
+            &[
+                "/System/Library/Fonts/Times.ttc",
+                "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf",
                 "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
                 "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
                 "/usr/share/fonts/liberation-serif/LiberationSerif-Bold.ttf",
@@ -941,8 +1007,8 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
             ]
         } else {
             &[
-                "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
                 "/System/Library/Fonts/Times.ttc",
+                "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
                 "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
                 "/usr/share/fonts/liberation-serif/LiberationSerif-Regular.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
@@ -951,11 +1017,30 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
                 "C:\\Windows\\Fonts\\times.ttf",
             ]
         }
+    } else if key.contains("arial") {
+        if bold {
+            &[
+                "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/System/Library/Fonts/Supplemental/Arial.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "C:\\Windows\\Fonts\\arialbd.ttf",
+            ]
+        } else {
+            &[
+                "/System/Library/Fonts/Supplemental/Arial.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "C:\\Windows\\Fonts\\arial.ttf",
+            ]
+        }
     } else if bold {
-        // Helvetica-Bold / Arial-Bold / sans-serif bold (prefer Arial Bold for full Unicode/Cyrillic + true Bold weight)
+        // Helvetica-Bold / sans-serif bold
         &[
-            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
             "/System/Library/Fonts/Helvetica.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
             "/System/Library/Fonts/Supplemental/Arial.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
             "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
@@ -965,19 +1050,6 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
             "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
             "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
             "C:\\Windows\\Fonts\\arialbd.ttf",
-        ]
-    } else if key.contains("arial") {
-        &[
-            "/System/Library/Fonts/Supplemental/Arial.ttf",
-            "/System/Library/Fonts/Helvetica.ttc",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-            "C:\\Windows\\Fonts\\arial.ttf",
         ]
     } else {
         // Helvetica / Arial / sans-serif default
@@ -1302,6 +1374,23 @@ fn unicode_to_std_glyph_name(cp: u32) -> Option<&'static str> {
         0x2E => Some("period"),
         0x2F => Some("slash"),
         _ => None,
+    }
+}
+
+fn parse_gid_glyph_name(name: &str, num_glyphs: usize) -> Option<u16> {
+    let digits = name
+        .strip_prefix("gid")
+        .or_else(|| name.strip_prefix("GID"))
+        .or_else(|| name.strip_prefix('g'))
+        .or_else(|| name.strip_prefix('G'))?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let gid = digits.parse::<usize>().ok()?;
+    if gid < num_glyphs && gid <= u16::MAX as usize {
+        Some(gid as u16)
+    } else {
+        None
     }
 }
 

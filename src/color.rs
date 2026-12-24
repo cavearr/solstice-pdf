@@ -55,7 +55,8 @@ impl ColorSpace {
     }
 
     pub fn from_obj(doc: &Document, obj: &PdfObj, resources: Option<&PdfObj>) -> Result<Self> {
-        Self::from_obj_depth(doc, obj, resources, 0)
+        let mut visiting = Vec::new();
+        Self::from_obj_depth(doc, obj, resources, 0, &mut visiting)
     }
 
     fn from_obj_depth(
@@ -63,10 +64,35 @@ impl ColorSpace {
         obj: &PdfObj,
         resources: Option<&PdfObj>,
         depth: usize,
+        visiting: &mut Vec<u32>,
     ) -> Result<Self> {
         if depth > 16 {
             return Err(PdfError::Limit("ColorSpace nesting too deep".into()));
         }
+        let ref_num = match obj {
+            PdfObj::Ref(n, _) => Some(*n),
+            _ => None,
+        };
+        if let Some(n) = ref_num {
+            if visiting.contains(&n) {
+                return Err(PdfError::Limit("cyclic ColorSpace reference".into()));
+            }
+            visiting.push(n);
+        }
+        let res = Self::from_obj_inner(doc, obj, resources, depth, visiting);
+        if ref_num.is_some() {
+            visiting.pop();
+        }
+        res
+    }
+
+    fn from_obj_inner(
+        doc: &Document,
+        obj: &PdfObj,
+        resources: Option<&PdfObj>,
+        depth: usize,
+        visiting: &mut Vec<u32>,
+    ) -> Result<Self> {
         let resolved = doc.resolve(obj)?;
         match &resolved {
             PdfObj::Name(name) => match name.as_slice() {
@@ -80,7 +106,7 @@ impl ColorSpace {
                         if let Some(cs_dict_raw) = res.dict_get(b"ColorSpace") {
                             if let Ok(cs_dict) = doc.resolve(cs_dict_raw) {
                                 if let Some(entry) = cs_dict.dict_get(other) {
-                                    return Self::from_obj_depth(doc, entry, resources, depth + 1);
+                                    return Self::from_obj_depth(doc, entry, resources, depth + 1, visiting);
                                 }
                             }
                         }
@@ -102,6 +128,7 @@ impl ColorSpace {
                                 &arr[1],
                                 resources,
                                 depth + 1,
+                                visiting,
                             )?))
                         } else {
                             None
@@ -151,7 +178,7 @@ impl ColorSpace {
                         if arr.len() >= 2 {
                             if let Ok(st_obj) = doc.resolve(&arr[1]) {
                                 if let Some(alt) = st_obj.dict_get(b"Alternate") {
-                                    if let Ok(cs) = Self::from_obj_depth(doc, alt, resources, depth + 1) {
+                                    if let Ok(cs) = Self::from_obj_depth(doc, alt, resources, depth + 1, visiting) {
                                         return Ok(cs);
                                     }
                                 }
@@ -172,7 +199,7 @@ impl ColorSpace {
                         if arr.len() < 4 {
                             return Err(PdfError::Syntax("Indexed CS needs 4 elements".into()));
                         }
-                        let base = Self::from_obj_depth(doc, &arr[1], resources, depth + 1)?;
+                        let base = Self::from_obj_depth(doc, &arr[1], resources, depth + 1, visiting)?;
                         let hival = doc
                             .resolve(&arr[2])?
                             .as_i64()
@@ -194,7 +221,7 @@ impl ColorSpace {
                         if arr.len() < 4 {
                             return Err(PdfError::Syntax("Separation CS needs 4 elements".into()));
                         }
-                        let alternate = Self::from_obj_depth(doc, &arr[2], resources, depth + 1)?;
+                        let alternate = Self::from_obj_depth(doc, &arr[2], resources, depth + 1, visiting)?;
                         let tint = PdfFunction::from_obj(doc, &arr[3])?;
                         Ok(ColorSpace::Separation {
                             alternate: Box::new(alternate),
@@ -207,7 +234,7 @@ impl ColorSpace {
                         }
                         let names = doc.resolve(&arr[1])?;
                         let n = names.as_array().map(|a| a.len()).unwrap_or(1).max(1);
-                        let alternate = Self::from_obj_depth(doc, &arr[2], resources, depth + 1)?;
+                        let alternate = Self::from_obj_depth(doc, &arr[2], resources, depth + 1, visiting)?;
                         let tint = PdfFunction::from_obj(doc, &arr[3])?;
                         Ok(ColorSpace::DeviceN {
                             n,

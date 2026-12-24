@@ -211,7 +211,9 @@ impl TrueTypeFont {
         }
         let scale = 1000.0 / self.units_per_em;
         let m = Matrix([scale, 0.0, 0.0, scale, 0.0, 0.0]);
-        self.build_glyph(gid, m, 0, &mut path);
+        let mut visiting = Vec::with_capacity(8);
+        let mut budget = 512usize;
+        self.build_glyph(gid, m, 0, &mut visiting, &mut budget, &mut path);
         path
     }
 
@@ -257,10 +259,19 @@ impl TrueTypeFont {
         Some((start, end))
     }
 
-    fn build_glyph(&self, gid: u16, mat: Matrix, depth: usize, out: &mut Path) {
-        if depth > 16 {
+    fn build_glyph(
+        &self,
+        gid: u16,
+        mat: Matrix,
+        depth: usize,
+        visiting: &mut Vec<u16>,
+        budget: &mut usize,
+        out: &mut Path,
+    ) {
+        if depth > 16 || *budget == 0 || visiting.contains(&gid) {
             return;
         }
+        *budget -= 1;
         let Some((start, end)) = self.glyph_data_range(gid) else {
             return;
         };
@@ -268,12 +279,14 @@ impl TrueTypeFont {
         if g.len() < 10 {
             return;
         }
+        visiting.push(gid);
         let num_contours = read_i16(g, 0);
         if num_contours >= 0 {
             self.parse_simple_glyph(g, num_contours as usize, mat, out);
         } else {
-            self.parse_compound_glyph(g, mat, depth, out);
+            self.parse_compound_glyph(g, mat, depth, visiting, budget, out);
         }
+        visiting.pop();
     }
 
     fn parse_simple_glyph(&self, g: &[u8], num_contours: usize, mat: Matrix, out: &mut Path) {
@@ -415,7 +428,15 @@ impl TrueTypeFont {
         }
     }
 
-    fn parse_compound_glyph(&self, g: &[u8], mat: Matrix, depth: usize, out: &mut Path) {
+    fn parse_compound_glyph(
+        &self,
+        g: &[u8],
+        mat: Matrix,
+        depth: usize,
+        visiting: &mut Vec<u16>,
+        budget: &mut usize,
+        out: &mut Path,
+    ) {
         let mut pos = 10usize;
         loop {
             if pos + 4 > g.len() {
@@ -476,7 +497,10 @@ impl TrueTypeFont {
                 (0.0, 0.0)
             };
             let sub_mat = mat.concat(Matrix([a, b, c, d, e, f]));
-            self.build_glyph(sub_gid, sub_mat, depth + 1, out);
+            self.build_glyph(sub_gid, sub_mat, depth + 1, visiting, budget, out);
+            if *budget == 0 {
+                break;
+            }
 
             if (flags & 0x0020) == 0 {
                 break;
