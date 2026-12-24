@@ -311,16 +311,24 @@ fn paint_type1(
 
     // Fast path: compile PostScript Type 4 shading via our general SSA IR + Loop Reroller + Metal GPU / Multithreaded CPU!
     if let ShadingFunc::Single(PdfFunction::PostScript {
-        ref domain,
+        domain: ref fn_domain,
         ref range,
         ref ops,
     }) = func
     {
         let bw = bbox[2] - bbox[0];
         let bh = bbox[3] - bbox[1];
-        if ops.len() >= 32 && bw * bh >= 64 {
+        // Enforce shading's own `/Domain` (ISO 32000 §8.7.4.5.2): only use the compiled fast path when
+        // the shading `/Domain` lies inside the function's `/Domain` (so no input clamping is skipped).
+        let sh_in_fn = fn_domain.len() >= 2
+            && xmin >= fn_domain[0].0 - 1e-12
+            && xmax <= fn_domain[0].1 + 1e-12
+            && ymin >= fn_domain[1].0 - 1e-12
+            && ymax <= fn_domain[1].1 + 1e-12;
+        if ops.len() >= 32 && bw * bh >= 64 && sh_in_fn {
+            let sh_domain = [(xmin, xmax), (ymin, ymax)];
             if let Some(compiled) =
-                crate::function::ps4_compiler::compile_ps4(ops, domain, range)
+                crate::function::ps4_compiler::compile_ps4(ops, &sh_domain, range)
             {
                 let grid_opt = if compiled.should_use_gpu(bw * bh) {
                     compiled

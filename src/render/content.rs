@@ -4810,10 +4810,16 @@ impl<'a> Interpreter<'a> {
         // Resolution-aware Isolated Form XObject cache (`fractal` 48.8M rosettes, `infinito` 3125 rosettes!).
         // Only caches Forms with `/Group << /S /Transparency /I true >>` AND always renders at resolution
         // >= screen size (never upscales!), so sharpness is 100% preserved!
+        // Keys include a hash of the inherited graphics state (ISO 32000 §8.10 & §11.4.2).
         if let Some(ref gdict) = group_info {
             let isolated = gdict.dict_get(b"I").and_then(|o| o.as_bool()).unwrap_or(false);
             let knockout = gdict.dict_get(b"K").and_then(|o| o.as_bool()).unwrap_or(false);
-            if isolated && !knockout && st.obj_num != 0 {
+            if isolated
+                && !knockout
+                && st.obj_num != 0
+                && self.state.fill_pattern.is_none()
+                && self.state.stroke_pattern.is_none()
+            {
                 if let Some(bb) = read_form_bbox(self.doc, st) {
                     let form_mat = read_form_matrix(self.doc, st);
                     let total_ctm = self.state.ctm.concat(form_mat);
@@ -4851,7 +4857,8 @@ impl<'a> Interpreter<'a> {
                         };
                         let rw = pick_bucket(screen_w);
                         let rh = pick_bucket(screen_h);
-                        let key = (st.obj_num, rw, rh);
+                        let state_hash = inherited_form_state_hash(&self.state);
+                        let key = (st.obj_num, rw, rh, state_hash);
                         let cached = if let Some(hit) = self.cache.isolated_forms.get(&key) {
                             Arc::clone(hit)
                         } else {
@@ -4888,7 +4895,17 @@ impl<'a> Interpreter<'a> {
                             let saved_base = self.base_ctm;
                             let saved_screen_scale = self.screen_scale;
 
-                            self.state = GraphicsState::new(local_ctm);
+                            // ISO 32000 §8.10 & §11.4.2: an isolated transparency group Form XObject
+                            // inherits the caller's color/line/dash/text state, resetting only CTM, clip,
+                            // opacity, blend mode, and soft mask!
+                            let mut child_state = saved_state.clone();
+                            child_state.ctm = local_ctm;
+                            child_state.clip = None;
+                            child_state.fill_alpha = 1.0;
+                            child_state.stroke_alpha = 1.0;
+                            child_state.blend_mode = BlendMode::Normal;
+                            child_state.soft_mask = None;
+                            self.state = child_state;
                             self.base_ctm = local_ctm;
                             self.screen_scale = (screen_w / rw as f64).max(screen_h / rh as f64);
                             self.form_depth += 1;
@@ -4939,10 +4956,28 @@ impl<'a> Interpreter<'a> {
         // Cross-page Form XObject compact sparse RGBA8 stamp cache (`pergamino` cenefa!):
         // Skips 85%+ transparent interior for < 0.3ms blits on `scroll`, and renders directly
         // without allocating a 181 MB temporary surface on huge `> 4M px` single-page zooms!
+        // Never stamp-cache a non-group Form that references `/ExtGState` (which may set non-Normal
+        // blend modes that must blend directly against the page backdrop!).
+        let form_has_extgstate = if group_info.is_none() && self.form_depth == 0 && st.obj_num != 0 && st.data_len >= 1024 {
+            match dict_get(&st.dict, b"Resources") {
+                Some(r) => self
+                    .doc
+                    .resolve(r)
+                    .ok()
+                    .and_then(|o| o.dict_get(b"ExtGState").cloned())
+                    .is_some(),
+                None => parent_res.dict_get(b"ExtGState").is_some(),
+            }
+        } else {
+            false
+        };
         if group_info.is_none()
             && self.form_depth == 0
             && st.obj_num != 0
             && st.data_len >= 1024
+            && !form_has_extgstate
+            && self.state.fill_pattern.is_none()
+            && self.state.stroke_pattern.is_none()
             && self.surface.width * self.surface.height <= 4_000_000
             && self.state.clip.is_none()
             && self.state.soft_mask.is_none()
@@ -4950,7 +4985,8 @@ impl<'a> Interpreter<'a> {
             && self.state.fill_alpha >= 0.999
         {
             let ctm_q = self.state.ctm.0.map(|v| (v * 1e5).round() as i64);
-            let key = (st.obj_num, self.surface.width, self.surface.height, ctm_q);
+            let state_hash = inherited_form_state_hash(&self.state);
+            let key = (st.obj_num, self.surface.width, self.surface.height, ctm_q, state_hash);
             if let Some(stamp) = self.cache.page_forms.get(&key).cloned() {
                 blit_compact_stamp(&mut self.surface, &stamp);
                 return;
@@ -5194,7 +5230,34 @@ impl<'a> Interpreter<'a> {
 
         let pixels = (w as u64).saturating_mul(h as u64);
         if pixels > MAX_IMAGE_PIXELS {
-            // Giant image (e.g. `gigapixel` 46,341 × 46,341 = 6 GB): streaming Inflate + exact box-filter downsampling!
+            // Giant image (> 64 MP):
+            // 1) Direct `/DCTDecode` JPEG -> exact DC-only 1/8× box-downscaling (~15 ms, ~4 MB RAM)!
+            // 2) Direct `/FlateDecode` -> streaming Inflate + exact box-filter downsampling (axis-aligned & rotated)!
+            let direct_filter = dict_get(&st.dict, b"Filter")
+                .and_then(|o| self.doc.resolve(o).ok())
+                .and_then(|o| match o {
+                    PdfObj::Name(n) => Some(n),
+                    PdfObj::Array(a) if a.len() == 1 => a[0].as_name().map(|s| s.to_vec()),
+                    _ => None,
+                });
+            if matches!(direct_filter.as_deref(), Some(b"DCTDecode" | b"DCT")) {
+                let payload = self.doc.stream_decrypted_bytes(st);
+                if let Ok((dw, dh, _nf, data)) =
+                    crate::filter::jpeg::decode_jpeg_downscaled_8x(&payload)
+                {
+                    self.blit_image(&st.dict, &data, dw, dh, resources);
+                    return;
+                }
+                // Fallback for progressive giant JPEGs within safe memory cap
+                if pixels <= 150_000_000 {
+                    if let Ok(decoded) =
+                        crate::filter::jpeg::decode_jpeg(&payload, 512 * 1024 * 1024)
+                    {
+                        self.blit_image(&st.dict, &decoded, w as usize, h as usize, resources);
+                    }
+                }
+                return;
+            }
             self.draw_giant_flate_image(st, w as usize, h as usize, resources);
             return;
         }
@@ -5230,7 +5293,12 @@ impl<'a> Interpreter<'a> {
             None => ColorSpace::DeviceRGB,
         };
         let ncomp = cs.num_components();
-        if ncomp != 3 && ncomp != 1 {
+        let is_rotated = self.state.ctm.0[1].abs() > 1e-6 || self.state.ctm.0[2].abs() > 1e-6;
+        if is_rotated {
+            if ncomp != 1 && ncomp != 3 && ncomp != 4 {
+                return;
+            }
+        } else if ncomp != 3 && ncomp != 1 {
             return;
         }
 
@@ -5287,8 +5355,19 @@ impl<'a> Interpreter<'a> {
             return;
         }
 
-        // Only handle axis-aligned image placement via exact separable box filter
+        // Non-axis-aligned (rotated/sheared) giant Flate image: stream-downsample in source space to
+        // a compact box-filtered image (<= 1536 px max side, ~5 MB RAM) and blit via general affine `blit_image`!
         if self.state.ctm.0[1].abs() > 1e-6 || self.state.ctm.0[2].abs() > 1e-6 {
+            self.draw_giant_flate_image_general(
+                st,
+                iw,
+                ih,
+                ncomp,
+                is_png_pred,
+                is_tiff_pred,
+                pred_bpp,
+                resources,
+            );
             return;
         }
 
@@ -5920,6 +5999,252 @@ impl<'a> Interpreter<'a> {
                     .composite_pixel(srow + px, rgb, cov, opacity, mode, smask_ref.as_deref());
             }
         }
+    }
+
+    /// Streaming box-filter downsampler for rotated/sheared giant Flate images (> 64 MP).
+    /// Reduces `(iw, ih)` -> `(tw, th)` (max side `<= 1536`, peak RAM ~7 MB) in a single
+    /// streaming Inflate pass, then delegates to general affine `blit_image`!
+    #[allow(clippy::too_many_arguments)]
+    fn draw_giant_flate_image_general(
+        &mut self,
+        st: &PdfStream,
+        iw: usize,
+        ih: usize,
+        ncomp: usize,
+        is_png_pred: bool,
+        is_tiff_pred: bool,
+        pred_bpp: usize,
+        resources: &PdfObj,
+    ) {
+        let max_target = self.surface.width.max(self.surface.height).clamp(512, 1536);
+        let scale_f = (max_target as f64 / iw.max(ih) as f64).min(1.0);
+        let tw = ((iw as f64 * scale_f).round() as usize).clamp(1, iw);
+        let th = ((ih as f64 * scale_f).round() as usize).clamp(1, ih);
+
+        // Precompute exact source column interval `[x0, x1)` for each target column `tx`
+        let mut x_bounds = Vec::with_capacity(tw + 1);
+        for tx in 0..=tw {
+            x_bounds.push((tx as u64 * iw as u64 / tw as u64) as usize);
+        }
+
+        let row_bytes = iw * ncomp;
+        let in_row_bytes = if is_png_pred { row_bytes + 1 } else { row_bytes };
+        let mut row_buf = Vec::with_capacity(in_row_bytes);
+        let mut prev_decoded = if is_png_pred { vec![0u8; row_bytes] } else { Vec::new() };
+        let mut cur_decoded = if is_png_pred || is_tiff_pred { vec![0u8; row_bytes] } else { Vec::new() };
+
+        let mut out = vec![0u8; tw * th * ncomp];
+        let mut row_acc = vec![[0u64; 4]; tw];
+        let mut cur_ty = 0usize;
+        let mut cur_ty_rows = 0u64;
+        let mut next_ty_row = ((cur_ty + 1) as u64 * ih as u64 / th as u64) as usize;
+        let mut cur_row = 0usize;
+
+        #[inline]
+        fn unpredict_png(src: &[u8], prev: &[u8], dst: &mut [u8], bpp: usize) {
+            let filter = src[0];
+            let payload = &src[1..];
+            let n = dst.len();
+            match filter {
+                0 => dst.copy_from_slice(payload),
+                1 => {
+                    for i in 0..bpp.min(n) {
+                        dst[i] = payload[i];
+                    }
+                    for i in bpp..n {
+                        dst[i] = payload[i].wrapping_add(dst[i - bpp]);
+                    }
+                }
+                2 => {
+                    for i in 0..n {
+                        dst[i] = payload[i].wrapping_add(prev[i]);
+                    }
+                }
+                3 => {
+                    for i in 0..n {
+                        let a = if i >= bpp { dst[i - bpp] as u16 } else { 0 };
+                        let b = prev[i] as u16;
+                        dst[i] = payload[i].wrapping_add(((a + b) >> 1) as u8);
+                    }
+                }
+                4 => {
+                    for i in 0..n {
+                        let a = if i >= bpp { dst[i - bpp] as i32 } else { 0 };
+                        let b = prev[i] as i32;
+                        let c = if i >= bpp { prev[i - bpp] as i32 } else { 0 };
+                        let p = a + b - c;
+                        let pa = (p - a).abs();
+                        let pb = (p - b).abs();
+                        let pc = (p - c).abs();
+                        let pr = if pa <= pb && pa <= pc {
+                            a as u8
+                        } else if pb <= pc {
+                            b as u8
+                        } else {
+                            c as u8
+                        };
+                        dst[i] = payload[i].wrapping_add(pr);
+                    }
+                }
+                _ => dst.copy_from_slice(payload),
+            }
+        }
+
+        #[inline]
+        fn unpredict_tiff(src: &[u8], dst: &mut [u8], bpp: usize) {
+            let n = dst.len();
+            for i in 0..bpp.min(n) {
+                dst[i] = src[i];
+            }
+            for i in bpp..n {
+                dst[i] = src[i].wrapping_add(dst[i - bpp]);
+            }
+        }
+
+        let flush_ty = |ty: usize,
+                        rows_in_bin: u64,
+                        row_acc: &mut [[u64; 4]],
+                        out: &mut [u8]| {
+            if ty >= th || rows_in_bin == 0 {
+                return;
+            }
+            let base = ty * tw * ncomp;
+            for tx in 0..tw {
+                let cols_in_bin = (x_bounds[tx + 1] - x_bounds[tx]).max(1) as u64;
+                let denom = rows_in_bin * cols_in_bin;
+                let half = denom >> 1;
+                let a = &mut row_acc[tx];
+                for c in 0..ncomp {
+                    out[base + tx * ncomp + c] = ((a[c] + half) / denom).min(255) as u8;
+                    a[c] = 0;
+                }
+            }
+        };
+
+        let process_row = |src_row: &[u8],
+                               cur_row: &mut usize,
+                               cur_ty: &mut usize,
+                               cur_ty_rows: &mut u64,
+                               next_ty_row: &mut usize,
+                               row_acc: &mut [[u64; 4]],
+                               out: &mut [u8]| {
+            while *cur_ty < th && *cur_row >= *next_ty_row {
+                flush_ty(*cur_ty, *cur_ty_rows, row_acc, out);
+                *cur_ty += 1;
+                *cur_ty_rows = 0;
+                *next_ty_row = ((*cur_ty + 1) as u64 * ih as u64 / th as u64) as usize;
+            }
+            if *cur_ty < th {
+                if ncomp == 3 {
+                    for tx in 0..tw {
+                        let x0 = x_bounds[tx];
+                        let x1 = x_bounds[tx + 1];
+                        let mut sr = 0u64;
+                        let mut sg = 0u64;
+                        let mut sb = 0u64;
+                        let mut p = x0 * 3;
+                        let end = x1 * 3;
+                        while p < end {
+                            sr += src_row[p] as u64;
+                            sg += src_row[p + 1] as u64;
+                            sb += src_row[p + 2] as u64;
+                            p += 3;
+                        }
+                        row_acc[tx][0] += sr;
+                        row_acc[tx][1] += sg;
+                        row_acc[tx][2] += sb;
+                    }
+                } else if ncomp == 1 {
+                    for tx in 0..tw {
+                        let x0 = x_bounds[tx];
+                        let x1 = x_bounds[tx + 1];
+                        let mut s0 = 0u64;
+                        for &b in &src_row[x0..x1] {
+                            s0 += b as u64;
+                        }
+                        row_acc[tx][0] += s0;
+                    }
+                } else {
+                    for tx in 0..tw {
+                        let x0 = x_bounds[tx];
+                        let x1 = x_bounds[tx + 1];
+                        let mut p = x0 * ncomp;
+                        let end = x1 * ncomp;
+                        while p < end {
+                            for c in 0..ncomp {
+                                row_acc[tx][c] += src_row[p + c] as u64;
+                            }
+                            p += ncomp;
+                        }
+                    }
+                }
+                *cur_ty_rows += 1;
+            }
+            *cur_row += 1;
+        };
+
+        let raw = self.doc.stream_decrypted_bytes(st);
+        let _ = crate::filter::flate::inflate_zlib_streaming(&raw, |chunk| {
+            let mut off = 0usize;
+            if !row_buf.is_empty() && cur_row < ih {
+                let need = in_row_bytes - row_buf.len();
+                let take = need.min(chunk.len());
+                row_buf.extend_from_slice(&chunk[..take]);
+                off += take;
+                if row_buf.len() == in_row_bytes {
+                    let src_row: &[u8] = if is_png_pred {
+                        unpredict_png(&row_buf, &prev_decoded, &mut cur_decoded, pred_bpp);
+                        std::mem::swap(&mut prev_decoded, &mut cur_decoded);
+                        &prev_decoded
+                    } else if is_tiff_pred {
+                        unpredict_tiff(&row_buf, &mut cur_decoded, pred_bpp);
+                        &cur_decoded
+                    } else {
+                        &row_buf
+                    };
+                    process_row(
+                        src_row,
+                        &mut cur_row,
+                        &mut cur_ty,
+                        &mut cur_ty_rows,
+                        &mut next_ty_row,
+                        &mut row_acc,
+                        &mut out,
+                    );
+                    row_buf.clear();
+                }
+            }
+            while off + in_row_bytes <= chunk.len() && cur_row < ih {
+                let raw_r = &chunk[off..off + in_row_bytes];
+                let src_row: &[u8] = if is_png_pred {
+                    unpredict_png(raw_r, &prev_decoded, &mut cur_decoded, pred_bpp);
+                    std::mem::swap(&mut prev_decoded, &mut cur_decoded);
+                    &prev_decoded
+                } else if is_tiff_pred {
+                    unpredict_tiff(raw_r, &mut cur_decoded, pred_bpp);
+                    &cur_decoded
+                } else {
+                    raw_r
+                };
+                process_row(
+                    src_row,
+                    &mut cur_row,
+                    &mut cur_ty,
+                    &mut cur_ty_rows,
+                    &mut next_ty_row,
+                    &mut row_acc,
+                    &mut out,
+                );
+                off += in_row_bytes;
+            }
+            if off < chunk.len() && cur_row < ih {
+                row_buf.extend_from_slice(&chunk[off..]);
+            }
+            Ok(())
+        });
+
+        flush_ty(cur_ty, cur_ty_rows, &mut row_acc, &mut out);
+        self.blit_image(&st.dict, &out, tw, th, resources);
     }
 
     fn draw_inline_image(&mut self, dict: &[(Vec<u8>, PdfObj)], raw: &[u8], resources: &PdfObj) {
@@ -9621,4 +9946,36 @@ impl<'a> Interpreter<'a> {
 
         Some(end)
     }
+}
+
+/// Deterministic FNV-1a hash of the graphics state properties inherited by a Form XObject
+/// (fill/stroke RGB, line width/cap/join/miter, dash array/phase) so Form caches never alias
+/// calls that differ in inherited color or stroke styling (ISO 32000 §8.10).
+fn inherited_form_state_hash(st: &GraphicsState) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    #[inline(always)]
+    fn mix(h: &mut u64, v: u64) {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+    let frgb = st.fill_rgb();
+    let srgb = st.stroke_rgb();
+    for &c in &frgb {
+        mix(&mut h, (c.clamp(0.0, 1.0) * 65535.0).round() as u64);
+    }
+    for &c in &srgb {
+        mix(&mut h, (c.clamp(0.0, 1.0) * 65535.0).round() as u64);
+    }
+    mix(&mut h, st.line_width.to_bits());
+    mix(
+        &mut h,
+        ((st.line_cap as u64) << 8) | (st.line_join as u64),
+    );
+    mix(&mut h, st.miter_limit.to_bits());
+    mix(&mut h, st.dash_phase.to_bits());
+    mix(&mut h, st.dash_array.len() as u64);
+    for &d in st.dash_array.iter().take(16) {
+        mix(&mut h, d.to_bits());
+    }
+    h
 }

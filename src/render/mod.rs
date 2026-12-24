@@ -93,10 +93,10 @@ pub struct CachedGlyphMask {
 #[derive(Default)]
 pub struct RenderCache {
     pub fonts: HashMap<u32, Arc<PdfFont>>,
-    /// Keyed by `(form_obj_num, target_w, target_h)` for isolated transparency group Forms (`fractal`, `infinito`).
-    pub isolated_forms: HashMap<(u32, usize, usize), Arc<CachedFormSurface>>,
-    /// Keyed by `(form_obj_num, page_w, page_h, ctm_q)` for shared page-level Form stamps (`pergamino`).
-    pub page_forms: HashMap<(u32, usize, usize, [i64; 6]), Arc<CompactStamp>>,
+    /// Keyed by `(form_obj_num, target_w, target_h, inherited_state_hash)` for isolated transparency group Forms (`fractal`, `infinito`).
+    pub isolated_forms: HashMap<(u32, usize, usize, u64), Arc<CachedFormSurface>>,
+    /// Keyed by `(form_obj_num, page_w, page_h, ctm_q, inherited_state_hash)` for shared page-level Form stamps (`pergamino`).
+    pub page_forms: HashMap<(u32, usize, usize, [i64; 6], u64), Arc<CompactStamp>>,
     /// Subpixel-quantized glyph alpha mask cache `(font_ptr, key, sx_q, sy_q, sub_x, sub_y)`.
     pub glyph_masks: HashMap<(usize, u32, i32, i32, u8, u8), Arc<CachedGlyphMask>>,
     /// Reusable page pixel buffer (eliminates OS `mmap` page faults across pages in `scroll`!).

@@ -274,8 +274,11 @@ fn lower_range(
                     continue;
                 }
 
-                // Flush live stack before branching so both branches start from identical registers
+                // Flush live stack TOGETHER with `cond` using simultaneous `Stmt::Assign` so flushing
+                // cannot clobber any register referenced inside `cond` (e.g. `exch 0.5 gt {1} {0} ifelse`)!
+                stack.push(cond);
                 flush_stack(stack, max_regs, stmts);
+                let cond = stack.pop()?;
 
                 // Detect `ifelse` vs `if`
                 let else_end = if t >= pc + 2 {

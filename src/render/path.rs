@@ -334,7 +334,7 @@ fn locate_dash_state(pat: &[f64], period: f64, phase: f64) -> (usize, f64, bool)
         rem = 0.0;
     }
     let mut idx = 0usize;
-    while idx + 1 < pat.len() && rem >= pat[idx] {
+    while idx + 1 < pat.len() && (rem > pat[idx] || (rem == pat[idx] && pat[idx] > 0.0)) {
         rem -= pat[idx];
         idx += 1;
     }
@@ -485,6 +485,27 @@ pub fn dash_subpaths_into(
 
             let mut dist = dist_start;
             while dist < dist_end - 1e-12 && used < MAX_DASHES {
+                if is_on && dash_rem <= 1e-12 {
+                    // ISO 32000 §8.4.3.6: zero-length ON dash (e.g. `[0 gap] phase d` with round cap `1 J`)
+                    // emits a degenerate zero-length subpath `[pt, pt]` at `dist`.
+                    if !cur_pts.is_empty() {
+                        push_dash(&cur_pts, false, out, &mut used);
+                        cur_pts.clear();
+                    }
+                    let pt = (p0.0 + ux * dist, p0.1 + uy * dist);
+                    push_dash(&[pt, pt], false, out, &mut used);
+                    idx = (idx + 1) % pat.len();
+                    is_on = (idx % 2) == 0;
+                    dash_rem = pat[idx];
+                    let mut guard = 0;
+                    while !is_on && dash_rem <= 1e-12 && guard < pat.len() {
+                        idx = (idx + 1) % pat.len();
+                        is_on = (idx % 2) == 0;
+                        dash_rem = pat[idx];
+                        guard += 1;
+                    }
+                    continue;
+                }
                 let left = dist_end - dist;
                 let step = left.min(dash_rem);
                 let a = (p0.0 + ux * dist, p0.1 + uy * dist);
@@ -506,13 +527,27 @@ pub fn dash_subpaths_into(
                     is_on = (idx % 2) == 0;
                     dash_rem = pat[idx];
                     let mut guard = 0;
-                    while dash_rem <= 1e-12 && guard < pat.len() {
+                    while !is_on && dash_rem <= 1e-12 && guard < pat.len() {
                         idx = (idx + 1) % pat.len();
                         is_on = (idx % 2) == 0;
                         dash_rem = pat[idx];
                         guard += 1;
                     }
                 }
+            }
+            // Emit trailing zero-length ON dash landing at the exact endpoint of an open subpath
+            if !sp.closed
+                && s + 1 == seg_count
+                && t_end >= 1.0 - 1e-12
+                && is_on
+                && dash_rem <= 1e-12
+                && used < MAX_DASHES
+            {
+                if !cur_pts.is_empty() {
+                    push_dash(&cur_pts, false, out, &mut used);
+                    cur_pts.clear();
+                }
+                push_dash(&[p1, p1], false, out, &mut used);
             }
 
             // Advance exact phase to end of full unclipped segment in O(1)

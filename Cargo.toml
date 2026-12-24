@@ -1,6 +1,6 @@
 [package]
 name = "solstice-pdf"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 authors = ["Carlos Venegas Arrabé <carlos@magnitude.es>"]
 license = "MIT OR Apache-2.0"

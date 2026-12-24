@@ -335,8 +335,9 @@ struct PatternNode {
     matrix_scale: f64,
     /// Layers stored in reverse painter's order (topmost first) for early-exit point queries.
     layers_top_first: Vec<PatternLayer>,
-    /// Exact area-weighted prefiltered RGB color of the unit cell `[bbox[0], bbox[0]+xstep] × [bbox[1], bbox[1]+ystep]`.
-    prefiltered_rgb: [f32; 3],
+    /// Exact area-weighted prefiltered premultiplied RGBA color `[r*a, g*a, b*a, a]`
+    /// of the unit cell `[bbox[0], bbox[0]+xstep] × [bbox[1], bbox[1]+ystep]`.
+    prefiltered_rgba: [f32; 4],
 }
 
 /// Exact horizontal ray-cast point-in-polygon test supporting both NonZero and EvenOdd fill rules.
@@ -375,20 +376,21 @@ fn point_in_subpaths(px: f64, py: f64, subpaths: &[Subpath], rule: FillRule) -> 
 }
 
 /// Rasterize one pattern cell onto a canonical `PREFILTER_CELL_RES × PREFILTER_CELL_RES` grid
-/// using Solstice's analytical scanline rasterizer to compute its exact area-weighted mean RGB color.
-/// Handles arbitrary curves, disks, triangles, strokes, EvenOdd holes, and nested child patterns!
+/// using Solstice's analytical scanline rasterizer to compute its exact area-weighted premultiplied
+/// mean RGBA color `[r*a, g*a, b*a, a]`.
+/// Handles arbitrary curves, disks, triangles, strokes, EvenOdd holes, transparent gaps, and nested child patterns!
 fn compute_prefiltered_cell_color(
     node_idx: usize,
     raw_order: &[RawPatternNode],
     child_map: &HashMap<u32, usize>,
-    resolved_means: &mut [Option<[f32; 3]>],
+    resolved_means: &mut [Option<[f32; 4]>],
     visiting: &mut [bool],
-) -> [f32; 3] {
-    if let Some(rgb) = resolved_means[node_idx] {
-        return rgb;
+) -> [f32; 4] {
+    if let Some(rgba) = resolved_means[node_idx] {
+        return rgba;
     }
     if visiting[node_idx] {
-        return [1.0, 1.0, 1.0];
+        return [0.0, 0.0, 0.0, 0.0];
     }
     visiting[node_idx] = true;
 
@@ -405,21 +407,46 @@ fn compute_prefiltered_cell_color(
     let sx = PREFILTER_CELL_RES as f64 / node.xstep.max(1e-12);
     let sy = PREFILTER_CELL_RES as f64 / node.ystep.max(1e-12);
 
-    // Canonical cell surface initialized to opaque white (matches page backdrop for uncovered cell regions)
-    let mut cell = Surface::new_opaque_white_with_buf(
-        PREFILTER_CELL_RES,
-        PREFILTER_CELL_RES,
-        Vec::new(),
-    );
+    // Canonical cell surface initialized to transparent `[0, 0, 0, 0]` (ISO 32000 §8.7.3: uncovered areas are transparent!)
+    let mut cell = Surface {
+        width: PREFILTER_CELL_RES,
+        height: PREFILTER_CELL_RES,
+        pixels: vec![[0.0, 0.0, 0.0, 0.0]; PREFILTER_CELL_RES * PREFILTER_CELL_RES],
+        rgb8: None,
+        initial_backdrop: None,
+        group_shape: None,
+        group_alpha: None,
+        isolated: true,
+        knockout: false,
+        pending_bg: None,
+        premul: false,
+        dirty_y0: 0,
+        dirty_y1: PREFILTER_CELL_RES,
+    };
 
     let mut scaled_subs: Vec<Subpath> = Vec::new();
     for layer in &node.layers {
-        let rgb = match layer.paint_child_obj {
-            Some(cid_obj) => child_map
-                .get(&cid_obj)
-                .and_then(|&cidx| resolved_means[cidx])
-                .unwrap_or([1.0, 1.0, 1.0]),
-            None => layer.paint_solid,
+        let (rgb, layer_a) = match layer.paint_child_obj {
+            Some(cid_obj) => {
+                let p = child_map
+                    .get(&cid_obj)
+                    .and_then(|&cidx| resolved_means[cidx])
+                    .unwrap_or([0.0, 0.0, 0.0, 0.0]);
+                let a = p[3].clamp(0.0, 1.0);
+                if a <= 1e-6 {
+                    continue;
+                }
+                let inv_a = 1.0 / a;
+                (
+                    [
+                        (p[0] * inv_a).clamp(0.0, 1.0),
+                        (p[1] * inv_a).clamp(0.0, 1.0),
+                        (p[2] * inv_a).clamp(0.0, 1.0),
+                    ],
+                    a,
+                )
+            }
+            None => (layer.paint_solid, 1.0),
         };
 
         match &layer.geom {
@@ -444,7 +471,7 @@ fn compute_prefiltered_cell_color(
                     let row = py * PREFILTER_CELL_RES;
                     for px in ix0..ix1 {
                         let wx = ((px + 1) as f64).min(fx1) - (px as f64).max(fx0);
-                        let cov = (wx * wy) as f32;
+                        let cov = (wx * wy) as f32 * layer_a;
                         if cov > 0.0 {
                             cell.composite_pixel(
                                 row + px,
@@ -483,7 +510,7 @@ fn compute_prefiltered_cell_color(
                         let srow = py * PREFILTER_CELL_RES;
                         let mrow = (py - cov_mask.y0) * bw;
                         for px in cov_mask.x0..cov_mask.x1 {
-                            let cov = cov_mask.cov[mrow + (px - cov_mask.x0)];
+                            let cov = cov_mask.cov[mrow + (px - cov_mask.x0)] * layer_a;
                             if cov > 0.0 {
                                 cell.composite_pixel(
                                     srow + px,
@@ -501,17 +528,20 @@ fn compute_prefiltered_cell_color(
         }
     }
 
-    let mut sum = [0.0f64; 3];
+    let mut sum = [0.0f64; 4];
     for p in &cell.pixels {
-        sum[0] += p[0] as f64;
-        sum[1] += p[1] as f64;
-        sum[2] += p[2] as f64;
+        let a = p[3].clamp(0.0, 1.0) as f64;
+        sum[0] += p[0] as f64 * a;
+        sum[1] += p[1] as f64 * a;
+        sum[2] += p[2] as f64 * a;
+        sum[3] += a;
     }
     let inv_n = 1.0 / (PREFILTER_CELL_RES * PREFILTER_CELL_RES) as f64;
     let avg = [
         (sum[0] * inv_n) as f32,
         (sum[1] * inv_n) as f32,
         (sum[2] * inv_n) as f32,
+        (sum[3] * inv_n) as f32,
     ];
     visiting[node_idx] = false;
     resolved_means[node_idx] = Some(avg);
@@ -519,9 +549,8 @@ fn compute_prefiltered_cell_color(
 }
 
 /// Evaluate a single sample point `(u, v)` in root pattern space by descending the pattern pyramid
-/// iteratively until hitting a solid fill or reaching the subpixel prefiltered mip level.
-/// Also returns `fine = true` if traversal reached sub-4px nested cells (disabling 5-point
-/// adaptive early-exit so fine subpixel geometry is always properly supersampled).
+/// iteratively until hitting a solid fill, transparent gap, or reaching the subpixel prefiltered mip level.
+/// Returns premultiplied `[r*a, g*a, b*a, a]` and `fine = true` if traversal reached sub-4px nested cells.
 #[inline]
 fn eval_pattern_point(
     nodes: &[PatternNode],
@@ -529,7 +558,7 @@ fn eval_pattern_point(
     root_scale: f64,
     mut u: f64,
     mut v: f64,
-) -> ([f32; 3], bool) {
+) -> ([f32; 4], bool) {
     let mut cur_idx = root_idx;
     let mut scale = root_scale;
     let mut fine = false;
@@ -541,7 +570,7 @@ fn eval_pattern_point(
             fine = true;
         }
         if min_cell_px <= 0.25 {
-            return (node.prefiltered_rgb, true);
+            return (node.prefiltered_rgba, true);
         }
 
         // Branchless hardware-accelerated modulo (`FRINTM`) anchored at `bbox[0], bbox[1]`
@@ -551,7 +580,7 @@ fn eval_pattern_point(
         let ly = node.bbox[1] + (ty - ty.floor()) * node.ystep;
 
         if lx > node.bbox[2] || ly > node.bbox[3] {
-            return ([1.0, 1.0, 1.0], fine);
+            return ([0.0, 0.0, 0.0, 0.0], fine);
         }
 
         let mut hit_paint = None;
@@ -563,7 +592,7 @@ fn eval_pattern_point(
         }
 
         match hit_paint {
-            Some(LayerPaint::Solid(rgb)) => return (rgb, fine),
+            Some(LayerPaint::Solid(rgb)) => return ([rgb[0], rgb[1], rgb[2], 1.0], fine),
             Some(LayerPaint::Nested(child_idx)) => {
                 let child = &nodes[child_idx];
                 let (cu, cv) = child.inv_matrix.transform(lx, ly);
@@ -572,11 +601,11 @@ fn eval_pattern_point(
                 scale *= child.matrix_scale;
                 cur_idx = child_idx;
             }
-            None => return ([1.0, 1.0, 1.0], fine),
+            None => return ([0.0, 0.0, 0.0, 0.0], fine),
         }
     }
 
-    (nodes[cur_idx].prefiltered_rgb, true)
+    (nodes[cur_idx].prefiltered_rgba, true)
 }
 
 fn render_pattern_pyramid(
@@ -606,7 +635,7 @@ fn render_pattern_pyramid(
 
     // 2. Compute bottom-up analytical prefiltered cell colors across the DAG
     let n_nodes = raw_nodes.len();
-    let mut means: Vec<Option<[f32; 3]>> = vec![None; n_nodes];
+    let mut means: Vec<Option<[f32; 4]>> = vec![None; n_nodes];
     let mut visiting = vec![false; n_nodes];
     let root_idx = obj_to_idx[&root_obj_num];
     compute_prefiltered_cell_color(root_idx, &raw_nodes, &obj_to_idx, &mut means, &mut visiting);
@@ -640,7 +669,7 @@ fn render_pattern_pyramid(
             inv_matrix: inv_m,
             matrix_scale: mscale,
             layers_top_first,
-            prefiltered_rgb: means[idx].unwrap_or([1.0, 1.0, 1.0]),
+            prefiltered_rgba: means[idx].unwrap_or([0.0, 0.0, 0.0, 0.0]),
         });
     }
 
@@ -824,7 +853,7 @@ fn render_pattern_pyramid(
     let n_threads = crate::pool::available_threads().min(bh.max(1));
     let rows_per = (bh + n_threads - 1) / n_threads;
 
-    let mut colors = vec![[0.0f32; 3]; bw * bh];
+    let mut colors = vec![[0.0f32; 4]; bw * bh];
     let nodes_ref = &nodes;
 
     crate::pool::parallel_chunks_mut(&mut colors, rows_per * bw, |tid, chunk| {
@@ -862,10 +891,11 @@ fn render_pattern_pyramid(
                 let (cm, fm) = eval_pattern_point(nodes_ref, root_idx, root_scale, um, vm);
 
                 let any_fine = f00 || f10 || f01 || f11 || fm;
-                let close = |a: [f32; 3], b: [f32; 3]| {
+                let close = |a: [f32; 4], b: [f32; 4]| {
                     (a[0] - b[0]).abs() < EPS
                         && (a[1] - b[1]).abs() < EPS
                         && (a[2] - b[2]).abs() < EPS
+                        && (a[3] - b[3]).abs() < EPS
                 };
 
                 if !any_fine
@@ -888,7 +918,7 @@ fn render_pattern_pyramid(
                     let dv_y = id * step;
                     let (mut row_u, mut row_v) =
                         root_inv.transform(px as f64 + 0.5 * step, py as f64 + 0.5 * step);
-                    let mut acc = [0.0f32; 3];
+                    let mut acc = [0.0f32; 4];
                     for _ in 0..ss {
                         let mut u = row_u;
                         let mut v = row_v;
@@ -897,6 +927,7 @@ fn render_pattern_pyramid(
                             acc[0] += c[0];
                             acc[1] += c[1];
                             acc[2] += c[2];
+                            acc[3] += c[3];
                             u += du_x;
                             v += dv_x;
                         }
@@ -907,6 +938,7 @@ fn render_pattern_pyramid(
                         acc[0] * inv_ss2,
                         acc[1] * inv_ss2,
                         acc[2] * inv_ss2,
+                        acc[3] * inv_ss2,
                     ];
                 }
             }
@@ -934,14 +966,24 @@ fn render_pattern_pyramid(
                     continue;
                 }
             }
-            interp.surface.composite_pixel(
-                srow + px,
-                colors[mrow + dc],
-                cov,
-                opacity,
-                mode,
-                smask_ref.as_deref(),
-            );
+            let p = colors[mrow + dc];
+            let pa = p[3].clamp(0.0, 1.0);
+            if pa > 1e-6 {
+                let inv_a = 1.0 / pa;
+                let rgb = [
+                    (p[0] * inv_a).clamp(0.0, 1.0),
+                    (p[1] * inv_a).clamp(0.0, 1.0),
+                    (p[2] * inv_a).clamp(0.0, 1.0),
+                ];
+                interp.surface.composite_pixel(
+                    srow + px,
+                    rgb,
+                    cov * pa,
+                    opacity,
+                    mode,
+                    smask_ref.as_deref(),
+                );
+            }
         }
     }
     true
@@ -986,17 +1028,16 @@ fn collect_pattern_dag(
     let bbox = read_pat_bbox(doc, &pat_arc, xstep, ystep);
     let matrix = read_pat_matrix(doc, &pat_arc);
 
+    let pat_res = dict_get(&st.dict, b"Resources")
+        .and_then(|res_raw| doc.resolve(res_raw).ok())
+        .unwrap_or(PdfObj::Null);
     let mut sub_pats: HashMap<Vec<u8>, u32> = HashMap::new();
-    if let Some(res_raw) = dict_get(&st.dict, b"Resources") {
-        if let Ok(res) = doc.resolve(res_raw) {
-            if let Some(pd_raw) = res.dict_get(b"Pattern") {
-                if let Ok(pd) = doc.resolve(pd_raw) {
-                    if let Some(entries) = pd.as_dict() {
-                        for (k, v) in entries {
-                            if let Some((n, _)) = v.as_ref() {
-                                sub_pats.insert(k.clone(), n);
-                            }
-                        }
+    if let Some(pd_raw) = pat_res.dict_get(b"Pattern") {
+        if let Ok(pd) = doc.resolve(pd_raw) {
+            if let Some(entries) = pd.as_dict() {
+                for (k, v) in entries {
+                    if let Some((n, _)) = v.as_ref() {
+                        sub_pats.insert(k.clone(), n);
                     }
                 }
             }
@@ -1007,7 +1048,7 @@ fn collect_pattern_dag(
         return false;
     };
     let cell_tol = (xstep.min(ystep) / 256.0).clamp(1e-4, 0.25);
-    let Some((layers, children)) = parse_pattern_cell(&body, &sub_pats, cell_tol) else {
+    let Some((layers, children)) = parse_pattern_cell(doc, &pat_res, &body, &sub_pats, cell_tol) else {
         return false;
     };
 
@@ -1080,18 +1121,12 @@ fn try_subpath_as_rect(sp: &Subpath) -> Option<[f64; 4]> {
     Some([min_x, min_y, max_x, max_y])
 }
 
-#[inline]
-fn cmyk_to_rgb(c: f64, m: f64, y: f64, k: f64) -> [f32; 3] {
-    [
-        (1.0 - (c + k).min(1.0)).clamp(0.0, 1.0) as f32,
-        (1.0 - (m + k).min(1.0)).clamp(0.0, 1.0) as f32,
-        (1.0 - (y + k).min(1.0)).clamp(0.0, 1.0) as f32,
-    ]
-}
-
 /// Parse an arbitrary PDF PatternType 1 content stream (rects, polygons, cubic Bézier curves `c`/`v`/`y`,
-/// fills, strokes, `cm` transforms, and nested sub-patterns) into general `RawLayer`s.
+/// fills, strokes, `cm` transforms, named ColorSpaces like Separation/Indexed/ICCBased, and nested sub-patterns)
+/// into general `RawLayer`s.
 fn parse_pattern_cell(
+    doc: &Document,
+    pat_res: &PdfObj,
     body: &[u8],
     sub_pats: &HashMap<Vec<u8>, u32>,
     flat_tol: f64,
@@ -1099,6 +1134,8 @@ fn parse_pattern_cell(
     #[derive(Clone)]
     struct CellState {
         ctm: Matrix,
+        fill_cs: ColorSpace,
+        stroke_cs: ColorSpace,
         fill_rgb: [f32; 3],
         stroke_rgb: [f32; 3],
         fill_pat: Option<u32>,
@@ -1111,6 +1148,8 @@ fn parse_pattern_cell(
 
     let mut st = CellState {
         ctm: Matrix::IDENTITY,
+        fill_cs: ColorSpace::DeviceGray,
+        stroke_cs: ColorSpace::DeviceGray,
         fill_rgb: [0.0; 3],
         stroke_rgb: [0.0; 3],
         fill_pat: None,
@@ -1236,6 +1275,7 @@ fn parse_pattern_cell(
                         st.miter_limit = args[0].as_f64().unwrap_or(10.0).max(1.0);
                     }
                     b"rg" if args.len() >= 3 => {
+                        st.fill_cs = ColorSpace::DeviceRGB;
                         st.fill_rgb = [
                             args[0].as_f64()? as f32,
                             args[1].as_f64()? as f32,
@@ -1244,6 +1284,7 @@ fn parse_pattern_cell(
                         st.fill_pat = None;
                     }
                     b"RG" if args.len() >= 3 => {
+                        st.stroke_cs = ColorSpace::DeviceRGB;
                         st.stroke_rgb = [
                             args[0].as_f64()? as f32,
                             args[1].as_f64()? as f32,
@@ -1252,35 +1293,48 @@ fn parse_pattern_cell(
                         st.stroke_pat = None;
                     }
                     b"g" if !args.is_empty() => {
+                        st.fill_cs = ColorSpace::DeviceGray;
                         let v = args[0].as_f64()? as f32;
                         st.fill_rgb = [v, v, v];
                         st.fill_pat = None;
                     }
                     b"G" if !args.is_empty() => {
+                        st.stroke_cs = ColorSpace::DeviceGray;
                         let v = args[0].as_f64()? as f32;
                         st.stroke_rgb = [v, v, v];
                         st.stroke_pat = None;
                     }
                     b"k" if args.len() >= 4 => {
-                        st.fill_rgb = cmyk_to_rgb(
+                        st.fill_cs = ColorSpace::DeviceCMYK;
+                        st.fill_rgb = ColorSpace::DeviceCMYK.to_rgb(&[
                             args[0].as_f64()?,
                             args[1].as_f64()?,
                             args[2].as_f64()?,
                             args[3].as_f64()?,
-                        );
+                        ]);
                         st.fill_pat = None;
                     }
                     b"K" if args.len() >= 4 => {
-                        st.stroke_rgb = cmyk_to_rgb(
+                        st.stroke_cs = ColorSpace::DeviceCMYK;
+                        st.stroke_rgb = ColorSpace::DeviceCMYK.to_rgb(&[
                             args[0].as_f64()?,
                             args[1].as_f64()?,
                             args[2].as_f64()?,
                             args[3].as_f64()?,
-                        );
+                        ]);
                         st.stroke_pat = None;
                     }
-                    b"cs" | b"CS" | b"ri" | b"gs" | b"i" | b"BMC" | b"BDC" | b"EMC" | b"MP"
-                    | b"DP" => {}
+                    b"cs" if !args.is_empty() => {
+                        if let Ok(cs) = ColorSpace::from_obj(doc, &args[0], Some(pat_res)) {
+                            st.fill_cs = cs;
+                        }
+                    }
+                    b"CS" if !args.is_empty() => {
+                        if let Ok(cs) = ColorSpace::from_obj(doc, &args[0], Some(pat_res)) {
+                            st.stroke_cs = cs;
+                        }
+                    }
+                    b"ri" | b"gs" | b"i" | b"BMC" | b"BDC" | b"EMC" | b"MP" | b"DP" => {}
                     b"sc" | b"scn" => {
                         if let Some(name) = args.last().and_then(|o| o.as_name()) {
                             let cid = *sub_pats.get(name)?;
@@ -1288,25 +1342,17 @@ fn parse_pattern_cell(
                             if !children.contains(&cid) {
                                 children.push(cid);
                             }
-                        } else if args.len() >= 4 {
-                            st.fill_rgb = cmyk_to_rgb(
-                                args[0].as_f64()?,
-                                args[1].as_f64()?,
-                                args[2].as_f64()?,
-                                args[3].as_f64()?,
-                            );
-                            st.fill_pat = None;
-                        } else if args.len() >= 3 {
-                            st.fill_rgb = [
-                                args[0].as_f64()? as f32,
-                                args[1].as_f64()? as f32,
-                                args[2].as_f64()? as f32,
-                            ];
-                            st.fill_pat = None;
-                        } else if args.len() == 1 {
-                            let v = args[0].as_f64()? as f32;
-                            st.fill_rgb = [v, v, v];
-                            st.fill_pat = None;
+                        } else if !args.is_empty() {
+                            let mut comps = Vec::with_capacity(args.len());
+                            for a in &args {
+                                if let Some(v) = a.as_f64() {
+                                    comps.push(v);
+                                }
+                            }
+                            if !comps.is_empty() {
+                                st.fill_rgb = st.fill_cs.to_rgb(&comps);
+                                st.fill_pat = None;
+                            }
                         }
                     }
                     b"SC" | b"SCN" => {
@@ -1316,25 +1362,17 @@ fn parse_pattern_cell(
                             if !children.contains(&cid) {
                                 children.push(cid);
                             }
-                        } else if args.len() >= 4 {
-                            st.stroke_rgb = cmyk_to_rgb(
-                                args[0].as_f64()?,
-                                args[1].as_f64()?,
-                                args[2].as_f64()?,
-                                args[3].as_f64()?,
-                            );
-                            st.stroke_pat = None;
-                        } else if args.len() >= 3 {
-                            st.stroke_rgb = [
-                                args[0].as_f64()? as f32,
-                                args[1].as_f64()? as f32,
-                                args[2].as_f64()? as f32,
-                            ];
-                            st.stroke_pat = None;
-                        } else if args.len() == 1 {
-                            let v = args[0].as_f64()? as f32;
-                            st.stroke_rgb = [v, v, v];
-                            st.stroke_pat = None;
+                        } else if !args.is_empty() {
+                            let mut comps = Vec::with_capacity(args.len());
+                            for a in &args {
+                                if let Some(v) = a.as_f64() {
+                                    comps.push(v);
+                                }
+                            }
+                            if !comps.is_empty() {
+                                st.stroke_rgb = st.stroke_cs.to_rgb(&comps);
+                                st.stroke_pat = None;
+                            }
                         }
                     }
                     b"re" if args.len() >= 4 => {
