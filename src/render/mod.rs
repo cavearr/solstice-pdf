@@ -20,7 +20,53 @@ pub struct CachedFormSurface {
     pub width: usize,
     pub height: usize,
     pub bbox: [f64; 4],
-    pub pixels: Vec<[f32; 4]>,
+    /// Premultiplied `[r*a, g*a, b*a, a]` 2×2 box-filtered mipmap pyramid (level 0 = `width × height`).
+    pub mips: Vec<(usize, usize, Vec<[f32; 4]>)>,
+}
+
+impl CachedFormSurface {
+    /// Build a premultiplied 2×2 mipmap pyramid from a straight-alpha `[r, g, b, a]` surface.
+    pub fn from_straight(width: usize, height: usize, bbox: [f64; 4], pixels: Vec<[f32; 4]>) -> Self {
+        let mut level0 = Vec::with_capacity(pixels.len());
+        for p in pixels {
+            let a = p[3].clamp(0.0, 1.0);
+            level0.push([p[0] * a, p[1] * a, p[2] * a, a]);
+        }
+        let mut mips = vec![(width, height, level0)];
+        while let Some(&(pw, ph, _)) = mips.last() {
+            if pw < 2 || ph < 2 || (pw & 1) != 0 || (ph & 1) != 0 {
+                break;
+            }
+            let nw = pw / 2;
+            let nh = ph / 2;
+            let prev = &mips.last().unwrap().2;
+            let mut next = Vec::with_capacity(nw * nh);
+            for y in 0..nh {
+                let r0 = (2 * y) * pw;
+                let r1 = (2 * y + 1) * pw;
+                for x in 0..nw {
+                    let x0 = 2 * x;
+                    let p00 = prev[r0 + x0];
+                    let p10 = prev[r0 + x0 + 1];
+                    let p01 = prev[r1 + x0];
+                    let p11 = prev[r1 + x0 + 1];
+                    next.push([
+                        0.25 * (p00[0] + p10[0] + p01[0] + p11[0]),
+                        0.25 * (p00[1] + p10[1] + p01[1] + p11[1]),
+                        0.25 * (p00[2] + p10[2] + p01[2] + p11[2]),
+                        0.25 * (p00[3] + p10[3] + p01[3] + p11[3]),
+                    ]);
+                }
+            }
+            mips.push((nw, nh, next));
+        }
+        Self {
+            width,
+            height,
+            bbox,
+            mips,
+        }
+    }
 }
 
 /// Compact sparse-row RGBA8 stamp for cross-page Form XObjects (`pergamino` border `cenefa`!).

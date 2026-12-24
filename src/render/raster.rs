@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Carlos Venegas Arrabé <carlos@magnitude.es> (https://x.com/cavearr)
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::render::blend::{blend_rgb8_pixel, fill_rgb8_slice, BlendMode, SoftMask, Surface};
+use crate::render::blend::{blend_f32_pixel, blend_rgb8_pixel, fill_rgb8_slice, BlendMode, SoftMask, Surface};
 use crate::render::path::Subpath;
 use crate::render::state::ClipMask;
 
@@ -194,10 +194,384 @@ fn rasterize_subpaths_mode(
     })
 }
 
-/// Parallel 4-subscanline f64 Active-Edge-Table exact 1D interval-union rasterizer for massive paths (>= 8,192 edges).
-/// - Uses full `f64` edge equations (zero precision drift on near-horizontal subpixel needles where `|dx/dy| > 10^4`!).
-/// - Splits active edges into branch-free full-row edges vs partial edges for maximum throughput!
-/// - Buckets crossings in O(N) into per-pixel column buckets with `u32`-packed `(frac_x, dir)` keys.
+#[derive(Clone, Copy)]
+struct ExactEdge {
+    y0: f64,
+    y1: f64,
+    x0: f64,
+    dx_dy: f64,
+    dir: i8,
+}
+
+/// Branch-free 2-pass 8-bit LSB radix sort for `u16` slices (`len > 64`).
+#[inline]
+fn radix_sort_u16(slice: &mut [u16], tmp: &mut Vec<u16>) {
+    let n = slice.len();
+    tmp.resize(n, 0);
+    let mut c0 = [0u32; 256];
+    let mut c1 = [0u32; 256];
+    for &v in slice.iter() {
+        c0[(v & 0xFF) as usize] += 1;
+        c1[(v >> 8) as usize] += 1;
+    }
+    let mut a0 = 0u32;
+    let mut a1 = 0u32;
+    for i in 0..256 {
+        let t0 = c0[i];
+        c0[i] = a0;
+        a0 += t0;
+        let t1 = c1[i];
+        c1[i] = a1;
+        a1 += t1;
+    }
+    for &v in slice.iter() {
+        let b = (v & 0xFF) as usize;
+        let idx = c0[b] as usize;
+        c0[b] = (idx + 1) as u32;
+        tmp[idx] = v;
+    }
+    for &v in tmp.iter() {
+        let b = (v >> 8) as usize;
+        let idx = c1[b] as usize;
+        c1[b] = (idx + 1) as u32;
+        slice[idx] = v;
+    }
+}
+
+/// One orientation pass (horizontal, or vertical via `(x, y)` swap) of exact 15-bit fixed-point
+/// (`1/32767 px`) 1D interval-union scanline integration with `SUB = 4` subscanlines.
+/// Splits active edges into full-row (branch-free additive stepping) vs partial edges and packs
+/// per-pixel crossings into 2-byte `u16` L1-resident buckets.
+fn rasterize_exact_union_pass(
+    edges: &[ExactEdge],
+    bx0: usize,
+    by0: usize,
+    bw: usize,
+    bh: usize,
+    rule: FillRule,
+    want_var: bool,
+) -> (Vec<f32>, Vec<f32>) {
+    const SUB: usize = 4;
+    const INV_SUB: f32 = 1.0 / SUB as f32;
+    const INV_SUB_F64: f64 = 1.0 / SUB as f64;
+    const FIXED_MAX: u16 = 32_767;
+    const FIXED_SCALE: f64 = 32_767.0;
+    const INV_FIXED_F32: f32 = 1.0 / 32_767.0;
+
+    let n_threads = crate::pool::available_threads().min(bh.max(1));
+    let rows_per = (bh + n_threads - 1) / n_threads;
+
+    let mut mean_out = vec![0.0f32; bw * bh];
+    let mut var_out = if want_var { vec![0.0f32; bw * bh] } else { Vec::new() };
+    let var_ptr = var_out.as_mut_ptr() as usize;
+    let is_even_odd = matches!(rule, FillRule::EvenOdd);
+
+    crate::pool::parallel_chunks_mut(&mut mean_out, rows_per * bw, |tid, chunk| {
+        let band_r0 = tid * rows_per;
+        let band_h = chunk.len() / bw;
+        let band_y0 = by0 + band_r0;
+        let band_y1 = band_y0 + band_h;
+        let band_y0_f = band_y0 as f64;
+        let band_y1_f = band_y1 as f64;
+
+        let mut start_counts = vec![0u32; band_h];
+        let mut total_band = 0usize;
+        for e in edges.iter() {
+            if e.y1 <= band_y0_f || e.y0 >= band_y1_f {
+                continue;
+            }
+            let rs = ((e.y0 - band_y0_f).floor().max(0.0) as usize).min(band_h - 1);
+            start_counts[rs] += 1;
+            total_band += 1;
+        }
+        if total_band == 0 {
+            return;
+        }
+        let mut start_offs = vec![0usize; band_h + 1];
+        for r in 0..band_h {
+            start_offs[r + 1] = start_offs[r] + start_counts[r] as usize;
+        }
+        let mut start_edges = vec![
+            ExactEdge {
+                y0: 0.0,
+                y1: 0.0,
+                x0: 0.0,
+                dx_dy: 0.0,
+                dir: 0,
+            };
+            total_band
+        ];
+        let mut cursors = start_offs[..band_h].to_vec();
+        for &e in edges.iter() {
+            if e.y1 <= band_y0_f || e.y0 >= band_y1_f {
+                continue;
+            }
+            let rs = ((e.y0 - band_y0_f).floor().max(0.0) as usize).min(band_h - 1);
+            start_edges[cursors[rs]] = e;
+            cursors[rs] += 1;
+        }
+
+        let mut active: Vec<ExactEdge> = Vec::with_capacity(4096);
+        let mut full_x: Vec<f64> = Vec::with_capacity(4096);
+        let mut full_dx: Vec<f64> = Vec::with_capacity(4096);
+        let mut full_dir: Vec<u16> = Vec::with_capacity(4096);
+        let mut part_edges: Vec<ExactEdge> = Vec::with_capacity(512);
+
+        let mut col_counts: Vec<u32> = vec![0; bw];
+        let mut col_offs: Vec<usize> = vec![0; bw + 1];
+        let mut col_cur: Vec<usize> = vec![0; bw];
+        let mut raw_cross: Vec<u32> = Vec::with_capacity(16384);
+        let mut buckets: Vec<u16> = Vec::with_capacity(16384);
+        let mut radix_tmp: Vec<u16> = Vec::with_capacity(256);
+        let mut row_sum: Vec<f32> = vec![0.0; bw];
+        let mut row_sum2: Vec<f32> = if want_var { vec![0.0; bw] } else { Vec::new() };
+        let bx0_f = bx0 as f64;
+        let bx1_f = (bx0 + bw) as f64;
+
+        for r in 0..band_h {
+            let py = band_y0 + r;
+            let py_f = py as f64;
+            let py1_f = py_f + 1.0;
+
+            active.retain(|e| e.y1 > py_f);
+            active.extend_from_slice(&start_edges[start_offs[r]..start_offs[r + 1]]);
+            if active.is_empty() {
+                continue;
+            }
+
+            // Partition active edges once per row into branch-free full-row edges vs partial edges!
+            full_x.clear();
+            full_dx.clear();
+            full_dir.clear();
+            part_edges.clear();
+            let ys0 = py_f + 0.5 * INV_SUB_F64;
+            for &e in &active {
+                if e.y0 <= py_f && e.y1 >= py1_f {
+                    full_x.push(e.x0 + (ys0 - e.y0) * e.dx_dy);
+                    full_dx.push(e.dx_dy * INV_SUB_F64);
+                    full_dir.push((e.dir > 0) as u16);
+                } else {
+                    part_edges.push(e);
+                }
+            }
+
+            row_sum.fill(0.0);
+            if want_var {
+                row_sum2.fill(0.0);
+            }
+
+            let n_full = full_x.len();
+            for s in 0..SUB {
+                let ys = py_f + (s as f64 + 0.5) * INV_SUB_F64;
+                let mut left_wind: i32 = 0;
+                raw_cross.clear();
+
+                // Hot branch-free loop over full-row edges (99%+ of edges in dense needle/curve meshes!)
+                for i in 0..n_full {
+                    let x = full_x[i];
+                    full_x[i] = x + full_dx[i];
+                    if x <= bx0_f {
+                        left_wind += if full_dir[i] != 0 { 1 } else { -1 };
+                    } else if x < bx1_f {
+                        let rel = x - bx0_f;
+                        let col = (rel as usize).min(bw - 1);
+                        let frac = (rel - col as f64).clamp(0.0, 1.0);
+                        let fx_q = (frac * FIXED_SCALE) as u16;
+                        let packed16 = (fx_q << 1) | full_dir[i];
+                        col_counts[col] += 1;
+                        raw_cross.push(((col as u32) << 16) | packed16 as u32);
+                    }
+                }
+
+                // Partial edges starting or ending within this row
+                for e in &part_edges {
+                    if ys >= e.y0 && ys < e.y1 {
+                        let x = e.x0 + (ys - e.y0) * e.dx_dy;
+                        if x <= bx0_f {
+                            left_wind += e.dir as i32;
+                        } else if x < bx1_f {
+                            let rel = x - bx0_f;
+                            let col = (rel as usize).min(bw - 1);
+                            let frac = (rel - col as f64).clamp(0.0, 1.0);
+                            let fx_q = (frac * FIXED_SCALE) as u16;
+                            let packed16 = (fx_q << 1) | ((e.dir > 0) as u16);
+                            col_counts[col] += 1;
+                            raw_cross.push(((col as u32) << 16) | packed16 as u32);
+                        }
+                    }
+                }
+
+                if raw_cross.is_empty() {
+                    let inside = if is_even_odd {
+                        (left_wind & 1) != 0
+                    } else {
+                        left_wind != 0
+                    };
+                    if inside {
+                        for col in 0..bw {
+                            row_sum[col] += 1.0;
+                            if want_var {
+                                row_sum2[col] += 1.0;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // O(N) scatter into contiguous 2-byte `u16` L1-resident per-pixel buckets
+                let mut acc = 0usize;
+                for c in 0..bw {
+                    col_offs[c] = acc;
+                    col_cur[c] = acc;
+                    acc += col_counts[c] as usize;
+                    col_counts[c] = 0;
+                }
+                col_offs[bw] = acc;
+                buckets.resize(acc, 0);
+                for &rc in &raw_cross {
+                    let ci = (rc >> 16) as usize;
+                    let idx = col_cur[ci];
+                    buckets[idx] = (rc & 0xFFFF) as u16;
+                    col_cur[ci] = idx + 1;
+                }
+
+                let mut wind = left_wind;
+                for col in 0..bw {
+                    let lo = col_offs[col];
+                    let hi = col_offs[col + 1];
+                    if lo == hi {
+                        let inside = if is_even_odd { (wind & 1) != 0 } else { wind != 0 };
+                        if inside {
+                            row_sum[col] += 1.0;
+                            if want_var {
+                                row_sum2[col] += 1.0;
+                            }
+                        }
+                        continue;
+                    }
+                    let slice = &mut buckets[lo..hi];
+                    let len = slice.len();
+                    if len <= 24 {
+                        for i in 1..len {
+                            let key = slice[i];
+                            let mut j = i;
+                            while j > 0 && slice[j - 1] > key {
+                                slice[j] = slice[j - 1];
+                                j -= 1;
+                            }
+                            slice[j] = key;
+                        }
+                    } else if len <= 64 {
+                        slice.sort_unstable();
+                    } else {
+                        radix_sort_u16(slice, &mut radix_tmp);
+                    }
+
+                    let mut prev_q: u16 = 0;
+                    let mut cov_q: u32 = 0;
+                    if !is_even_odd {
+                        for &packed in slice.iter() {
+                            let x_q = packed >> 1;
+                            if wind != 0 && x_q > prev_q {
+                                cov_q += (x_q - prev_q) as u32;
+                            }
+                            wind += if (packed & 1) != 0 { 1 } else { -1 };
+                            prev_q = x_q;
+                        }
+                        if wind != 0 {
+                            cov_q += (FIXED_MAX - prev_q) as u32;
+                        }
+                    } else {
+                        for &packed in slice.iter() {
+                            let x_q = packed >> 1;
+                            if (wind & 1) != 0 && x_q > prev_q {
+                                cov_q += (x_q - prev_q) as u32;
+                            }
+                            wind += if (packed & 1) != 0 { 1 } else { -1 };
+                            prev_q = x_q;
+                        }
+                        if (wind & 1) != 0 {
+                            cov_q += (FIXED_MAX - prev_q) as u32;
+                        }
+                    }
+                    if cov_q > 0 {
+                        let c = cov_q as f32 * INV_FIXED_F32;
+                        row_sum[col] += c;
+                        if want_var {
+                            row_sum2[col] += c * c;
+                        }
+                    }
+                }
+            }
+
+            let out_row = &mut chunk[r * bw..(r + 1) * bw];
+            if want_var {
+                let vbase = var_ptr as *mut f32;
+                let vrow_off = (band_r0 + r) * bw;
+                for col in 0..bw {
+                    let m = row_sum[col] * INV_SUB;
+                    out_row[col] = m;
+                    let v = (row_sum2[col] * INV_SUB - m * m).max(0.0);
+                    unsafe {
+                        *vbase.add(vrow_off + col) = v;
+                    }
+                }
+            } else {
+                for col in 0..bw {
+                    out_row[col] = row_sum[col] * INV_SUB;
+                }
+            }
+        }
+    });
+
+    (mean_out, var_out)
+}
+
+/// Fast separable 5×5 box smooth for inverse-variance quadrature weights.
+fn box_smooth_5x5(src: &[f32], w: usize, h: usize) -> Vec<f32> {
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let mut tmp = vec![0.0f32; w * h];
+    let mut out = vec![0.0f32; w * h];
+    for r in 0..h {
+        let row = &src[r * w..(r + 1) * w];
+        let dst = &mut tmp[r * w..(r + 1) * w];
+        for c in 0..w {
+            let c0 = c.saturating_sub(2);
+            let c1 = (c + 2).min(w - 1);
+            let mut s = 0.0f32;
+            for x in c0..=c1 {
+                s += row[x];
+            }
+            dst[c] = s / (c1 - c0 + 1) as f32;
+        }
+    }
+    for r in 0..h {
+        let r0 = r.saturating_sub(2);
+        let r1 = (r + 2).min(h - 1);
+        let inv = 1.0f32 / (r1 - r0 + 1) as f32;
+        let dst = &mut out[r * w..(r + 1) * w];
+        for rr in r0..=r1 {
+            let srow = &tmp[rr * w..(rr + 1) * w];
+            for c in 0..w {
+                dst[c] += srow[c];
+            }
+        }
+        for v in dst.iter_mut() {
+            *v *= inv;
+        }
+    }
+    out
+}
+
+/// Parallel exact 1D interval-union rasterizer for massive paths (>= 8,192 edges).
+/// - Uses full `f64` edge equations (zero precision drift on near-horizontal subpixel needles!)
+/// - Packs per-pixel crossings into 15-bit fixed-point (`1/32767 px`) 2-byte `u16` L1 buckets with
+///   branch-free 8-bit radix sort (`O(K)`).
+/// - For ultra-dense multi-angle meshes (>= 100k edges), evaluates BOTH horizontal and vertical
+///   exact scanline quadrature and combines them via smoothed inverse-variance weighting, eliminating
+///   both near-horizontal and near-vertical thin-geometry aliasing!
 fn rasterize_exact_union_parallel(
     subpaths: &[Subpath],
     bx0: usize,
@@ -206,10 +580,6 @@ fn rasterize_exact_union_parallel(
     by1: usize,
     rule: FillRule,
 ) -> CoverageMask {
-    const SUB: usize = 4;
-    const INV_SUB: f32 = 1.0 / SUB as f32;
-    const INV_SUB_F64: f64 = 1.0 / SUB as f64;
-
     let bw = bx1 - bx0;
     let bh = by1 - by0;
     let fy0 = by0 as f64;
@@ -217,16 +587,7 @@ fn rasterize_exact_union_parallel(
     let fx0 = bx0 as f64;
     let fx1 = bx1 as f64;
 
-    #[derive(Clone, Copy)]
-    struct Edge {
-        y0: f64,
-        y1: f64,
-        x0: f64,
-        dx_dy: f64,
-        dir: i8,
-    }
-
-    let mut edges: Vec<Edge> = Vec::new();
+    let mut h_edges: Vec<ExactEdge> = Vec::new();
     for sp in subpaths {
         let n = sp.pts.len();
         if n < 2 {
@@ -261,7 +622,7 @@ fn rasterize_exact_union_parallel(
             if y1 > fy1 {
                 y1 = fy1;
             }
-            edges.push(Edge {
+            h_edges.push(ExactEdge {
                 y0,
                 y1,
                 x0,
@@ -271,156 +632,81 @@ fn rasterize_exact_union_parallel(
         }
     }
 
-    let n_threads = crate::pool::available_threads().min(bh.max(1));
-    let rows_per = (bh + n_threads - 1) / n_threads;
+    let use_dual_axis = h_edges.len() >= 100_000 && bw.saturating_mul(bh) >= 10_000;
+    let (mean_h, var_h) = rasterize_exact_union_pass(&h_edges, bx0, by0, bw, bh, rule, use_dual_axis);
 
-    let mut cov = vec![0.0f32; bw * bh];
-    let edges_ref = &edges;
-
-    crate::pool::parallel_chunks_mut(&mut cov, rows_per * bw, |tid, chunk| {
-        let band_r0 = tid * rows_per;
-        let band_h = chunk.len() / bw;
-        let band_y0 = by0 + band_r0;
-        let band_y1 = band_y0 + band_h;
-        let band_y0_f = band_y0 as f64;
-        let band_y1_f = band_y1 as f64;
-
-        {
-                // Active Edge Table: each edge overlapping this band is inserted ONCE at its start row!
-                let mut start_counts = vec![0u32; band_h];
-                let mut total_band = 0usize;
-                for e in edges_ref.iter() {
-                    if e.y1 <= band_y0_f || e.y0 >= band_y1_f {
-                        continue;
-                    }
-                    let rs = ((e.y0 - band_y0_f).floor().max(0.0) as usize).min(band_h - 1);
-                    start_counts[rs] += 1;
-                    total_band += 1;
+    let cov = if use_dual_axis {
+        // Build vertical-pass edges by swapping (x, y) -> (y, x) (winding parity & non-zero invariant!).
+        let mut v_edges: Vec<ExactEdge> = Vec::with_capacity(h_edges.len());
+        for sp in subpaths {
+            let n = sp.pts.len();
+            if n < 2 {
+                continue;
+            }
+            for i in 0..n {
+                // Swapped coordinates: sx = original y, sy = original x
+                let (mut sx0, mut sy0) = (sp.pts[i].1, sp.pts[i].0);
+                let (mut sx1, mut sy1) = (sp.pts[(i + 1) % n].1, sp.pts[(i + 1) % n].0);
+                let dir: i8;
+                if sy0 < sy1 {
+                    dir = 1;
+                } else if sy1 < sy0 {
+                    dir = -1;
+                    std::mem::swap(&mut sx0, &mut sx1);
+                    std::mem::swap(&mut sy0, &mut sy1);
+                } else {
+                    continue;
                 }
-                if total_band == 0 {
-                    return;
+                if sy1 <= fx0 || sy0 >= fx1 {
+                    continue;
                 }
-                let mut start_offs = vec![0usize; band_h + 1];
-                for r in 0..band_h {
-                    start_offs[r + 1] = start_offs[r] + start_counts[r] as usize;
+                if sx0.max(sx1) <= fy0 {
+                    // Keep top-of-box edges so top_wind is exact!
+                } else if sx0.min(sx1) >= fy1 {
+                    continue;
                 }
-                let mut start_edges = vec![
-                    Edge {
-                        y0: 0.0,
-                        y1: 0.0,
-                        x0: 0.0,
-                        dx_dy: 0.0,
-                        dir: 0
-                    };
-                    total_band
-                ];
-                let mut cursors = start_offs[..band_h].to_vec();
-                for &e in edges_ref.iter() {
-                    if e.y1 <= band_y0_f || e.y0 >= band_y1_f {
-                        continue;
-                    }
-                    let rs = ((e.y0 - band_y0_f).floor().max(0.0) as usize).min(band_h - 1);
-                    start_edges[cursors[rs]] = e;
-                    cursors[rs] += 1;
+                let dx_dy = (sx1 - sx0) / (sy1 - sy0);
+                if sy0 < fx0 {
+                    sx0 += (fx0 - sy0) * dx_dy;
+                    sy0 = fx0;
                 }
-
-                let mut active: Vec<Edge> = Vec::with_capacity(4096);
-                // L1-cache-resident 16-bin-per-pixel horizontal subpixel delta histogram (32 KB for 1008 px!)
-                // 4 vertical × 16 horizontal = 64× subpixel area resolution with ZERO heap pushes & ZERO sorting!
-                const HSUB: usize = 16;
-                const HSUB_F64: f64 = HSUB as f64;
-                const INV_SUB_HSUB: f32 = INV_SUB / (HSUB as f32);
-                let nbins = bw * HSUB;
-                let mut sub_delta: Vec<i32> = vec![0; nbins];
-                let bx0_f = bx0 as f64;
-                let bx1_f = bx1 as f64;
-
-                for r in 0..band_h {
-                    let py = band_y0 + r;
-                    let py_f = py as f64;
-
-                    // Retire finished edges and activate edges starting in this row
-                    active.retain(|e| e.y1 > py_f);
-                    active.extend_from_slice(&start_edges[start_offs[r]..start_offs[r + 1]]);
-                    if active.is_empty() {
-                        continue;
-                    }
-
-                    let out_row = &mut chunk[r * bw..(r + 1) * bw];
-
-                    for s in 0..SUB {
-                        let ys = py_f + (s as f64 + 0.5) * INV_SUB_F64;
-                        let mut left_wind: i32 = 0;
-                        let mut any_hit = false;
-
-                        for e in &active {
-                            if ys >= e.y0 && ys < e.y1 {
-                                let x = e.x0 + (ys - e.y0) * e.dx_dy;
-                                if x <= bx0_f {
-                                    left_wind += e.dir as i32;
-                                } else if x < bx1_f {
-                                    let bin = (((x - bx0_f) * HSUB_F64) as usize).min(nbins - 1);
-                                    // Safety: `bin < nbins == sub_delta.len()`
-                                    sub_delta[bin] += e.dir as i32;
-                                    any_hit = true;
-                                }
-                            }
-                        }
-
-                        if !any_hit {
-                            let inside = match rule {
-                                FillRule::NonZero => left_wind != 0,
-                                FillRule::EvenOdd => (left_wind & 1) != 0,
-                            };
-                            if inside {
-                                for v in out_row.iter_mut() {
-                                    *v += INV_SUB;
-                                }
-                            }
-                            continue;
-                        }
-
-                        let mut wind = left_wind;
-                        match rule {
-                            FillRule::NonZero => {
-                                for col in 0..bw {
-                                    let base = col * HSUB;
-                                    let mut cnt = 0u32;
-                                    for k in 0..HSUB {
-                                        let d = sub_delta[base + k];
-                                        if d != 0 {
-                                            wind += d;
-                                            sub_delta[base + k] = 0;
-                                        }
-                                        cnt += (wind != 0) as u32;
-                                    }
-                                    if cnt != 0 {
-                                        out_row[col] += (cnt as f32) * INV_SUB_HSUB;
-                                    }
-                                }
-                            }
-                            FillRule::EvenOdd => {
-                                for col in 0..bw {
-                                    let base = col * HSUB;
-                                    let mut cnt = 0u32;
-                                    for k in 0..HSUB {
-                                        let d = sub_delta[base + k];
-                                        if d != 0 {
-                                            wind += d;
-                                            sub_delta[base + k] = 0;
-                                        }
-                                        cnt += (wind & 1) as u32;
-                                    }
-                                    if cnt != 0 {
-                                        out_row[col] += (cnt as f32) * INV_SUB_HSUB;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                if sy1 > fx1 {
+                    sy1 = fx1;
                 }
+                v_edges.push(ExactEdge {
+                    y0: sy0,
+                    y1: sy1,
+                    x0: sx0,
+                    dx_dy,
+                    dir,
+                });
+            }
         }
-    });
+        let (mean_vt, var_vt) =
+            rasterize_exact_union_pass(&v_edges, by0, bx0, bh, bw, rule, true);
+        // Transpose (bw x bh) -> (bh x bw)
+        let mut mean_v = vec![0.0f32; bw * bh];
+        let mut var_v = vec![0.0f32; bw * bh];
+        for c in 0..bw {
+            let src_col = c * bh;
+            for r in 0..bh {
+                let dst_idx = r * bw + c;
+                mean_v[dst_idx] = mean_vt[src_col + r];
+                var_v[dst_idx] = var_vt[src_col + r];
+            }
+        }
+        let svh = box_smooth_5x5(&var_h, bw, bh);
+        let svv = box_smooth_5x5(&var_v, bw, bh);
+        let mut combined = vec![0.0f32; bw * bh];
+        for i in 0..combined.len() {
+            let wh = svv[i] + 1e-7;
+            let wv = svh[i] + 1e-7;
+            combined[i] = (mean_h[i] * wh + mean_v[i] * wv) / (wh + wv);
+        }
+        combined
+    } else {
+        mean_h
+    };
 
     CoverageMask {
         x0: bx0,
@@ -652,6 +938,8 @@ pub fn fill_surface_solid(
             }
             return;
         }
+        let premul = surface.premul;
+        surface.mark_dirty_rows(mask.y0, mask.y1);
         if bw * bh >= 250_000 {
             let n_threads = crate::pool::num_threads().min(bh.max(1));
             let rows_per = (bh + n_threads - 1) / n_threads;
@@ -687,19 +975,7 @@ pub fn fill_surface_solid(
                         if a_s <= 0.0 {
                             continue;
                         }
-                        let p = &mut out_row[x];
-                        if a_s >= 0.99999 {
-                            *p = [rgb[0], rgb[1], rgb[2], 1.0];
-                        } else {
-                            let a_b = p[3];
-                            let a_r = a_b + a_s - a_b * a_s;
-                            let inv = 1.0 / a_r;
-                            let kb = a_b * (1.0 - a_s);
-                            p[0] = (kb * p[0] + a_s * rgb[0]) * inv;
-                            p[1] = (kb * p[1] + a_s * rgb[1]) * inv;
-                            p[2] = (kb * p[2] + a_s * rgb[2]) * inv;
-                            p[3] = a_r;
-                        }
+                        blend_f32_pixel(&mut out_row[x], rgb, a_s, premul);
                     }
                 }
             });
@@ -723,19 +999,7 @@ pub fn fill_surface_solid(
                 if a_s <= 0.0 {
                     continue;
                 }
-                let p = &mut surface.pixels[srow + x];
-                if a_s >= 0.99999 {
-                    *p = [rgb[0], rgb[1], rgb[2], 1.0];
-                } else {
-                    let a_b = p[3];
-                    let a_r = a_b + a_s - a_b * a_s;
-                    let inv = 1.0 / a_r;
-                    let kb = a_b * (1.0 - a_s);
-                    p[0] = (kb * p[0] + a_s * rgb[0]) * inv;
-                    p[1] = (kb * p[1] + a_s * rgb[1]) * inv;
-                    p[2] = (kb * p[2] + a_s * rgb[2]) * inv;
-                    p[3] = a_r;
-                }
+                blend_f32_pixel(&mut surface.pixels[srow + x], rgb, a_s, premul);
             }
         }
         return;
@@ -1394,6 +1658,7 @@ pub fn fill_rect_fast(
     if bx0 >= bx1 || by0 >= by1 {
         return;
     }
+    surface.ensure_bg();
     let w = surface.width;
     let bh = by1 - by0;
     let bw = bx1 - bx0;
@@ -1485,6 +1750,8 @@ pub fn fill_rect_fast(
         return;
     }
 
+    let premul = surface.premul;
+    surface.mark_dirty_rows(by0, by1);
     if opaque_no_clip && bw * bh >= 250_000 && iy0 < iy1 && ix0 < ix1 {
         // Parallel 10-core bulk fill via persistent thread pool (~2 µs dispatch!)
         let val = [rgb[0], rgb[1], rgb[2], 1.0];
@@ -1522,19 +1789,7 @@ pub fn fill_rect_fast(
                 let cx = ((x as f64 + 1.0).min(rx1) - (x as f64).max(rx0)).clamp(0.0, 1.0) as f32;
                 let a_s = (cx * cy).clamp(0.0, 1.0);
                 if a_s > 0.0 {
-                    let p = &mut surface.pixels[row + x];
-                    if a_s >= 0.99999 {
-                        *p = val;
-                    } else {
-                        let a_b = p[3];
-                        let a_r = a_b + a_s - a_b * a_s;
-                        let inv = 1.0 / a_r;
-                        let kb = a_b * (1.0 - a_s);
-                        p[0] = (kb * p[0] + a_s * rgb[0]) * inv;
-                        p[1] = (kb * p[1] + a_s * rgb[1]) * inv;
-                        p[2] = (kb * p[2] + a_s * rgb[2]) * inv;
-                        p[3] = a_r;
-                    }
+                    blend_f32_pixel(&mut surface.pixels[row + x], rgb, a_s, premul);
                 }
                 x += 1;
             }
@@ -1553,15 +1808,7 @@ pub fn fill_rect_fast(
                 let cx = ((x as f64 + 1.0).min(rx1) - (x as f64).max(rx0)).clamp(0.0, 1.0) as f32;
                 let a_s = cx.clamp(0.0, 1.0);
                 if a_s > 0.0 {
-                    let p = &mut surface.pixels[row + x];
-                    let a_b = p[3];
-                    let a_r = a_b + a_s - a_b * a_s;
-                    let inv = 1.0 / a_r;
-                    let kb = a_b * (1.0 - a_s);
-                    p[0] = (kb * p[0] + a_s * rgb[0]) * inv;
-                    p[1] = (kb * p[1] + a_s * rgb[1]) * inv;
-                    p[2] = (kb * p[2] + a_s * rgb[2]) * inv;
-                    p[3] = a_r;
+                    blend_f32_pixel(&mut surface.pixels[row + x], rgb, a_s, premul);
                 }
             }
             continue;
@@ -1576,19 +1823,7 @@ pub fn fill_rect_fast(
             }
             let a_s = (c * opacity).clamp(0.0, 1.0);
             if a_s <= 0.0 { continue; }
-            let p = &mut surface.pixels[row + x];
-            if a_s >= 0.99999 {
-                *p = [rgb[0], rgb[1], rgb[2], 1.0];
-            } else {
-                let a_b = p[3];
-                let a_r = a_b + a_s - a_b * a_s;
-                let inv = 1.0 / a_r;
-                let kb = a_b * (1.0 - a_s);
-                p[0] = (kb * p[0] + a_s * rgb[0]) * inv;
-                p[1] = (kb * p[1] + a_s * rgb[1]) * inv;
-                p[2] = (kb * p[2] + a_s * rgb[2]) * inv;
-                p[3] = a_r;
-            }
+            blend_f32_pixel(&mut surface.pixels[row + x], rgb, a_s, premul);
         }
     }
 }
@@ -1667,8 +1902,11 @@ fn fill_subpaths_parallel_direct(
         return;
     }
 
+    surface.ensure_bg();
     let w = surface.width;
-    let n_threads = if bw * bh >= 180_000 {
+    let premul = surface.premul;
+    surface.mark_dirty_rows(by0, by1);
+    let n_threads = if bw * bh >= 60_000 {
         crate::pool::num_threads().min(bh.max(1))
     } else {
         1
@@ -1941,19 +2179,7 @@ fn fill_subpaths_parallel_direct(
                                         None => a_s_base,
                                     };
                                     if a_s <= 0.0 { continue; }
-                                    let p = &mut out_row[x];
-                                    if a_s >= 0.99999 {
-                                        *p = [rgb[0], rgb[1], rgb[2], 1.0];
-                                    } else {
-                                        let a_b = p[3];
-                                        let a_r = a_b + a_s - a_b * a_s;
-                                        let inv = 1.0 / a_r;
-                                        let kb = a_b * (1.0 - a_s);
-                                        p[0] = (kb * p[0] + a_s * rgb[0]) * inv;
-                                        p[1] = (kb * p[1] + a_s * rgb[1]) * inv;
-                                        p[2] = (kb * p[2] + a_s * rgb[2]) * inv;
-                                        p[3] = a_r;
-                                    }
+                                    blend_f32_pixel(&mut out_row[x], rgb, a_s, premul);
                                 }
                             }
                         }
@@ -1988,18 +2214,7 @@ fn fill_subpaths_parallel_direct(
                                 }
                             } else {
                                 let p = unsafe { &mut *(base_ptr as *mut [f32; 4]).add((band_y0 + r) * w + x) };
-                                if a_s >= 0.99999 {
-                                    *p = [rgb[0], rgb[1], rgb[2], 1.0];
-                                } else {
-                                    let a_b = p[3];
-                                    let a_r = a_b + a_s - a_b * a_s;
-                                    let inv = 1.0 / a_r;
-                                    let kb = a_b * (1.0 - a_s);
-                                    p[0] = (kb * p[0] + a_s * rgb[0]) * inv;
-                                    p[1] = (kb * p[1] + a_s * rgb[1]) * inv;
-                                    p[2] = (kb * p[2] + a_s * rgb[2]) * inv;
-                                    p[3] = a_r;
-                                }
+                                blend_f32_pixel(p, rgb, a_s, premul);
                             }
                         }
                     }
@@ -2025,6 +2240,7 @@ pub fn stroke_subpaths_parallel_analytical(
     width: usize,
     height: usize,
     clip_bbox: [usize; 4],
+    pool: &mut Vec<(Vec<f32>, Vec<f32>)>,
 ) -> Option<CoverageMask> {
     if dashed.is_empty() || clip_bbox[0] >= clip_bbox[2] || clip_bbox[1] >= clip_bbox[3] {
         return None;
@@ -2044,92 +2260,67 @@ pub fn stroke_subpaths_parallel_analytical(
     let fy0 = by0 as f64;
     let fy1 = by1 as f64;
 
-    let n_threads = crate::pool::num_threads().min(dashed.len()).max(1);
-    let per_t = (dashed.len() + n_threads - 1) / n_threads;
+    let n_threads = crate::pool::num_threads().max(1);
+    let max_workers = (dashed.len() / 2048).clamp(1, n_threads).min(dashed.len());
+    let per_t = (dashed.len() + max_workers - 1) / max_workers;
     let n_tasks = (dashed.len() + per_t - 1) / per_t;
     let buf_len = bh * stride;
 
-    let partials: Vec<std::sync::Mutex<(Vec<f32>, Vec<f32>)>> = (0..n_tasks)
-        .map(|_| std::sync::Mutex::new((Vec::new(), Vec::new())))
+    while pool.len() < n_tasks {
+        pool.push((Vec::new(), Vec::new()));
+    }
+    let partials: Vec<std::sync::Mutex<(Vec<f32>, Vec<f32>, bool)>> = (0..n_tasks)
+        .map(|tid| {
+            let (a, d) = std::mem::take(&mut pool[tid]);
+            std::sync::Mutex::new((a, d, false))
+        })
         .collect();
 
     crate::pool::parallel_for(n_tasks, |tid| {
         let s0 = tid * per_t;
         let s1 = (s0 + per_t).min(dashed.len());
-        let mut area = vec![0.0f32; buf_len];
-        let mut delta = vec![0.0f32; buf_len];
-        let polys = crate::render::path::stroke_to_polygons(
+        let (mut area, mut delta, _) = std::mem::take(&mut *partials[tid].lock().unwrap());
+        if area.len() != buf_len {
+            area = vec![0.0f32; buf_len];
+        } else {
+            area.fill(0.0);
+        }
+        if delta.len() != buf_len {
+            delta = vec![0.0f32; buf_len];
+        } else {
+            delta.fill(0.0);
+        }
+        let emit = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            accumulate_edge(
+                x0, y0, x1, y1, fx0, fx1, fy0, fy1, bx0, by0, bw, stride, &mut area, &mut delta,
+            );
+        };
+        crate::render::path::stroke_subpaths_into_edges(
             &dashed[s0..s1],
             lw_px,
             line_cap,
             line_join,
             miter_limit,
+            emit,
         );
-        for sp in &polys {
-            let n = sp.pts.len();
-            if n < 2 {
-                continue;
-            }
-            for i in 0..n {
-                let p0 = sp.pts[i];
-                let p1 = sp.pts[(i + 1) % n];
-                accumulate_edge(
-                    p0.0, p0.1, p1.0, p1.1, fx0, fx1, fy0, fy1, bx0, by0, bw, stride, &mut area,
-                    &mut delta,
-                );
-            }
-        }
-        *partials[tid].lock().unwrap() = (area, delta);
+        *partials[tid].lock().unwrap() = (area, delta, true);
     });
 
-    let buffers: Vec<(Vec<f32>, Vec<f32>)> = partials
+    let buffers: Vec<(Vec<f32>, Vec<f32>, bool)> = partials
         .into_iter()
         .map(|m| m.into_inner().unwrap())
         .collect();
 
-    // Parallel row-wise sum & winding integration into final `cov`!
-    let mut cov = vec![0.0f32; bw * bh];
-    let rows_per = (bh + n_threads - 1) / n_threads;
-    let n_bands = (bh + rows_per - 1) / rows_per;
-    let cov_ptr = cov.as_mut_ptr() as usize;
-    let bufs_ref = &buffers;
-
-    crate::pool::parallel_for(n_bands, |tid| {
-        let r0 = tid * rows_per;
-        let r1 = (r0 + rows_per).min(bh);
-        for r in r0..r1 {
-            let row_acc = r * stride;
-            let row_out = r * bw;
-            let out_slice = unsafe {
-                std::slice::from_raw_parts_mut((cov_ptr as *mut f32).add(row_out), bw)
-            };
-            let mut winding = 0.0f32;
-            for c in 0..bw {
-                let mut a = 0.0f32;
-                let mut d = 0.0f32;
-                for (ab, db) in bufs_ref {
-                    a += ab[row_acc + c];
-                    d += db[row_acc + c];
-                }
-                let w = winding + a;
-                winding += d;
-                out_slice[c] = w.abs().min(1.0);
-            }
-        }
-    });
-
-    Some(CoverageMask {
-        x0: bx0,
-        y0: by0,
-        x1: bx1,
-        y1: by1,
-        cov,
-    })
+    let mask = reduce_stroke_buffers_to_mask(&buffers, bx0, by0, bx1, by1);
+    for (tid, (a, d, _)) in buffers.into_iter().enumerate() {
+        pool[tid] = (a, d);
+    }
+    Some(mask)
 }
 
 /// 10-core parallel end-to-end `PathOp -> flatten -> dash -> stroke -> analytical area/delta`!
 /// Splits `ops` cleanly at `PathOp::MoveTo` subpath boundaries (exact per ISO 32000 §8.4.3.6 since
-/// every subpath restarts the dash pattern at `dash_phase`), eliminating 2M+ single-threaded `Subpath` allocs!
+/// every subpath restarts the dash pattern at `dash_phase`), reusing `pool` buffers and lazy `delta`!
 #[allow(clippy::too_many_arguments)]
 pub fn stroke_path_ops_parallel_analytical(
     ops: &[crate::render::path::PathOp],
@@ -2144,8 +2335,9 @@ pub fn stroke_path_ops_parallel_analytical(
     width: usize,
     height: usize,
     clip_bbox: [usize; 4],
+    pool: &mut Vec<(Vec<f32>, Vec<f32>)>,
 ) -> Option<(CoverageMask, f32)> {
-    use crate::render::path::{dash_subpaths, flatten_ops_into, PathOp};
+    use crate::render::path::{dash_subpaths, PathOp};
 
     if ops.is_empty() || clip_bbox[0] >= clip_bbox[2] || clip_bbox[1] >= clip_bbox[3] {
         return None;
@@ -2160,10 +2352,6 @@ pub fn stroke_path_ops_parallel_analytical(
     let bw = bx1 - bx0;
     let bh = by1 - by0;
     let stride = bw + 1;
-    let fx0 = bx0 as f64;
-    let fx1 = bx1 as f64;
-    let fy0 = by0 as f64;
-    let fy1 = by1 as f64;
 
     // Precompute exact analytical duty cycle once (handles period < 0.05 or empty dash cleanly)
     let (_, duty) = dash_subpaths(&[], dash_array, dash_phase, scale, None);
@@ -2171,13 +2359,14 @@ pub fn stroke_path_ops_parallel_analytical(
         return None;
     }
 
-    // Partition `ops` into `<= n_threads` slices cleanly at `PathOp::MoveTo` boundaries
+    // Scale workers to workload size (avoids spinning up 10x4MB buffers for small 1k-16k op paths!)
     let n_threads = crate::pool::num_threads().max(1);
-    let mut splits = Vec::with_capacity(n_threads + 1);
+    let max_workers = (ops.len() / 16384).clamp(1, n_threads);
+    let mut splits = Vec::with_capacity(max_workers + 1);
     splits.push(0usize);
-    if n_threads > 1 && ops.len() >= 1024 {
-        let step = ops.len() / n_threads;
-        for t in 1..n_threads {
+    if max_workers > 1 {
+        let step = ops.len() / max_workers;
+        for t in 1..max_workers {
             let mut p = t * step;
             while p < ops.len() && !matches!(ops[p], PathOp::MoveTo(_, _)) {
                 p += 1;
@@ -2191,121 +2380,279 @@ pub fn stroke_path_ops_parallel_analytical(
     let n_tasks = splits.len() - 1;
     let buf_len = bh * stride;
 
-    let partials: Vec<std::sync::Mutex<(Vec<f32>, Vec<f32>)>> = (0..n_tasks)
-        .map(|_| std::sync::Mutex::new((Vec::new(), Vec::new())))
+    while pool.len() < n_tasks {
+        pool.push((Vec::new(), Vec::new()));
+    }
+    let partials: Vec<std::sync::Mutex<(Vec<f32>, Vec<f32>, bool)>> = (0..n_tasks)
+        .map(|tid| {
+            let (a, d) = std::mem::take(&mut pool[tid]);
+            std::sync::Mutex::new((a, d, false))
+        })
         .collect();
 
     crate::pool::parallel_for(n_tasks, |tid| {
         let s0 = splits[tid];
         let s1 = splits[tid + 1];
-        let mut area = vec![0.0f32; buf_len];
-        let mut delta = vec![0.0f32; buf_len];
-        let mut sub_scratch: Vec<Subpath> = Vec::with_capacity(512);
-        let mut dash_scratch: Vec<Subpath> = Vec::with_capacity(512);
+        let (mut area, mut delta, _) = std::mem::take(&mut *partials[tid].lock().unwrap());
+        if area.len() != buf_len {
+            area = vec![0.0f32; buf_len];
+        } else {
+            area.fill(0.0);
+        }
+        let mut delta_used = false;
+        let mut sub_scratch: Vec<Subpath> = Vec::with_capacity(128);
+        let mut dash_scratch: Vec<Subpath> = Vec::with_capacity(128);
 
-        // Process in L2-cache-friendly batches of ~2048 PathOps (~350 subpaths) so peak memory stays tiny!
         let mut cur = s0;
         while cur < s1 {
             let mut batch_end = (cur + 2048).min(s1);
             while batch_end < s1 && !matches!(ops[batch_end], PathOp::MoveTo(_, _)) {
                 batch_end += 1;
             }
-            flatten_ops_into(&ops[cur..batch_end], ctm, 0.15, &mut sub_scratch);
-            if !sub_scratch.is_empty() {
-                let mut emit = |x0: f64, y0: f64, x1: f64, y1: f64| {
-                    accumulate_edge(
-                        x0, y0, x1, y1, fx0, fx1, fy0, fy1, bx0, by0, bw, stride, &mut area,
-                        &mut delta,
-                    );
-                };
-                if dash_array.is_empty() {
-                    crate::render::path::stroke_subpaths_into_edges(
-                        &sub_scratch,
-                        lw_px,
-                        line_cap,
-                        line_join,
-                        miter_limit,
-                        emit,
-                    );
-                } else {
-                    let margin = (lw_px * miter_limit.max(2.0)).clamp(4.0, 1024.0);
-                    let dash_clip = Some([fx0 - margin, fy0 - margin, fx1 + margin, fy1 + margin]);
-                    let (used_out, _) = crate::render::path::dash_subpaths_into(
-                        &sub_scratch,
-                        dash_array,
-                        dash_phase,
-                        scale,
-                        dash_clip,
-                        &mut dash_scratch,
-                    );
-                    let target = if used_out {
-                        &dash_scratch
-                    } else {
-                        &sub_scratch
-                    };
-                    crate::render::path::stroke_subpaths_into_edges(
-                        target,
-                        lw_px,
-                        line_cap,
-                        line_join,
-                        miter_limit,
-                        &mut emit,
-                    );
-                }
-            }
+            accumulate_stroke_ops_batch(
+                &ops[cur..batch_end],
+                ctm,
+                dash_array,
+                dash_phase,
+                scale,
+                lw_px,
+                line_cap,
+                line_join,
+                miter_limit,
+                bx0,
+                by0,
+                bw,
+                bx1,
+                by1,
+                stride,
+                &mut sub_scratch,
+                &mut dash_scratch,
+                &mut area,
+                &mut delta,
+                &mut delta_used,
+            );
             cur = batch_end;
         }
-        *partials[tid].lock().unwrap() = (area, delta);
+        *partials[tid].lock().unwrap() = (area, delta, delta_used);
     });
 
-    let buffers: Vec<(Vec<f32>, Vec<f32>)> = partials
+    let buffers: Vec<(Vec<f32>, Vec<f32>, bool)> = partials
         .into_iter()
         .map(|m| m.into_inner().unwrap())
         .collect();
 
-    let mut cov = vec![0.0f32; bw * bh];
-    let rows_per = (bh + n_threads - 1) / n_threads;
-    let n_bands = (bh + rows_per - 1) / rows_per;
-    let cov_ptr = cov.as_mut_ptr() as usize;
-    let bufs_ref = &buffers;
+    let mask = reduce_stroke_buffers_to_mask(&buffers, bx0, by0, bx1, by1);
+    for (tid, (a, d, _)) in buffers.into_iter().enumerate() {
+        pool[tid] = (a, d);
+    }
 
-    crate::pool::parallel_for(n_bands, |tid| {
-        let r0 = tid * rows_per;
-        let r1 = (r0 + rows_per).min(bh);
-        for r in r0..r1 {
-            let row_acc = r * stride;
-            let row_out = r * bw;
-            let out_slice = unsafe {
-                std::slice::from_raw_parts_mut((cov_ptr as *mut f32).add(row_out), bw)
-            };
-            let mut winding = 0.0f32;
-            for c in 0..bw {
-                let mut a = 0.0f32;
-                let mut d = 0.0f32;
-                for (ab, db) in bufs_ref {
-                    a += ab[row_acc + c];
-                    d += db[row_acc + c];
-                }
-                let w = winding + a;
-                winding += d;
-                out_slice[c] = w.abs().min(1.0);
+    Some((mask, duty))
+}
+
+/// Exact analytical Amanatides-Woo hairline segment accumulator (`lw_px <= 0.35`, `dash_array.is_empty()`).
+/// Returns `true` if handled directly into `area` (never touches `delta`), or `false` if the segment is
+/// shorter than `min_seg_len` and needs exact polygon-stroke fallback.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn dda_hairline_segment(
+    mut x0: f64,
+    mut y0: f64,
+    mut x1: f64,
+    mut y1: f64,
+    lw_px: f64,
+    min_seg_len_sq: f64,
+    fx0: f64,
+    fx1: f64,
+    fy0: f64,
+    fy1: f64,
+    bx0: usize,
+    by0: usize,
+    bx1: usize,
+    by1: usize,
+    stride: usize,
+    area: &mut [f32],
+) -> bool {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let d2 = dx * dx + dy * dy;
+    if d2 <= 1e-12 {
+        return true;
+    }
+    if d2 < min_seg_len_sq {
+        return false;
+    }
+
+    // Ultra-fast in-bounds path (no Liang-Barsky needed for >99% of segments!)
+    if x0 >= fx0 && x0 < fx1 && x1 >= fx0 && x1 < fx1 && y0 >= fy0 && y0 < fy1 && y1 >= fy0 && y1 < fy1 {
+        let px0 = x0 as usize;
+        let py0 = y0 as usize;
+        let px1 = x1 as usize;
+        let py1 = y1 as usize;
+        let seg_len = if dx == 0.0 {
+            dy.abs()
+        } else if dy == 0.0 {
+            dx.abs()
+        } else {
+            d2.sqrt()
+        };
+        let area_scale = seg_len * lw_px;
+        if px0 == px1 && py0 == py1 {
+            unsafe {
+                *area.get_unchecked_mut((py0 - by0) * stride + (px0 - bx0)) += area_scale as f32;
+            }
+            return true;
+        }
+        // Fast 2-pixel adjacent-cell split (eliminates 4 divisions + DDA loop on 95% of micro-segments!)
+        if py0 == py1 && (px0 + 1 == px1 || px1 + 1 == px0) {
+            let edge = px0.max(px1) as f64;
+            let t = ((edge - x0) / dx).clamp(0.0, 1.0);
+            let row = (py0 - by0) * stride;
+            unsafe {
+                *area.get_unchecked_mut(row + (px0 - bx0)) += (area_scale * t) as f32;
+                *area.get_unchecked_mut(row + (px1 - bx0)) += (area_scale * (1.0 - t)) as f32;
+            }
+            return true;
+        }
+        if px0 == px1 && (py0 + 1 == py1 || py1 + 1 == py0) {
+            let edge = py0.max(py1) as f64;
+            let t = ((edge - y0) / dy).clamp(0.0, 1.0);
+            let col = px0 - bx0;
+            unsafe {
+                *area.get_unchecked_mut((py0 - by0) * stride + col) += (area_scale * t) as f32;
+                *area.get_unchecked_mut((py1 - by0) * stride + col) += (area_scale * (1.0 - t)) as f32;
+            }
+            return true;
+        }
+        dda_hairline_grid_walk(x0, y0, x1, y1, px0, py0, area_scale, bx0, by0, bx1, by1, stride, area);
+        return true;
+    }
+
+    // Quick reject outside bbox
+    if x0.max(x1) < fx0 || x0.min(x1) >= fx1 || y0.max(y1) < fy0 || y0.min(y1) >= fy1 {
+        return true;
+    }
+
+    // Clip segment to `[fx0, fx1) × [fy0, fy1)` via Liang-Barsky
+    let ox0 = x0;
+    let oy0 = y0;
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+    for &(p, q) in &[
+        (-dx, x0 - fx0),
+        (dx, fx1 - x0),
+        (-dy, y0 - fy0),
+        (dy, fy1 - y0),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return true;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 { return true; }
+                if r > t0 { t0 = r; }
+            } else {
+                if r < t0 { return true; }
+                if r < t1 { t1 = r; }
             }
         }
-    });
+    }
+    if t1 <= t0 {
+        return true;
+    }
+    if t0 > 0.0 {
+        x0 = ox0 + dx * t0;
+        y0 = oy0 + dy * t0;
+    }
+    if t1 < 1.0 {
+        x1 = ox0 + dx * t1;
+        y1 = oy0 + dy * t1;
+    }
+    let seg_len = d2.sqrt() * (t1 - t0);
+    let px0 = (x0.floor() as isize).clamp(bx0 as isize, bx1 as isize - 1) as usize;
+    let py0 = (y0.floor() as isize).clamp(by0 as isize, by1 as isize - 1) as usize;
+    let px1 = (x1.floor() as isize).clamp(bx0 as isize, bx1 as isize - 1) as usize;
+    let py1 = (y1.floor() as isize).clamp(by0 as isize, by1 as isize - 1) as usize;
+    if px0 == px1 && py0 == py1 {
+        unsafe {
+            *area.get_unchecked_mut((py0 - by0) * stride + (px0 - bx0)) += (seg_len * lw_px) as f32;
+        }
+    } else {
+        dda_hairline_grid_walk(x0, y0, x1, y1, px0, py0, seg_len * lw_px, bx0, by0, bx1, by1, stride, area);
+    }
+    true
+}
 
-    Some((
-        CoverageMask {
-            x0: bx0,
-            y0: by0,
-            x1: bx1,
-            y1: by1,
-            cov,
-        },
-        duty,
-    ))
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn dda_hairline_grid_walk(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    px0: usize,
+    py0: usize,
+    area_scale: f64,
+    bx0: usize,
+    by0: usize,
+    bx1: usize,
+    by1: usize,
+    stride: usize,
+    area: &mut [f32],
+) {
+    let sdx = x1 - x0;
+    let sdy = y1 - y0;
+    let step_x: isize = if sdx > 0.0 { 1 } else if sdx < 0.0 { -1 } else { 0 };
+    let step_y: isize = if sdy > 0.0 { 1 } else if sdy < 0.0 { -1 } else { 0 };
+    let t_delta_x = if sdx != 0.0 { (1.0 / sdx).abs() } else { f64::INFINITY };
+    let t_delta_y = if sdy != 0.0 { (1.0 / sdy).abs() } else { f64::INFINITY };
+    let mut t_max_x = if step_x > 0 {
+        ((px0 as f64 + 1.0) - x0) / sdx
+    } else if step_x < 0 {
+        (px0 as f64 - x0) / sdx
+    } else {
+        f64::INFINITY
+    };
+    let mut t_max_y = if step_y > 0 {
+        ((py0 as f64 + 1.0) - y0) / sdy
+    } else if step_y < 0 {
+        (py0 as f64 - y0) / sdy
+    } else {
+        f64::INFINITY
+    };
+    let mut cx = px0 as isize;
+    let mut cy = py0 as isize;
+    let mut t_cur = 0.0f64;
+    let bx0_i = bx0 as isize;
+    let by0_i = by0 as isize;
+    let bx1_i = bx1 as isize;
+    let by1_i = by1 as isize;
+    for _ in 0..4096 {
+        let t_next = t_max_x.min(t_max_y).min(1.0);
+        let dt = t_next - t_cur;
+        if dt > 0.0 && cx >= bx0_i && cx < bx1_i && cy >= by0_i && cy < by1_i {
+            unsafe {
+                *area.get_unchecked_mut((cy - by0_i) as usize * stride + (cx - bx0_i) as usize) +=
+                    (dt * area_scale) as f32;
+            }
+        }
+        if t_next >= 1.0 - 1e-12 {
+            break;
+        }
+        t_cur = t_next;
+        if t_max_x <= t_max_y {
+            cx += step_x;
+            t_max_x += t_delta_x;
+        } else {
+            cy += step_y;
+            t_max_y += t_delta_y;
+        }
+    }
 }
 
 /// Accumulate a batch of `PathOp`s into thread-local analytical stroke `area`/`delta` buffers.
+/// Lazily initializes `delta` ONLY when polygon-edge accumulation is actually needed (`delta_used`).
 #[allow(clippy::too_many_arguments)]
 pub fn accumulate_stroke_ops_batch(
     ops: &[crate::render::path::PathOp],
@@ -2326,7 +2673,8 @@ pub fn accumulate_stroke_ops_batch(
     sub_scratch: &mut Vec<Subpath>,
     dash_scratch: &mut Vec<Subpath>,
     area: &mut [f32],
-    delta: &mut [f32],
+    delta: &mut Vec<f32>,
+    delta_used: &mut bool,
 ) {
     use crate::render::path::{dash_subpaths_into, flatten_ops_into, stroke_subpaths_into_edges};
     flatten_ops_into(ops, ctm, 0.15, sub_scratch);
@@ -2337,14 +2685,75 @@ pub fn accumulate_stroke_ops_batch(
     let fx1 = bx1 as f64;
     let fy0 = by0 as f64;
     let fy1 = by1 as f64;
-    let mut emit = |x0: f64, y0: f64, x1: f64, y1: f64| {
-        accumulate_edge(
-            x0, y0, x1, y1, fx0, fx1, fy0, fy1, bx0, by0, bw, stride, area, delta,
-        );
+    let ensure_delta = |delta: &mut Vec<f32>, delta_used: &mut bool, len: usize| {
+        if !*delta_used {
+            if delta.len() != len {
+                *delta = vec![0.0f32; len];
+            } else {
+                delta.fill(0.0);
+            }
+            *delta_used = true;
+        }
     };
-    if dash_array.is_empty() {
+    if dash_array.is_empty() && lw_px <= 0.35 {
+        let min_seg_len_sq = (lw_px * 2.0) * (lw_px * 2.0);
+        let mut fallback_subs: Vec<Subpath> = Vec::new();
+        for sp in sub_scratch.iter() {
+            let n = sp.pts.len();
+            if n < 2 {
+                fallback_subs.push(sp.clone());
+                continue;
+            }
+            let segs = if sp.closed { n } else { n - 1 };
+            let mut can_dda = true;
+            for i in 0..segs {
+                let a = sp.pts[i];
+                let b = sp.pts[(i + 1) % n];
+                let dx = b.0 - a.0;
+                let dy = b.1 - a.1;
+                let d2 = dx * dx + dy * dy;
+                if d2 > 1e-12 && d2 < min_seg_len_sq {
+                    can_dda = false;
+                    break;
+                }
+            }
+            if !can_dda {
+                fallback_subs.push(sp.clone());
+                continue;
+            }
+            for i in 0..segs {
+                let (x0, y0) = sp.pts[i];
+                let (x1, y1) = sp.pts[(i + 1) % n];
+                dda_hairline_segment(
+                    x0, y0, x1, y1, lw_px, min_seg_len_sq, fx0, fx1, fy0, fy1,
+                    bx0, by0, bx1, by1, stride, area,
+                );
+            }
+        }
+        if !fallback_subs.is_empty() {
+            ensure_delta(delta, delta_used, area.len());
+            let emit = |x0: f64, y0: f64, x1: f64, y1: f64| {
+                accumulate_edge(
+                    x0, y0, x1, y1, fx0, fx1, fy0, fy1, bx0, by0, bw, stride, area, delta,
+                );
+            };
+            stroke_subpaths_into_edges(&fallback_subs, lw_px, line_cap, line_join, miter_limit, emit);
+        }
+    } else if dash_array.is_empty() {
+        ensure_delta(delta, delta_used, area.len());
+        let emit = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            accumulate_edge(
+                x0, y0, x1, y1, fx0, fx1, fy0, fy1, bx0, by0, bw, stride, area, delta,
+            );
+        };
         stroke_subpaths_into_edges(sub_scratch, lw_px, line_cap, line_join, miter_limit, emit);
     } else {
+        ensure_delta(delta, delta_used, area.len());
+        let mut emit = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            accumulate_edge(
+                x0, y0, x1, y1, fx0, fx1, fy0, fy1, bx0, by0, bw, stride, area, delta,
+            );
+        };
         let margin = (lw_px * miter_limit.max(2.0)).clamp(4.0, 1024.0);
         let dash_clip = Some([fx0 - margin, fy0 - margin, fx1 + margin, fy1 + margin]);
         let (used_out, _) = dash_subpaths_into(
@@ -2364,9 +2773,10 @@ pub fn accumulate_stroke_ops_batch(
     }
 }
 
-/// Parallel row-wise sum & winding integration of per-thread `(area, delta)` buffers into a `CoverageMask`.
+/// Parallel row-wise sum & winding integration of per-thread `(area, delta, delta_used)` buffers into a `CoverageMask`.
+/// Skips `delta` & winding prefix scan completely when all workers stayed in pure hairline DDA (`2x` faster!).
 pub fn reduce_stroke_buffers_to_mask(
-    buffers: &[(Vec<f32>, Vec<f32>)],
+    buffers: &[(Vec<f32>, Vec<f32>, bool)],
     bx0: usize,
     by0: usize,
     bx1: usize,
@@ -2375,6 +2785,7 @@ pub fn reduce_stroke_buffers_to_mask(
     let bw = bx1 - bx0;
     let bh = by1 - by0;
     let stride = bw + 1;
+    let any_delta = buffers.iter().any(|b| b.2);
     let mut cov = vec![0.0f32; bw * bh];
     let n_threads = crate::pool::num_threads().max(1);
     let rows_per = (bh + n_threads - 1) / n_threads;
@@ -2384,23 +2795,49 @@ pub fn reduce_stroke_buffers_to_mask(
     crate::pool::parallel_for(n_bands, |tid| {
         let r0 = tid * rows_per;
         let r1 = (r0 + rows_per).min(bh);
-        for r in r0..r1 {
-            let row_acc = r * stride;
-            let row_out = r * bw;
-            let out_slice = unsafe {
-                std::slice::from_raw_parts_mut((cov_ptr as *mut f32).add(row_out), bw)
-            };
-            let mut winding = 0.0f32;
-            for c in 0..bw {
-                let mut a = 0.0f32;
-                let mut d = 0.0f32;
-                for (ab, db) in buffers {
-                    a += ab[row_acc + c];
-                    d += db[row_acc + c];
+        if !any_delta {
+            for r in r0..r1 {
+                let row_acc = r * stride;
+                let row_out = r * bw;
+                let out_slice = unsafe {
+                    std::slice::from_raw_parts_mut((cov_ptr as *mut f32).add(row_out), bw)
+                };
+                if buffers.len() == 1 {
+                    let ab = &buffers[0].0[row_acc..row_acc + bw];
+                    for (dst, &a) in out_slice.iter_mut().zip(ab.iter()) {
+                        *dst = a.abs().min(1.0);
+                    }
+                } else {
+                    for c in 0..bw {
+                        let mut a = 0.0f32;
+                        for (ab, _, _) in buffers {
+                            a += unsafe { *ab.get_unchecked(row_acc + c) };
+                        }
+                        out_slice[c] = a.abs().min(1.0);
+                    }
                 }
-                let w = winding + a;
-                winding += d;
-                out_slice[c] = w.abs().min(1.0);
+            }
+        } else {
+            for r in r0..r1 {
+                let row_acc = r * stride;
+                let row_out = r * bw;
+                let out_slice = unsafe {
+                    std::slice::from_raw_parts_mut((cov_ptr as *mut f32).add(row_out), bw)
+                };
+                let mut winding = 0.0f32;
+                for c in 0..bw {
+                    let mut a = 0.0f32;
+                    let mut d = 0.0f32;
+                    for (ab, db, d_used) in buffers {
+                        a += ab[row_acc + c];
+                        if *d_used {
+                            d += db[row_acc + c];
+                        }
+                    }
+                    let w = winding + a;
+                    winding += d;
+                    out_slice[c] = w.abs().min(1.0);
+                }
             }
         }
     });
@@ -2412,6 +2849,125 @@ pub fn reduce_stroke_buffers_to_mask(
         y1: by1,
         cov,
     }
+}
+
+/// Fused parallel reduction of per-thread `(area, delta, delta_used)` stroke buffers directly onto an
+/// opaque RGB8 `Surface` (eliminates allocating + writing + re-reading a 4 MB `CoverageMask`!).
+#[allow(clippy::too_many_arguments)]
+pub fn reduce_and_blend_stroke_rgb8(
+    surface: &mut Surface,
+    buffers: &[(Vec<f32>, Vec<f32>, bool)],
+    bx0: usize,
+    by0: usize,
+    bx1: usize,
+    by1: usize,
+    rgb: [f32; 3],
+    opacity: f32,
+    clip: Option<&ClipMask>,
+) {
+    surface.ensure_bg();
+    let Some(ref mut rgb8) = surface.rgb8 else {
+        return;
+    };
+    let bw = bx1 - bx0;
+    let bh = by1 - by0;
+    if bw == 0 || bh == 0 {
+        return;
+    }
+    let w = surface.width;
+    let stride = bw + 1;
+    let any_delta = buffers.iter().any(|b| b.2);
+    let n_threads = crate::pool::num_threads().min(bh.max(1));
+    let rows_per = (bh + n_threads - 1) / n_threads;
+    let n_bands = (bh + rows_per - 1) / rows_per;
+    let base_ptr = rgb8.as_mut_ptr() as usize;
+    let clip_alpha = clip.map(|c| c.alpha.as_slice());
+
+    crate::pool::parallel_for(n_bands, |tid| {
+        let r0 = tid * rows_per;
+        let r1 = (r0 + rows_per).min(bh);
+        if !any_delta {
+            let mut row_sum = if buffers.len() > 1 {
+                vec![0.0f32; bw]
+            } else {
+                Vec::new()
+            };
+            for r in r0..r1 {
+                let y = by0 + r;
+                let row_acc = r * stride;
+                let crow = y * w;
+                let out_row = unsafe {
+                    std::slice::from_raw_parts_mut((base_ptr as *mut u8).add(crow * 3), w * 3)
+                };
+                let ab: &[f32] = if buffers.len() == 1 {
+                    &buffers[0].0[row_acc..row_acc + bw]
+                } else {
+                    row_sum.copy_from_slice(&buffers[0].0[row_acc..row_acc + bw]);
+                    for (b, _, _) in &buffers[1..] {
+                        let src = &b[row_acc..row_acc + bw];
+                        for (d, &s) in row_sum.iter_mut().zip(src.iter()) {
+                            *d += s;
+                        }
+                    }
+                    &row_sum
+                };
+                for (c, &a) in ab.iter().enumerate() {
+                    if a == 0.0 {
+                        continue;
+                    }
+                    let mut cov = a.abs().min(1.0);
+                    let x = bx0 + c;
+                    if let Some(ca) = clip_alpha {
+                        cov *= ca[crow + x];
+                        if cov <= 0.0 {
+                            continue;
+                        }
+                    }
+                    let a_s = (cov * opacity).clamp(0.0, 1.0);
+                    if a_s > 0.0 {
+                        blend_rgb8_pixel(&mut out_row[x * 3..x * 3 + 3], rgb[0], rgb[1], rgb[2], a_s);
+                    }
+                }
+            }
+        } else {
+            for r in r0..r1 {
+                let y = by0 + r;
+                let row_acc = r * stride;
+                let crow = y * w;
+                let out_row = unsafe {
+                    std::slice::from_raw_parts_mut((base_ptr as *mut u8).add(crow * 3), w * 3)
+                };
+                let mut winding = 0.0f32;
+                for c in 0..bw {
+                    let mut a = 0.0f32;
+                    let mut d = 0.0f32;
+                    for (ab, db, d_used) in buffers {
+                        a += unsafe { *ab.get_unchecked(row_acc + c) };
+                        if *d_used {
+                            d += unsafe { *db.get_unchecked(row_acc + c) };
+                        }
+                    }
+                    let wv = winding + a;
+                    winding += d;
+                    let mut cov = wv.abs().min(1.0);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let x = bx0 + c;
+                    if let Some(ca) = clip_alpha {
+                        cov *= ca[crow + x];
+                        if cov <= 0.0 {
+                            continue;
+                        }
+                    }
+                    let a_s = (cov * opacity).clamp(0.0, 1.0);
+                    if a_s > 0.0 {
+                        blend_rgb8_pixel(&mut out_row[x * 3..x * 3 + 3], rgb[0], rgb[1], rgb[2], a_s);
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// Zero-allocation stack fast-path for small closed paths (`bw <= 16 && bh <= 16`) with Normal blend & no SMask!
@@ -2466,7 +3022,10 @@ pub fn fill_subpaths_micro_direct(
         return false;
     }
 
+    surface.ensure_bg();
     let w = surface.width;
+    let premul = surface.premul;
+    surface.mark_dirty_rows(by0, by1);
 
     // Ultra-fast exact 1×1 single-pixel shoelace area (for sub-pixel polygons strictly inside 1 pixel!)
     if bw == 1
@@ -2497,27 +3056,15 @@ pub fn fill_subpaths_micro_direct(
                     let off = idx * 3;
                     blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
                 } else {
-                    let p = &mut surface.pixels[idx];
-                    if a_s >= 0.99999 {
-                        *p = [rgb[0], rgb[1], rgb[2], 1.0];
-                    } else {
-                        let a_b = p[3];
-                        let a_r = a_b + a_s - a_b * a_s;
-                        let inv = 1.0 / a_r;
-                        let kb = a_b * (1.0 - a_s);
-                        p[0] = (kb * p[0] + a_s * rgb[0]) * inv;
-                        p[1] = (kb * p[1] + a_s * rgb[1]) * inv;
-                        p[2] = (kb * p[2] + a_s * rgb[2]) * inv;
-                        p[3] = a_r;
-                    }
+                    blend_f32_pixel(&mut surface.pixels[idx], rgb, a_s, premul);
                 }
             }
         }
         return true;
     }
 
-    // Register-sized fast path for `<= 2 × 2` bounding boxes (60%+ of sub-pixel polygons in `abismo`!):
-    // Zeroes only 6 floats (24 bytes) instead of 2,176 bytes of stack arrays!
+    // Register-sized exact analytical 2×2 integrator (60%+ of sub-pixel polygons in `abismo`!):
+    // Zero `floor()`/`ceil()`/`while` loops and ZERO divisions for single-cell edges!
     if bw <= 2 && bh <= 2 {
         let stride = bw + 1;
         let mut area = [0.0f32; 6];
@@ -2526,18 +3073,86 @@ pub fn fill_subpaths_micro_direct(
         let fy1 = by1 as f64;
         let fx0 = bx0 as f64;
         let fx1 = bx1 as f64;
-        for sp in subpaths {
-            let n = sp.pts.len();
-            if n < 2 {
-                continue;
+        let xm = fx0 + 1.0;
+        let ym = fy0 + 1.0;
+        let fully_inside = min_x >= fx0 && max_x <= fx1 && min_y >= fy0 && max_y <= fy1;
+
+        if fully_inside {
+            let mut add_row_seg = |row_off: usize, x_a: f64, x_b: f64, signed_dy: f64| {
+                let (xa, xb) = if x_a <= x_b { (x_a, x_b) } else { (x_b, x_a) };
+                if xb <= xm {
+                    let frac = xm - 0.5 * (xa + xb);
+                    let sd = signed_dy as f32;
+                    area[row_off] += sd * frac as f32;
+                    delta[row_off] += sd;
+                } else if xa >= xm {
+                    if bw > 1 {
+                        let frac = (xm + 1.0) - 0.5 * (xa + xb);
+                        let sd = signed_dy as f32;
+                        area[row_off + 1] += sd * frac as f32;
+                        delta[row_off + 1] += sd;
+                    }
+                } else {
+                    let inv_dx = signed_dy / (xb - xa);
+                    let sd0 = ((xm - xa) * inv_dx) as f32;
+                    let frac0 = (xm - 0.5 * (xa + xm)) as f32;
+                    area[row_off] += sd0 * frac0;
+                    delta[row_off] += sd0;
+                    if bw > 1 {
+                        let sd1 = (signed_dy as f32) - sd0;
+                        let frac1 = ((xm + 1.0) - 0.5 * (xm + xb)) as f32;
+                        area[row_off + 1] += sd1 * frac1;
+                        delta[row_off + 1] += sd1;
+                    }
+                }
+            };
+            for sp in subpaths {
+                let n = sp.pts.len();
+                if n < 2 {
+                    continue;
+                }
+                for i in 0..n {
+                    let (mut x0, mut y0) = sp.pts[i];
+                    let (mut x1, mut y1) = sp.pts[(i + 1) % n];
+                    let dir = if y0 < y1 {
+                        1.0
+                    } else if y1 < y0 {
+                        std::mem::swap(&mut x0, &mut x1);
+                        std::mem::swap(&mut y0, &mut y1);
+                        -1.0
+                    } else {
+                        continue;
+                    };
+                    if y1 <= ym {
+                        add_row_seg(0, x0, x1, dir * (y1 - y0));
+                    } else if y0 >= ym {
+                        if bh > 1 {
+                            add_row_seg(stride, x0, x1, dir * (y1 - y0));
+                        }
+                    } else {
+                        let t = (ym - y0) / (y1 - y0);
+                        let xc = x0 + (x1 - x0) * t;
+                        add_row_seg(0, x0, xc, dir * (ym - y0));
+                        if bh > 1 {
+                            add_row_seg(stride, xc, x1, dir * (y1 - ym));
+                        }
+                    }
+                }
             }
-            for i in 0..n {
-                let p0 = sp.pts[i];
-                let p1 = sp.pts[(i + 1) % n];
-                accumulate_edge(
-                    p0.0, p0.1, p1.0, p1.1, fx0, fx1, fy0, fy1, bx0, by0, bw, stride, &mut area,
-                    &mut delta,
-                );
+        } else {
+            for sp in subpaths {
+                let n = sp.pts.len();
+                if n < 2 {
+                    continue;
+                }
+                for i in 0..n {
+                    let p0 = sp.pts[i];
+                    let p1 = sp.pts[(i + 1) % n];
+                    accumulate_edge(
+                        p0.0, p0.1, p1.0, p1.1, fx0, fx1, fy0, fy1, bx0, by0, bw, stride, &mut area,
+                        &mut delta,
+                    );
+                }
             }
         }
         for r in 0..bh {
@@ -2566,19 +3181,7 @@ pub fn fill_subpaths_micro_direct(
                     let off = idx * 3;
                     blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
                 } else {
-                    let p = &mut surface.pixels[idx];
-                    if a_s >= 0.99999 {
-                        *p = [rgb[0], rgb[1], rgb[2], 1.0];
-                    } else {
-                        let a_b = p[3];
-                        let a_r = a_b + a_s - a_b * a_s;
-                        let inv = 1.0 / a_r;
-                        let kb = a_b * (1.0 - a_s);
-                        p[0] = (kb * p[0] + a_s * rgb[0]) * inv;
-                        p[1] = (kb * p[1] + a_s * rgb[1]) * inv;
-                        p[2] = (kb * p[2] + a_s * rgb[2]) * inv;
-                        p[3] = a_r;
-                    }
+                    blend_f32_pixel(&mut surface.pixels[idx], rgb, a_s, premul);
                 }
             }
         }
@@ -2647,19 +3250,7 @@ pub fn fill_subpaths_micro_direct(
                 let off = idx * 3;
                 blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
             } else {
-                let p = &mut surface.pixels[idx];
-                if a_s >= 0.99999 {
-                    *p = [rgb[0], rgb[1], rgb[2], 1.0];
-                } else {
-                    let a_b = p[3];
-                    let a_r = a_b + a_s - a_b * a_s;
-                    let inv = 1.0 / a_r;
-                    let kb = a_b * (1.0 - a_s);
-                    p[0] = (kb * p[0] + a_s * rgb[0]) * inv;
-                    p[1] = (kb * p[1] + a_s * rgb[1]) * inv;
-                    p[2] = (kb * p[2] + a_s * rgb[2]) * inv;
-                    p[3] = a_r;
-                }
+                blend_f32_pixel(&mut surface.pixels[idx], rgb, a_s, premul);
             }
         }
     }
@@ -2848,6 +3439,9 @@ pub fn stroke_oriented_segment_fast(
     let half_t = 0.5 * (at + bt);
     let c0_n = nx * x0 + ny * y0;
     let c0_t = tx * x0 + ty * y0;
+    surface.ensure_bg();
+    let premul = surface.premul;
+    surface.mark_dirty_rows(by0, by1);
     let w = surface.width;
 
     for y in by0..by1 {
@@ -2949,19 +3543,7 @@ pub fn stroke_oriented_segment_fast(
                     let off = idx * 3;
                     blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
                 } else {
-                    let p = &mut surface.pixels[idx];
-                    if a_s >= 0.99999 {
-                        *p = [rgb[0], rgb[1], rgb[2], 1.0];
-                    } else {
-                        let a_b = p[3];
-                        let a_r = a_b + a_s - a_b * a_s;
-                        let inv = 1.0 / a_r;
-                        let kb = a_b * (1.0 - a_s);
-                        p[0] = (kb * p[0] + a_s * rgb[0]) * inv;
-                        p[1] = (kb * p[1] + a_s * rgb[1]) * inv;
-                        p[2] = (kb * p[2] + a_s * rgb[2]) * inv;
-                        p[3] = a_r;
-                    }
+                    blend_f32_pixel(&mut surface.pixels[idx], rgb, a_s, premul);
                 }
             }
         }

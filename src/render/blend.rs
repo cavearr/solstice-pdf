@@ -220,6 +220,34 @@ pub struct Surface {
     pub knockout: bool,
     /// Deferred uniform background fill (avoids double-writing when page starts with a full-page rect!).
     pub pending_bg: Option<[f32; 4]>,
+    /// When `true`, `pixels` stores premultiplied `[r*a, g*a, b*a, a]` (zero floating-point divisions!).
+    pub premul: bool,
+    /// Inclusive-exclusive range of rows `[dirty_y0..dirty_y1)` touched in `pixels` (for fast dirty-band clear & composite!).
+    pub dirty_y0: usize,
+    pub dirty_y1: usize,
+}
+
+/// Fast Porter-Duff SrcOver pixel blend onto `[f32; 4]` (zero divisions when `premul == true`!).
+#[inline(always)]
+pub fn blend_f32_pixel(p: &mut [f32; 4], rgb: [f32; 3], a_s: f32, premul: bool) {
+    if a_s >= 0.99999 {
+        *p = [rgb[0], rgb[1], rgb[2], 1.0];
+    } else if premul {
+        let k = 1.0 - a_s;
+        p[0] = p[0] * k + rgb[0] * a_s;
+        p[1] = p[1] * k + rgb[1] * a_s;
+        p[2] = p[2] * k + rgb[2] * a_s;
+        p[3] = p[3] * k + a_s;
+    } else {
+        let a_b = p[3];
+        let a_r = a_b + a_s - a_b * a_s;
+        let inv = 1.0 / a_r;
+        let kb = a_b * (1.0 - a_s);
+        p[0] = (kb * p[0] + a_s * rgb[0]) * inv;
+        p[1] = (kb * p[1] + a_s * rgb[1]) * inv;
+        p[2] = (kb * p[2] + a_s * rgb[2]) * inv;
+        p[3] = a_r;
+    }
 }
 
 /// Fast fill of a packed RGB8 byte slice with `[r, g, b]` using a 24-byte tiled pattern (or `fill` if gray).
@@ -270,10 +298,15 @@ impl Surface {
     }
 
     /// Reuse an existing RGB8 page buffer across consecutive pages (zero `mmap`/page-fault overhead!).
+    /// Defers the white fill via `pending_bg` so full-page background rects skip double-filling 34 MB
+    /// and `ensure_bg()` fills in parallel across all CPU cores!
     pub fn new_opaque_white_rgb8_reused(width: usize, height: usize, mut rgb8: Vec<u8>) -> Self {
         let byte_len = width.saturating_mul(height).saturating_mul(3);
         rgb8.clear();
-        rgb8.resize(byte_len, 255);
+        rgb8.reserve(byte_len);
+        unsafe {
+            rgb8.set_len(byte_len);
+        }
         Self {
             width,
             height,
@@ -284,7 +317,20 @@ impl Surface {
             group_alpha: None,
             isolated: true,
             knockout: false,
-            pending_bg: None,
+            pending_bg: Some([1.0, 1.0, 1.0, 1.0]),
+            premul: false,
+            dirty_y0: 0,
+            dirty_y1: height,
+        }
+    }
+
+    #[inline(always)]
+    pub fn mark_dirty_rows(&mut self, y0: usize, y1: usize) {
+        if y0 < self.dirty_y0 {
+            self.dirty_y0 = y0;
+        }
+        if y1 > self.dirty_y1 {
+            self.dirty_y1 = y1;
         }
     }
 
@@ -303,6 +349,9 @@ impl Surface {
             isolated: true,
             knockout: false,
             pending_bg: None,
+            premul: false,
+            dirty_y0: 0,
+            dirty_y1: height,
         }
     }
 
@@ -466,6 +515,9 @@ impl Surface {
             isolated,
             knockout,
             pending_bg: None,
+            premul: false,
+            dirty_y0: 0,
+            dirty_y1: parent.height,
         }
     }
 
@@ -561,6 +613,14 @@ impl Surface {
         }
 
         // Standard (non-knockout) PDF compositing
+        if self.premul && mode == BlendMode::Normal {
+            let y = idx / self.width;
+            self.mark_dirty_rows(y, y + 1);
+            blend_f32_pixel(&mut self.pixels[idx], src_rgb, a_s, true);
+            return;
+        }
+        self.dirty_y0 = 0;
+        self.dirty_y1 = self.height;
         let dst = self.pixels[idx];
         let a_b = dst[3];
         let a_r = a_b + a_s - a_b * a_s;

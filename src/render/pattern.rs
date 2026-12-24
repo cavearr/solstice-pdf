@@ -176,6 +176,9 @@ pub fn paint_pattern(
                 isolated: true,
                 knockout: false,
                 pending_bg: None,
+                premul: false,
+                dirty_y0: 0,
+                dirty_y1: h,
             };
 
             let saved_surf = std::mem::replace(&mut interp.surface, tmp_surf);

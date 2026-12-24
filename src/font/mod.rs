@@ -60,6 +60,8 @@ pub struct PdfFont {
     pub cid_to_gid: Option<Vec<u16>>,
     /// Encoding map for simple fonts: byte code -> glyph name.
     pub code_to_name: [Option<String>; 256],
+    /// True when the PDF font dictionary explicitly specified `/Encoding`.
+    pub has_pdf_encoding: bool,
     /// PDF /Widths (simple font): `first_char`, `widths` in 1/1000 em.
     pub first_char: usize,
     pub widths: Vec<f64>,
@@ -73,8 +75,12 @@ pub struct PdfFont {
     pub cid_w2: HashMap<u32, (f64, f64, f64)>, // (w1y, vx, vy)
     /// Lock-free O(1) glyph cache for 1-byte non-Type3 fonts.
     simple_cache: Box<[OnceLock<CachedGlyph>; 256]>,
-    /// Cached glyphs for Type0/CID fonts keyed by CID.
+    /// Lock-free O(1) glyph cache for Type0/CID fonts with CID < 512 (zero RwLock/Arc contention across threads!).
+    cid_fast_cache: Box<[OnceLock<CachedGlyph>; 512]>,
+    /// Overflow cache for Type0/CID fonts with CID >= 512.
     cid_cache: RwLock<HashMap<u32, Arc<CachedGlyph>>>,
+    /// Flat 4 KB L1D-resident subpixel metrics `(area_1000, adv_x, cx_g, cy_g)` for 1-byte simple fonts!
+    subpixel_metrics: OnceLock<Box<[(f32, f32, f32, f32); 256]>>,
 }
 
 #[derive(Clone)]
@@ -186,6 +192,7 @@ impl PdfFont {
             is_system_fallback,
             cid_to_gid: None,
             code_to_name,
+            has_pdf_encoding: fd.dict_get(b"Encoding").is_some(),
             first_char,
             widths,
             has_explicit_missing_w,
@@ -194,7 +201,9 @@ impl PdfFont {
             dw2: (880.0, -1000.0),
             cid_w2: HashMap::new(),
             simple_cache: Box::new(std::array::from_fn(|_| OnceLock::new())),
+            cid_fast_cache: Box::new(std::array::from_fn(|_| OnceLock::new())),
             cid_cache: RwLock::new(HashMap::new()),
+            subpixel_metrics: OnceLock::new(),
         })
     }
 
@@ -311,6 +320,7 @@ impl PdfFont {
             is_system_fallback,
             cid_to_gid,
             code_to_name: std::array::from_fn(|_| None),
+            has_pdf_encoding: false,
             first_char: 0,
             widths: Vec::new(),
             has_explicit_missing_w: false,
@@ -319,7 +329,9 @@ impl PdfFont {
             dw2,
             cid_w2,
             simple_cache: Box::new(std::array::from_fn(|_| OnceLock::new())),
+            cid_fast_cache: Box::new(std::array::from_fn(|_| OnceLock::new())),
             cid_cache: RwLock::new(HashMap::new()),
+            subpixel_metrics: OnceLock::new(),
         })
     }
 
@@ -389,6 +401,7 @@ impl PdfFont {
             is_system_fallback: false,
             cid_to_gid: None,
             code_to_name,
+            has_pdf_encoding: fd.dict_get(b"Encoding").is_some(),
             first_char,
             widths,
             has_explicit_missing_w: false,
@@ -397,13 +410,31 @@ impl PdfFont {
             dw2: (880.0, -1000.0),
             cid_w2: HashMap::new(),
             simple_cache: Box::new(std::array::from_fn(|_| OnceLock::new())),
+            cid_fast_cache: Box::new(std::array::from_fn(|_| OnceLock::new())),
             cid_cache: RwLock::new(HashMap::new()),
+            subpixel_metrics: OnceLock::new(),
         })
     }
 
     #[inline]
     pub fn is_type3(&self) -> bool {
         matches!(self.program, FontProgram::Type3 { .. })
+    }
+
+    /// Flat 4 KB L1D-resident `(area_1000, adv_x, cx_g, cy_g)` table for subpixel 1-byte text runs!
+    /// Eliminates per-character `OnceLock` loads and struct dereferences on 10M+ subpixel glyphs.
+    #[inline]
+    pub fn simple_subpixel_metrics(&self) -> &[(f32, f32, f32, f32); 256] {
+        self.subpixel_metrics.get_or_init(|| {
+            let mut arr = Box::new([(0.0f32, 0.0f32, 0.0f32, 0.0f32); 256]);
+            for code in 0..=255u8 {
+                let cg = self.get_simple_cached(code);
+                let cx = (0.5 * (cg.bbox[0] + cg.bbox[2]) + cg.origin_offset.0) as f32;
+                let cy = (0.5 * (cg.bbox[1] + cg.bbox[3]) + cg.origin_offset.1) as f32;
+                arr[code as usize] = (cg.area_1000 as f32, cg.advance.0 as f32, cx, cy);
+            }
+            arr
+        })
     }
 
     /// Lock-free O(1) cached glyph lookup for simple 1-byte non-Type3 fonts!
@@ -463,16 +494,32 @@ impl PdfFont {
                     (path, adv)
                 }
                 FontProgram::Cff(cff) => {
-                    let gid = gname
-                        .and_then(|n| {
-                            cff.name_to_gid.get(n).copied().or_else(|| {
-                                // Map `uni0020` -> `space`, etc. when CFF uses standard glyph names
-                                glyph_name_to_unicode(n)
-                                    .and_then(unicode_to_std_glyph_name)
-                                    .and_then(|sn| cff.name_to_gid.get(sn).copied())
+                    let gid = if !self.has_pdf_encoding {
+                        cff.encoding
+                            .as_ref()
+                            .and_then(|enc| enc[code as usize])
+                            .or_else(|| {
+                                gname.and_then(|n| {
+                                    cff.name_to_gid.get(n).copied().or_else(|| {
+                                        glyph_name_to_unicode(n)
+                                            .and_then(unicode_to_std_glyph_name)
+                                            .and_then(|sn| cff.name_to_gid.get(sn).copied())
+                                    })
+                                })
                             })
-                        })
-                        .unwrap_or(0);
+                            .unwrap_or(0)
+                    } else {
+                        gname
+                            .and_then(|n| {
+                                cff.name_to_gid.get(n).copied().or_else(|| {
+                                    // Map `uni0020` -> `space`, etc. when CFF uses standard glyph names
+                                    glyph_name_to_unicode(n)
+                                        .and_then(unicode_to_std_glyph_name)
+                                        .and_then(|sn| cff.name_to_gid.get(sn).copied())
+                                })
+                            })
+                            .unwrap_or(0)
+                    };
                     let (path, w) = cff.glyph_outline_1000(gid);
                     (path, pdf_w.unwrap_or(if gid == 0 { 500.0 } else { w }))
                 }
@@ -487,13 +534,7 @@ impl PdfFont {
         })
     }
 
-    /// Cached glyph lookup for Type0/CID fonts keyed by CID!
-    pub fn get_cid_cached(&self, cid: u32) -> Arc<CachedGlyph> {
-        if let Ok(guard) = self.cid_cache.read() {
-            if let Some(g) = guard.get(&cid) {
-                return Arc::clone(g);
-            }
-        }
+    fn build_cid_glyph(&self, cid: u32) -> CachedGlyph {
         let gid = self.resolve_cid_to_gid(cid);
         let (path, _prog_w) = self.outline_by_gid(gid);
         // ISO 32000-1 §9.7.4.3: CIDFont horizontal widths come strictly from /W and /DW (never hmtx)
@@ -508,7 +549,27 @@ impl PdfFont {
         } else {
             ((w0, 0.0), (0.0, 0.0))
         };
-        let entry = Arc::new(build_cached_glyph(path, advance, origin_offset));
+        build_cached_glyph(path, advance, origin_offset)
+    }
+
+    /// Lock-free O(1) cached glyph lookup for Type0/CID fonts when `cid < 512` (zero atomic contention!).
+    #[inline]
+    pub fn get_cid_fast(&self, cid: u32) -> Option<&CachedGlyph> {
+        if (cid as usize) < 512 {
+            Some(self.cid_fast_cache[cid as usize].get_or_init(|| self.build_cid_glyph(cid)))
+        } else {
+            None
+        }
+    }
+
+    /// Cached glyph lookup for Type0/CID fonts keyed by CID!
+    pub fn get_cid_cached(&self, cid: u32) -> Arc<CachedGlyph> {
+        if let Ok(guard) = self.cid_cache.read() {
+            if let Some(g) = guard.get(&cid) {
+                return Arc::clone(g);
+            }
+        }
+        let entry = Arc::new(self.build_cid_glyph(cid));
         if let Ok(mut guard) = self.cid_cache.write() {
             guard.insert(cid, Arc::clone(&entry));
         }
@@ -622,9 +683,17 @@ impl PdfFont {
                     });
                 }
                 FontProgram::Cff(cff) => {
-                    let gid = gname
-                        .and_then(|n| cff.name_to_gid.get(n).copied())
-                        .unwrap_or(0);
+                    let gid = if !self.has_pdf_encoding {
+                        cff.encoding
+                            .as_ref()
+                            .and_then(|enc| enc[code as usize])
+                            .or_else(|| gname.and_then(|n| cff.name_to_gid.get(n).copied()))
+                            .unwrap_or(0)
+                    } else {
+                        gname
+                            .and_then(|n| cff.name_to_gid.get(n).copied())
+                            .unwrap_or(0)
+                    };
                     let (path, w) = cff.glyph_outline_1000(gid);
                     let adv = pdf_w.unwrap_or(w);
                     out.push(GlyphRender {
@@ -1220,7 +1289,7 @@ fn glyph_name_to_unicode(name: &str) -> Option<u32> {
         return name.chars().next().map(|c| c as u32);
     }
     if let Some(hex) = name.strip_prefix("uni") {
-        if hex.len() >= 4 {
+        if hex.len() >= 4 && hex.as_bytes()[..4].iter().all(|b| b.is_ascii_hexdigit()) {
             if let Ok(v) = u32::from_str_radix(&hex[..4], 16) {
                 return Some(v);
             }

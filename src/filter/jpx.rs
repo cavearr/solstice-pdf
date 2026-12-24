@@ -69,12 +69,18 @@ fn unwrap_jp2(input: &[u8]) -> (&[u8], Jp2Meta) {
                 input[pos + 14],
                 input[pos + 15],
             ]);
+            if xl < 16 {
+                break;
+            }
             (16usize, pos.saturating_add(xl.min(input.len() as u64) as usize).min(input.len()))
         } else if lbox < 8 {
             break;
         } else {
             (8usize, pos.saturating_add(lbox).min(input.len()))
         };
+        if box_end < pos + hdr_len || box_end > input.len() {
+            break;
+        }
         let body = &input[pos + hdr_len..box_end];
         match tbox {
             b"jp2h" => parse_jp2h_boxes(body, &mut meta),
@@ -105,14 +111,35 @@ fn parse_jp2h_boxes(data: &[u8], meta: &mut Jp2Meta) {
     while pos + 8 <= data.len() {
         let lbox = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let tbox = &data[pos + 4..pos + 8];
-        let box_end = if lbox == 0 {
-            data.len()
+        let (hdr_len, box_end) = if lbox == 0 {
+            (8usize, data.len())
+        } else if lbox == 1 {
+            if pos + 16 > data.len() {
+                break;
+            }
+            let xl = u64::from_be_bytes([
+                data[pos + 8],
+                data[pos + 9],
+                data[pos + 10],
+                data[pos + 11],
+                data[pos + 12],
+                data[pos + 13],
+                data[pos + 14],
+                data[pos + 15],
+            ]);
+            if xl < 16 {
+                break;
+            }
+            (16usize, pos.saturating_add(xl.min(data.len() as u64) as usize).min(data.len()))
         } else if lbox < 8 {
             break;
         } else {
-            pos.saturating_add(lbox).min(data.len())
+            (8usize, pos.saturating_add(lbox).min(data.len()))
         };
-        let body = &data[pos + 8..box_end];
+        if box_end < pos + hdr_len || box_end > data.len() {
+            break;
+        }
+        let body = &data[pos + hdr_len..box_end];
         match tbox {
             b"colr" if body.len() >= 7 => {
                 if body[0] == 1 {

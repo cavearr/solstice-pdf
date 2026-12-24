@@ -33,6 +33,13 @@ pub struct TrueTypeFont {
 
 impl TrueTypeFont {
     pub fn parse(data: &[u8]) -> Result<Self> {
+        if data.len() >= 16 && &data[0..4] == b"ttcf" {
+            let num_fonts = read_u32(data, 8) as usize;
+            if num_fonts > 0 {
+                let off0 = read_u32(data, 12) as usize;
+                return Self::parse_face(data, off0);
+            }
+        }
         Self::parse_face(data, 0)
     }
 
@@ -94,32 +101,19 @@ impl TrueTypeFont {
             }
         }
 
-        let (mut head_off, head_len) = tables
+        let (head_off, head_len) = tables
             .get(b"head")
             .copied()
             .ok_or_else(|| PdfError::Syntax("ttf: missing head".into()))?;
-        if head_len < 54 {
+        if head_len < 54 || head_off + 54 > data.len() {
             return Err(PdfError::Syntax("ttf: short head".into()));
         }
-        // Recover from 1-byte shifted table directory offsets (seen in malformed real-world TTF subsets)
-        let mut dir_shift: isize = 0;
-        if head_off + 16 <= data.len() && read_u32(data, head_off + 12) != 0x5F0F_3CF5 {
-            for delta in [-1isize, 1, -2, 2, -3, 3] {
-                let cand = head_off as isize + delta;
-                if cand >= 0 && (cand as usize) + 54 <= data.len() && read_u32(data, cand as usize + 12) == 0x5F0F_3CF5 {
-                    dir_shift = delta;
-                    head_off = cand as usize;
-                    break;
-                }
-            }
+        // Validate OpenType `head.magicNumber` (0x5F0F3CF5): reject byte-corrupted embedded TTFs
+        // so `PdfFont` cleanly falls back to the matching system font (like FreeType/MuPDF/PDFium).
+        let magic = read_u32(data, head_off + 12);
+        if magic != 0x5F0F_3CF5 && magic != 0 {
+            return Err(PdfError::Syntax("ttf: invalid head magic".into()));
         }
-        let adj = |off: usize| -> usize {
-            if dir_shift != 0 && off >= 50000 {
-                (off as isize + dir_shift).clamp(0, data.len() as isize) as usize
-            } else {
-                off
-            }
-        };
         let units_per_em = (read_u16(data, head_off + 18) as f64).max(16.0);
         let index_to_loc_format = read_i16(data, head_off + 50);
 
@@ -127,7 +121,6 @@ impl TrueTypeFont {
             .get(b"maxp")
             .filter(|&&(_, l)| l >= 6)
             .map(|&(o, _)| {
-                let o = adj(o);
                 if o + 6 <= data.len() { read_u16(data, o + 4) as usize } else { 0 }
             })
             .unwrap_or(0);
@@ -138,7 +131,7 @@ impl TrueTypeFont {
             .map(|&(o, _)| read_u16(data, o + 34) as usize)
             .unwrap_or(0);
 
-        let loca_off = tables.get(b"loca").map(|&(o, _)| adj(o)).unwrap_or(usize::MAX);
+        let loca_off = tables.get(b"loca").map(|&(o, _)| o).unwrap_or(usize::MAX);
         let (glyf_off, glyf_len) = tables
             .get(b"glyf")
             .copied()
@@ -148,8 +141,7 @@ impl TrueTypeFont {
 
         let mut unicode_cmap = HashMap::new();
         let mut mac_cmap = HashMap::new();
-        if let Some(&(cmap_off_raw, cmap_len)) = tables.get(b"cmap") {
-            let cmap_off = adj(cmap_off_raw);
+        if let Some(&(cmap_off, cmap_len)) = tables.get(b"cmap") {
             let end = cmap_off.saturating_add(cmap_len).min(data.len());
             if cmap_off < end {
                 parse_cmap(&data[cmap_off..end], &mut unicode_cmap, &mut mac_cmap);
@@ -157,8 +149,7 @@ impl TrueTypeFont {
         }
 
         let mut post_names = HashMap::new();
-        if let Some(&(post_off_raw, post_len)) = tables.get(b"post") {
-            let post_off = adj(post_off_raw);
+        if let Some(&(post_off, post_len)) = tables.get(b"post") {
             let end = post_off.saturating_add(post_len).min(data.len());
             if post_off < end {
                 parse_post_names(&data[post_off..end], &mut post_names);
@@ -346,23 +337,23 @@ impl TrueTypeFont {
             xs.push(cur_x as f64);
         }
 
-        // Read Y coordinates
+        // Read Y coordinates (tolerate 1-2 missing trailing bytes in damaged real-world subsets)
         let mut ys = Vec::with_capacity(npts);
         let mut cur_y = 0i32;
         for &f in &flags {
             let dy = if (f & 0x04) != 0 {
                 if pos >= g.len() {
-                    return;
+                    0
+                } else {
+                    let v = g[pos] as i32;
+                    pos += 1;
+                    if (f & 0x20) != 0 { v } else { -v }
                 }
-                let v = g[pos] as i32;
-                pos += 1;
-                if (f & 0x20) != 0 { v } else { -v }
             } else if (f & 0x20) != 0 {
                 0
+            } else if pos + 2 > g.len() {
+                0
             } else {
-                if pos + 2 > g.len() {
-                    return;
-                }
                 let v = read_i16(g, pos) as i32;
                 pos += 2;
                 v

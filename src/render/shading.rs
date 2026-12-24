@@ -168,6 +168,9 @@ pub fn paint_shading(
                 isolated: true,
                 knockout: false,
                 pending_bg: None,
+                premul: false,
+                dirty_y0: 0,
+                dirty_y1: bh,
             };
             let mut shifted_ctm = ctm;
             shifted_ctm.0[4] -= x0 as f64;
@@ -371,6 +374,98 @@ fn paint_type1(
     }
 
     let w = surface.width;
+    let bw = bbox[2] - bbox[0];
+    let bh = bbox[3] - bbox[1];
+    let is_ps4 = matches!(func, ShadingFunc::Single(PdfFunction::PostScript { .. }));
+    // Anti-aliased supersampling for procedural PostScript Type 1 shadings on small/medium regions
+    // (eliminates Nyquist moiré in high-frequency trigonometric shadings inside cached Forms & witnesses!).
+    let ss: usize = if is_ps4 {
+        if bw * bh <= 5_000 {
+            8
+        } else if bw * bh <= 140_000 {
+            4
+        } else {
+            1
+        }
+    } else {
+        1
+    };
+
+    if ss > 1 {
+        let inv_ss = 1.0 / ss as f64;
+        let mut grid = vec![([0.0f32; 3], 0.0f32); bw * bh];
+        let func_ref = &func;
+        let n_threads = crate::pool::num_threads().min(bh.max(1));
+        let rows_per = (bh + n_threads - 1) / n_threads;
+        crate::pool::parallel_chunks_mut(&mut grid, rows_per * bw, |tid, chunk| {
+            let r0 = tid * rows_per;
+            let local_h = chunk.len() / bw;
+            let mut fout = [0.0f64; 32];
+            for dr in 0..local_h {
+                let py = bbox[1] + r0 + dr;
+                let row_out = &mut chunk[dr * bw..(dr + 1) * bw];
+                for dx_i in 0..bw {
+                    let px = bbox[0] + dx_i;
+                    let cov = pixel_cov(px, py, w, path_mask, clip);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let mut sr = 0.0f32;
+                    let mut sg = 0.0f32;
+                    let mut sb = 0.0f32;
+                    let mut hits = 0u32;
+                    for sy in 0..ss {
+                        let fy = py as f64 + (sy as f64 + 0.5) * inv_ss;
+                        for sx in 0..ss {
+                            let fx = px as f64 + (sx as f64 + 0.5) * inv_ss;
+                            if let (Some(bb), Some(ic)) = (sh_bbox, inv_ctm) {
+                                let (bx, by) = ic.transform(fx, fy);
+                                if bx < bb[0] || bx > bb[2] || by < bb[1] || by > bb[3] {
+                                    if let Some(bg) = bg_rgb {
+                                        sr += bg[0]; sg += bg[1]; sb += bg[2];
+                                        hits += 1;
+                                    }
+                                    continue;
+                                }
+                            }
+                            let (dx, dy) = inv.transform(fx, fy);
+                            if dx < xmin || dx > xmax || dy < ymin || dy > ymax {
+                                if let Some(bg) = bg_rgb {
+                                    sr += bg[0]; sg += bg[1]; sb += bg[2];
+                                    hits += 1;
+                                }
+                                continue;
+                            }
+                            let n = func_ref.eval(&[dx, dy], &mut fout);
+                            let rgb = cs.to_rgb(&fout[..n]);
+                            sr += rgb[0];
+                            sg += rgb[1];
+                            sb += rgb[2];
+                            hits += 1;
+                        }
+                    }
+                    if hits > 0 {
+                        let inv_h = 1.0 / hits as f32;
+                        let frac = hits as f32 / (ss * ss) as f32;
+                        row_out[dx_i] = ([sr * inv_h, sg * inv_h, sb * inv_h], cov * frac);
+                    }
+                }
+            }
+        });
+        for dy_i in 0..bh {
+            let py = bbox[1] + dy_i;
+            let srow = py * w;
+            let grow = dy_i * bw;
+            for dx_i in 0..bw {
+                let (rgb, c) = grid[grow + dx_i];
+                if c > 0.0 {
+                    surface.composite_pixel(srow + bbox[0] + dx_i, rgb, c, opacity, mode, smask);
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let mut fout = [0.0f64; 32];
     for py in bbox[1]..bbox[3] {
         let srow = py * w;

@@ -585,6 +585,25 @@ impl Document {
     }
 
     pub fn decode_stream(&self, st: &PdfStream, max_out: usize) -> Result<Vec<u8>> {
+        let mut ancestors = [0u32; 8];
+        self.decode_stream_inner(st, max_out, &mut ancestors, 0)
+    }
+
+    fn decode_stream_inner(
+        &self,
+        st: &PdfStream,
+        max_out: usize,
+        ancestors: &mut [u32; 8],
+        depth: usize,
+    ) -> Result<Vec<u8>> {
+        if depth >= 4 {
+            return Err(PdfError::Limit("stream decode recursion depth exceeded".into()));
+        }
+        if st.obj_num != 0 && ancestors[..depth].contains(&st.obj_num) {
+            return Err(PdfError::Limit("cyclic stream decode reference".into()));
+        }
+        ancestors[depth] = st.obj_num;
+
         let raw = self.stream_raw_bytes(st);
         let decrypted_owned;
         let payload: &[u8] = if let Some(sec) = &self.security {
@@ -610,18 +629,29 @@ impl Document {
 
         // Resolve indirect `/JBIG2Globals` stream inside `/DecodeParms` (dict or array of dicts)
         if let Some(ref mut po) = parms_obj {
-            self.resolve_jbig2_globals_in_parms(po);
+            self.resolve_jbig2_globals_in_parms(po, ancestors, depth + 1, 0);
         }
 
         filter::decode_filters(payload, filter_obj.as_ref(), parms_obj.as_ref(), max_out)
     }
 
-    fn resolve_jbig2_globals_in_parms(&self, po: &mut PdfObj) {
+    fn resolve_jbig2_globals_in_parms(
+        &self,
+        po: &mut PdfObj,
+        ancestors: &mut [u32; 8],
+        stream_depth: usize,
+        arr_depth: usize,
+    ) {
+        if stream_depth >= 4 || arr_depth >= 8 {
+            return;
+        }
         match po {
             PdfObj::Dict(entries) => {
                 if let Some(glob_ref) = dict_get(entries, b"JBIG2Globals").cloned() {
                     if let Ok(PdfObj::Stream(gst)) = self.resolve(&glob_ref) {
-                        if let Ok(gbytes) = self.decode_stream(&gst, 64 * 1024 * 1024) {
+                        if let Ok(gbytes) =
+                            self.decode_stream_inner(&gst, 64 * 1024 * 1024, ancestors, stream_depth)
+                        {
                             entries.push((b"__JBIG2GlobalsBytes".to_vec(), PdfObj::Str(gbytes)));
                         }
                     }
@@ -630,7 +660,12 @@ impl Document {
             PdfObj::Array(arr) => {
                 for item in arr.iter_mut() {
                     if let Ok(mut resolved) = self.resolve(item) {
-                        self.resolve_jbig2_globals_in_parms(&mut resolved);
+                        self.resolve_jbig2_globals_in_parms(
+                            &mut resolved,
+                            ancestors,
+                            stream_depth,
+                            arr_depth + 1,
+                        );
                         *item = resolved;
                     }
                 }
@@ -872,6 +907,176 @@ impl Document {
     /// across stream boundaries never fuse, immune to `contenidos_pegados` and `contenidos_miles`).
     /// Return page content stream parts without copying giant streams (> 16 MB) when each preceding
     /// part terminates cleanly on whitespace after a top-level operator (saves 541 MB copy on `abismo`!).
+    /// Resolve `/Contents` into its ordered list of `PdfStream`s (without decompressing yet).
+    pub fn page_content_streams(&self, page: &PageInfo) -> Result<Vec<PdfStream>> {
+        let Some(contents_raw) = page.dict.dict_get(b"Contents") else {
+            return Ok(Vec::new());
+        };
+        let contents = self.resolve(contents_raw)?;
+        match contents {
+            PdfObj::Stream(st) => Ok(vec![st]),
+            PdfObj::Array(arr) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    if let Ok(PdfObj::Stream(st)) = self.resolve(&item) {
+                        out.push(st);
+                    }
+                }
+                Ok(out)
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// If `st` is an unencrypted plain `/FlateDecode` stream with >= 16 MB compressed bytes and no
+    /// predictor, returns its raw compressed slice for bounded-RAM wave-pipelined decompression.
+    pub fn giant_raw_flate_bytes<'a>(&'a self, st: &PdfStream) -> Option<&'a [u8]> {
+        let encrypted = self.security.as_ref().map_or(false, |sec| {
+            sec.stream_method != CryptMethod::None && sec.encrypt_obj_num != Some(st.obj_num)
+        });
+        if encrypted {
+            return None;
+        }
+        let raw = self.stream_raw_bytes(st);
+        if raw.len() < 16 * 1024 * 1024 {
+            return None;
+        }
+        let filter_obj = dict_get(&st.dict, b"Filter").and_then(|f| self.resolve(f).ok());
+        let is_plain_flate = match filter_obj.as_ref() {
+            Some(PdfObj::Name(n)) => n == b"FlateDecode" || n == b"Fl",
+            Some(PdfObj::Array(a)) if a.len() == 1 => {
+                matches!(a[0].as_name(), Some(b"FlateDecode" | b"Fl"))
+            }
+            _ => false,
+        };
+        if !is_plain_flate {
+            return None;
+        }
+        let has_predictor = dict_get(&st.dict, b"DecodeParms")
+            .and_then(|p| self.resolve(p).ok())
+            .map(|po| match po {
+                PdfObj::Dict(ref d) => {
+                    dict_get(d, b"Predictor").and_then(|v| v.as_i64()).unwrap_or(1) > 1
+                }
+                PdfObj::Array(ref a) => a.iter().any(|it| {
+                    self.resolve(it)
+                        .ok()
+                        .and_then(|o| o.dict_get(b"Predictor").and_then(|v| v.as_i64()))
+                        .unwrap_or(1)
+                        > 1
+                }),
+                _ => false,
+            })
+            .unwrap_or(false);
+        if has_predictor {
+            return None;
+        }
+        Some(raw)
+    }
+
+    /// Decode a stream directly into zero-copy chunks for giant plain `/FlateDecode` streams,
+    /// avoiding a 515 MB contiguous allocation + memcpy + double-free!
+    pub fn decode_stream_chunks(&self, st: &PdfStream, max_out: usize) -> Result<Vec<Vec<u8>>> {
+        let encrypted = self.security.as_ref().map_or(false, |sec| {
+            sec.stream_method != CryptMethod::None && sec.encrypt_obj_num != Some(st.obj_num)
+        });
+        let raw = self.stream_raw_bytes(st);
+        if !encrypted && raw.len() >= 262_144 {
+            let filter_obj = match dict_get(&st.dict, b"Filter") {
+                Some(f) => Some(self.resolve(f)?),
+                None => None,
+            };
+            let is_plain_flate = match filter_obj.as_ref() {
+                Some(PdfObj::Name(n)) => n == b"FlateDecode" || n == b"Fl",
+                Some(PdfObj::Array(a)) if a.len() == 1 => {
+                    matches!(a[0].as_name(), Some(b"FlateDecode" | b"Fl"))
+                }
+                _ => false,
+            };
+            if is_plain_flate {
+                let has_predictor = dict_get(&st.dict, b"DecodeParms")
+                    .and_then(|p| self.resolve(p).ok())
+                    .map(|po| match po {
+                        PdfObj::Dict(ref d) => {
+                            dict_get(d, b"Predictor").and_then(|v| v.as_i64()).unwrap_or(1) > 1
+                        }
+                        PdfObj::Array(ref a) => a.iter().any(|it| {
+                            self.resolve(it)
+                                .ok()
+                                .and_then(|o| o.dict_get(b"Predictor").and_then(|v| v.as_i64()))
+                                .unwrap_or(1)
+                                > 1
+                        }),
+                        _ => false,
+                    })
+                    .unwrap_or(false);
+                if !has_predictor {
+                    return filter::flate::inflate_zlib_chunks(raw, max_out);
+                }
+            }
+        }
+        let v = self.decode_stream(st, max_out)?;
+        Ok(if v.is_empty() { Vec::new() } else { vec![v] })
+    }
+
+    /// Return page content streams as zero-copy chunks when total size >= 4 MB,
+    /// eliminating 515 MB contiguous copies on giant maps (`abismo`, `helipuerto`).
+    pub fn read_page_content_chunks(&self, page: &PageInfo, max_total: usize) -> Result<Vec<Vec<u8>>> {
+        let Some(contents_raw) = page.dict.dict_get(b"Contents") else {
+            return Ok(Vec::new());
+        };
+        let contents = self.resolve(contents_raw)?;
+        match contents {
+            PdfObj::Stream(st) => match self.decode_stream_chunks(&st, max_total) {
+                Ok(chunks) => Ok(chunks),
+                Err(e @ PdfError::Limit(_)) => Err(e),
+                Err(_) => Ok(Vec::new()),
+            },
+            PdfObj::Array(arr) => {
+                let mut all_chunks: Vec<Vec<u8>> = Vec::with_capacity(arr.len() * 2);
+                let mut total_len = 0usize;
+                for item in arr {
+                    let resolved = self.resolve(&item)?;
+                    if let PdfObj::Stream(st) = resolved {
+                        let rem = max_total.saturating_sub(total_len);
+                        if rem == 0 {
+                            return Err(PdfError::Limit("page contents size limit exceeded".into()));
+                        }
+                        let mut cks = match self.decode_stream_chunks(&st, rem) {
+                            Ok(c) => c,
+                            Err(e @ PdfError::Limit(_)) => return Err(e),
+                            Err(_) => continue,
+                        };
+                        if !cks.is_empty() {
+                            for c in &cks {
+                                total_len += c.len();
+                            }
+                            // Separate consecutive /Contents streams with `\n` so tokens never fuse (`contenidos_pegados`)
+                            if let Some(last) = cks.last_mut() {
+                                last.push(b'\n');
+                                total_len += 1;
+                            }
+                            all_chunks.extend(cks);
+                        }
+                    }
+                }
+                if all_chunks.len() <= 1 {
+                    return Ok(all_chunks);
+                }
+                // Small/normal pages: merge into 1 contiguous buffer (zero overhead on `pergamino` & real PDFs)
+                if total_len < 4 * 1024 * 1024 {
+                    let mut out = Vec::with_capacity(total_len);
+                    for c in all_chunks {
+                        out.extend_from_slice(&c);
+                    }
+                    return Ok(vec![out]);
+                }
+                Ok(all_chunks)
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
     pub fn read_page_content_parts(&self, page: &PageInfo, max_total: usize) -> Result<Vec<Vec<u8>>> {
         let Some(contents_raw) = page.dict.dict_get(b"Contents") else {
             return Ok(Vec::new());

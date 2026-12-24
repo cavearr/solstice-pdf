@@ -10,17 +10,32 @@ pub const MAX_STRING_LEN: usize = 64 * 1024 * 1024;
 pub const MAX_ARRAY_LEN: usize = 4 * 1024 * 1024;
 pub const MAX_DICT_ENTRIES: usize = 1024 * 1024;
 
+/// 256-byte PDF character class LUT: bit 0 = whitespace, bit 1 = delimiter.
+pub const PDF_CHAR_CLASS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[0x00] = 1; t[0x09] = 1; t[0x0a] = 1; t[0x0c] = 1; t[0x0d] = 1; t[0x20] = 1;
+    t[b'(' as usize] = 2; t[b')' as usize] = 2;
+    t[b'<' as usize] = 2; t[b'>' as usize] = 2;
+    t[b'[' as usize] = 2; t[b']' as usize] = 2;
+    t[b'{' as usize] = 2; t[b'}' as usize] = 2;
+    t[b'/' as usize] = 2; t[b'%' as usize] = 2;
+    t
+};
+
 #[inline(always)]
 pub fn is_whitespace(b: u8) -> bool {
-    matches!(b, 0x00 | 0x09 | 0x0a | 0x0c | 0x0d | 0x20)
+    const WS_MASK: u64 = (1u64 << 0) | (1u64 << 9) | (1u64 << 10) | (1u64 << 12) | (1u64 << 13) | (1u64 << 32);
+    b <= 32 && ((WS_MASK >> b) & 1) != 0
 }
 
 #[inline(always)]
 pub fn is_delimiter(b: u8) -> bool {
-    matches!(
-        b,
-        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
-    )
+    (PDF_CHAR_CLASS[b as usize] & 2) != 0
+}
+
+#[inline(always)]
+pub fn is_ws_or_delim(b: u8) -> bool {
+    PDF_CHAR_CLASS[b as usize] != 0
 }
 
 #[inline(always)]

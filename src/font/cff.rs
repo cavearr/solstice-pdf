@@ -31,6 +31,8 @@ pub struct CffFont {
     pub is_cid: bool,
     /// Glyph name -> GID (for name-keyed CFF).
     pub name_to_gid: HashMap<String, usize>,
+    /// Custom built-in CFF Encoding (Top DICT op 16): 1-byte char code -> GID (Adobe CFF #5176 §12).
+    pub encoding: Option<[Option<usize>; 256]>,
     /// CID -> GID (for CID-keyed CFF from Charset).
     pub cid_to_gid: HashMap<u32, usize>,
     /// FontMatrix scale (default 0.001 -> units in 1000-em space).
@@ -70,6 +72,7 @@ impl CffFont {
         let is_cid = top.get_floats(0x0c1e).is_some();
         let cs_off = top.get_int(17).unwrap_or(0) as usize;
         let charset_off = top.get_int(15).unwrap_or(0) as usize;
+        let enc_off = top.get_int(16).unwrap_or(0) as usize;
         let top_fm_opt = top.get_floats(0x0c07).filter(|v| v.len() >= 6);
         let top_has_explicit_fm = top_fm_opt.is_some();
         let font_matrix = top_fm_opt
@@ -294,6 +297,63 @@ impl CffFont {
             }
         }
 
+        // Parse custom CFF built-in Encoding (Top DICT op 16, Adobe CFF #5176 §12) for non-CID fonts.
+        let mut encoding: Option<[Option<usize>; 256]> = None;
+        if !is_cid && enc_off > 1 && enc_off < data.len() {
+            let mut enc = [None; 256];
+            let fmt_raw = data[enc_off];
+            let fmt = fmt_raw & 0x7F;
+            let has_supp = (fmt_raw & 0x80) != 0;
+            let mut p = enc_off + 1;
+            if fmt == 0 && p < data.len() {
+                let n_codes = data[p] as usize;
+                p += 1;
+                for i in 0..n_codes {
+                    if p >= data.len() || i + 1 >= ng {
+                        break;
+                    }
+                    enc[data[p] as usize] = Some(i + 1);
+                    p += 1;
+                }
+            } else if fmt == 1 && p < data.len() {
+                let n_ranges = data[p] as usize;
+                p += 1;
+                let mut gid = 1usize;
+                for _ in 0..n_ranges {
+                    if p + 2 > data.len() {
+                        break;
+                    }
+                    let first = data[p] as usize;
+                    let n_left = data[p + 1] as usize;
+                    p += 2;
+                    for k in 0..=n_left {
+                        if first + k < 256 && gid < ng {
+                            enc[first + k] = Some(gid);
+                        }
+                        gid += 1;
+                    }
+                }
+            }
+            if has_supp && p < data.len() {
+                let n_sups = data[p] as usize;
+                p += 1;
+                for _ in 0..n_sups {
+                    if p + 3 > data.len() {
+                        break;
+                    }
+                    let code = data[p] as usize;
+                    let sid = u16::from_be_bytes([data[p + 1], data[p + 2]]) as usize;
+                    p += 3;
+                    if let Some(name) = cff_string(sid, &strings) {
+                        if let Some(&gid) = name_to_gid.get(&name) {
+                            enc[code] = Some(gid);
+                        }
+                    }
+                }
+            }
+            encoding = Some(enc);
+        }
+
         Ok(Self {
             charstrings,
             global_subrs,
@@ -304,6 +364,7 @@ impl CffFont {
             fd_select,
             is_cid,
             name_to_gid,
+            encoding,
             cid_to_gid,
             font_matrix,
             top_has_explicit_fm,
@@ -349,6 +410,10 @@ impl CffFont {
     }
 
     pub fn glyph_outline_1000(&self, gid: usize) -> (Path, f64) {
+        self.glyph_outline_1000_inner(gid, 0)
+    }
+
+    fn glyph_outline_1000_inner(&self, gid: usize, seac_depth: usize) -> (Path, f64) {
         let (lsubrs, def_w, nom_w, fm) = self.private_for_gid(gid);
         let Some(cs) = self.charstrings.get(gid) else {
             return (Path::new(), def_w * fm[0] * 1000.0);
@@ -366,6 +431,7 @@ impl CffFont {
             num_stems: 0,
             open: false,
             transient: [0.0; 32],
+            seac_depth,
         };
         runner.exec(cs, 0);
         if runner.open {
@@ -622,14 +688,17 @@ struct Type2Runner<'a> {
     num_stems: usize,
     open: bool,
     transient: [f64; 32],
+    seac_depth: usize,
 }
 
 impl<'a> Type2Runner<'a> {
     fn check_width(&mut self, expected_even: bool) {
         if !self.has_width {
-            let odd = (self.stack.len() % 2) == 1;
-            if odd == expected_even {
-                self.width = self.nominal_width_x + self.stack.remove(0);
+            if !self.stack.is_empty() {
+                let odd = (self.stack.len() % 2) == 1;
+                if odd == expected_even {
+                    self.width = self.nominal_width_x + self.stack.remove(0);
+                }
             }
             self.has_width = true;
         }
@@ -669,9 +738,9 @@ impl<'a> Type2Runner<'a> {
                     i = i.saturating_add(mask_bytes).min(cs.len());
                 }
                 4 => {
-                    // vmoveto
+                    // vmoveto (read top of stack to tolerate redundant width operands in malformed CFF subsets)
                     self.check_width(false);
-                    if let Some(&dy) = self.stack.first() {
+                    if let Some(&dy) = self.stack.last() {
                         if self.open {
                             self.path.close();
                         }
@@ -682,9 +751,9 @@ impl<'a> Type2Runner<'a> {
                     self.stack.clear();
                 }
                 22 => {
-                    // hmoveto
+                    // hmoveto (read top of stack to tolerate redundant width operands in malformed CFF subsets)
                     self.check_width(false);
-                    if let Some(&dx) = self.stack.first() {
+                    if let Some(&dx) = self.stack.last() {
                         if self.open {
                             self.path.close();
                         }
@@ -695,14 +764,15 @@ impl<'a> Type2Runner<'a> {
                     self.stack.clear();
                 }
                 21 => {
-                    // rmoveto
+                    // rmoveto (read top two operands to tolerate redundant width operands on subsequent contours)
                     self.check_width(true);
-                    if self.stack.len() >= 2 {
+                    let slen = self.stack.len();
+                    if slen >= 2 {
                         if self.open {
                             self.path.close();
                         }
-                        self.x += self.stack[0];
-                        self.y += self.stack[1];
+                        self.x += self.stack[slen - 2];
+                        self.y += self.stack[slen - 1];
                         self.path.move_to(self.x, self.y);
                         self.open = true;
                     }
@@ -889,27 +959,31 @@ impl<'a> Type2Runner<'a> {
                 10 => {
                     // callsubr
                     if let Some(v) = self.stack.pop() {
-                        let idx = (v as i32) + Self::subr_bias(self.local_subrs.len());
-                        if idx >= 0 && (idx as usize) < self.local_subrs.len() {
-                            let sub = &self.local_subrs[idx as usize];
-                            self.exec(sub, depth + 1);
+                        if v.is_finite() {
+                            let idx = (v as i64).saturating_add(Self::subr_bias(self.local_subrs.len()) as i64);
+                            if idx >= 0 && (idx as usize) < self.local_subrs.len() {
+                                let sub = &self.local_subrs[idx as usize];
+                                self.exec(sub, depth + 1);
+                            }
                         }
                     }
                 }
                 29 => {
                     // callgsubr
                     if let Some(v) = self.stack.pop() {
-                        let idx = (v as i32) + Self::subr_bias(self.font.global_subrs.len());
-                        if idx >= 0 && (idx as usize) < self.font.global_subrs.len() {
-                            let sub = &self.font.global_subrs[idx as usize];
-                            self.exec(sub, depth + 1);
+                        if v.is_finite() {
+                            let idx = (v as i64).saturating_add(Self::subr_bias(self.font.global_subrs.len()) as i64);
+                            if idx >= 0 && (idx as usize) < self.font.global_subrs.len() {
+                                let sub = &self.font.global_subrs[idx as usize];
+                                self.exec(sub, depth + 1);
+                            }
                         }
                     }
                 }
                 11 => return, // return
                 14 => {
                     // endchar (also handles deprecated 4/5-arg SEAC accented composite glyphs!)
-                    if self.stack.len() >= 4 && depth == 0 {
+                    if self.stack.len() >= 4 && depth == 0 && self.seac_depth < 2 {
                         let n = self.stack.len();
                         if !self.has_width && n >= 5 {
                             self.width = self.nominal_width_x + self.stack[0];
@@ -920,16 +994,24 @@ impl<'a> Type2Runner<'a> {
                         let bchar = self.stack[n - 2] as u8;
                         let achar = self.stack[n - 1] as u8;
                         self.stack.clear();
-                        if let Some(bname) = std_encoding_name(bchar) {
-                            if let Some(&bgid) = self.font.name_to_gid.get(bname) {
-                                let (bp, _) = self.font.glyph_outline_1000(bgid);
-                                self.path.extend_transformed(&bp, crate::render::state::Matrix::IDENTITY);
+                        if adx.is_finite() && ady.is_finite() {
+                            if let Some(bname) = std_encoding_name(bchar) {
+                                if let Some(&bgid) = self.font.name_to_gid.get(bname) {
+                                    let (bp, _) =
+                                        self.font.glyph_outline_1000_inner(bgid, self.seac_depth + 1);
+                                    self.path
+                                        .extend_transformed(&bp, crate::render::state::Matrix::IDENTITY);
+                                }
                             }
-                        }
-                        if let Some(aname) = std_encoding_name(achar) {
-                            if let Some(&agid) = self.font.name_to_gid.get(aname) {
-                                let (ap, _) = self.font.glyph_outline_1000(agid);
-                                self.path.extend_transformed(&ap, crate::render::state::Matrix([1.0, 0.0, 0.0, 1.0, adx, ady]));
+                            if let Some(aname) = std_encoding_name(achar) {
+                                if let Some(&agid) = self.font.name_to_gid.get(aname) {
+                                    let (ap, _) =
+                                        self.font.glyph_outline_1000_inner(agid, self.seac_depth + 1);
+                                    self.path.extend_transformed(
+                                        &ap,
+                                        crate::render::state::Matrix([1.0, 0.0, 0.0, 1.0, adx, ady]),
+                                    );
+                                }
                             }
                         }
                         return;
@@ -1076,10 +1158,14 @@ impl<'a> Type2Runner<'a> {
                             29 => {
                                 // index
                                 if let Some(v) = self.stack.pop() {
-                                    let idx = (v as isize).max(0) as usize;
+                                    let idx = if v > 0.0 {
+                                        (v.min(usize::MAX as f64)) as usize
+                                    } else {
+                                        0
+                                    };
                                     let len = self.stack.len();
                                     if len > 0 {
-                                        let pos = len.saturating_sub(1 + idx);
+                                        let pos = len.saturating_sub(1).saturating_sub(idx);
                                         self.stack.push(self.stack[pos]);
                                     }
                                 }
@@ -1087,12 +1173,17 @@ impl<'a> Type2Runner<'a> {
                             30 => {
                                 // roll
                                 if self.stack.len() >= 2 {
-                                    let j = self.stack.pop().unwrap() as isize;
-                                    let n = (self.stack.pop().unwrap() as isize).max(0) as usize;
+                                    let j = self.stack.pop().unwrap() as i64;
+                                    let n_raw = self.stack.pop().unwrap();
+                                    let n = if n_raw > 0.0 {
+                                        (n_raw.min(self.stack.len() as f64)) as usize
+                                    } else {
+                                        0
+                                    };
                                     let len = self.stack.len();
                                     if n > 1 && n <= len {
                                         let slice = &mut self.stack[len - n..len];
-                                        let shift = ((-j).rem_euclid(n as isize)) as usize;
+                                        let shift = (-(j as i128)).rem_euclid(n as i128) as usize;
                                         slice.rotate_left(shift);
                                     }
                                 }

@@ -8,18 +8,19 @@ use crate::error::Result;
 use crate::font::PdfFont;
 use crate::function::PdfFunction;
 use crate::pdf::doc::{Document, PageInfo};
-use crate::pdf::lexer::{is_delimiter, is_whitespace, parse_f64_pdf, parse_i64_strict, Lexer};
+use crate::pdf::lexer::{is_delimiter, is_whitespace, is_ws_or_delim, parse_f64_pdf, parse_i64_strict, Lexer};
 use crate::pdf::object::{dict_get, PdfObj, PdfStream};
-use crate::render::blend::{blend_rgb8_pixel, BlendMode, SoftMask, Surface};
+use crate::render::blend::{blend_f32_pixel, blend_rgb8_pixel, BlendMode, SoftMask, Surface};
 use crate::render::path::{
     dash_subpaths, flatten_path, flatten_path_into, stroke_to_polygons, Path, PathOp, Subpath,
 };
 use crate::render::raster::{
-    accumulate_stroke_ops_batch, fill_rect_fast, fill_subpaths_micro_direct, fill_surface_solid,
-    flush_clip_pending_fill, intersect_clip_mask, rasterize_subpaths,
-    rasterize_subpaths_analytical, reduce_stroke_buffers_to_mask, stroke_oriented_segment_fast,
-    stroke_path_ops_parallel_analytical, stroke_subpaths_parallel_analytical, ClipScratch,
-    DeferredClipFill, DeferredDashLayer, FillRule,
+    accumulate_stroke_ops_batch, dda_hairline_segment, fill_rect_fast, fill_subpaths_micro_direct,
+    fill_surface_solid, flush_clip_pending_fill, intersect_clip_mask, rasterize_subpaths,
+    rasterize_subpaths_analytical, reduce_and_blend_stroke_rgb8, reduce_stroke_buffers_to_mask,
+    stroke_oriented_segment_fast, stroke_path_ops_parallel_analytical,
+    stroke_subpaths_parallel_analytical, ClipScratch, DeferredClipFill, DeferredDashLayer,
+    FillRule,
 };
 use crate::render::state::{ClipMask, GraphicsState, Matrix, MAX_GSTATE_DEPTH};
 use crate::render::{CachedFormSurface, CachedGlyphMask, CompactStamp, RenderCache};
@@ -37,6 +38,18 @@ enum ContentToken<'a> {
     },
 }
 
+/// Speculative execution guard for zero-prescan parallel content-stream execution!
+/// Tracks whether any impure operator occurred (`aborted`) and which inherited graphics state
+/// slots were read before being overwritten at top-level (`read_before_write` vs `written`).
+#[derive(Clone, Copy, Default)]
+pub struct SpecGuard {
+    pub aborted: bool,
+    /// Bitmask: 1=fill_color, 2=stroke_color, 4=font, 8=fill_cs, 16=stroke_cs, 32=leading
+    pub read_before_write: u8,
+    pub written: u8,
+    pub bt_depth: i32,
+}
+
 pub struct Interpreter<'a> {
     pub doc: &'a Document,
     pub cache: &'a mut RenderCache,
@@ -48,6 +61,9 @@ pub struct Interpreter<'a> {
     pub pending_clip: Option<FillRule>,
     pub text_clip_path: Path,
     pub form_depth: usize,
+    /// True screen pixels per pixel of `self.surface` (1.0 at page root; tracks true screen-space
+    /// footprint across nested cached Form XObject DAGs so deep sub-pixel Forms stay bounded & Nyquist-exact).
+    pub screen_scale: f64,
     /// Stack of visibility flags for BMC/BDC...EMC (false = hidden OCG/OCMD).
     pub oc_stack: Vec<bool>,
     pub hidden_depth: usize,
@@ -63,6 +79,46 @@ pub struct Interpreter<'a> {
     pub flat_scratch: Vec<Subpath>,
     /// Reusable text byte buffer for zero-alloc `(str) Tj` / `[ (str) ] TJ` fast paths!
     pub str_scratch: Vec<u8>,
+    /// Persistent pooled per-worker `(area, delta)` buffers for parallel giant-path strokes
+    /// (eliminates repeated 80 MB kernel page-faults + `munmap`s across multi-LOD map layers!).
+    pub stroke_pool: Vec<(Vec<f32>, Vec<f32>)>,
+    /// Deferred pure filled-shape batch for 10-core parallel flattening, rasterization, and
+    /// painter's-order band compositing on high-resolution canvases (`zoom`!).
+    fill_batch: Vec<PendingFillItem>,
+    /// Active speculative purity/state-dependency tracker during parallel worker execution.
+    pub spec: Option<SpecGuard>,
+}
+
+struct PendingFillItem {
+    path: Path,
+    ctm: Matrix,
+    rule: FillRule,
+    rgb: [f32; 3],
+    opacity: f32,
+}
+
+struct WaveExecState {
+    layer_pool: Vec<(Vec<[f32; 4]>, usize, usize)>,
+    tail_buf: Vec<u8>,
+    carry_pure: Vec<Vec<u8>>,
+    fonts_warmed: bool,
+}
+
+impl WaveExecState {
+    fn new() -> Self {
+        Self {
+            layer_pool: Vec::new(),
+            tail_buf: Vec::new(),
+            carry_pure: Vec::new(),
+            fonts_warmed: false,
+        }
+    }
+}
+
+enum MultiPathOutcome<'b> {
+    Stroked(usize, Option<&'b [u8]>),
+    OpenPureToEnd,
+    NotApplicable,
 }
 
 impl<'a> Interpreter<'a> {
@@ -132,6 +188,7 @@ impl<'a> Interpreter<'a> {
             pending_clip: None,
             text_clip_path: Path::new(),
             form_depth: 0,
+            screen_scale: 1.0,
             oc_stack: Vec::new(),
             hidden_depth: 0,
             bx_depth: 0,
@@ -142,10 +199,86 @@ impl<'a> Interpreter<'a> {
             active_font: None,
             flat_scratch: Vec::with_capacity(8),
             str_scratch: Vec::with_capacity(128),
+            stroke_pool: Vec::new(),
+            fill_batch: Vec::new(),
+            spec: None,
         };
-        let parts = doc.read_page_content_parts(page, 1536 * 1024 * 1024)?;
-        for part in &parts {
-            interp.execute_stream(part, &page.resources)?;
+        let use_wave_pipeline = crate::pool::num_threads() >= 2 && wpx * hpx <= 4_000_000;
+        let streams = if use_wave_pipeline {
+            doc.page_content_streams(page)?
+        } else {
+            Vec::new()
+        };
+        let has_giant_flate = streams
+            .iter()
+            .any(|st| doc.giant_raw_flate_bytes(st).is_some());
+
+        if has_giant_flate {
+            let mut wave_st = WaveExecState::new();
+            let mut rem_budget = 1536 * 1024 * 1024usize;
+            let n_streams = streams.len();
+            for (si, st) in streams.iter().enumerate() {
+                let is_last_stream = si + 1 == n_streams;
+                if let Some(raw) = doc.giant_raw_flate_bytes(st) {
+                    crate::filter::flate::inflate_zlib_wave_pooled(
+                        raw,
+                        rem_budget,
+                        |wave_cks, recycle, is_stream_end| {
+                            if is_stream_end {
+                                if let Some(last) = wave_cks.last_mut() {
+                                    last.push(b'\n');
+                                }
+                            }
+                            let is_final = is_last_stream && is_stream_end;
+                            interp.execute_wave_chunks(
+                                wave_cks,
+                                recycle,
+                                is_final,
+                                &mut wave_st,
+                                &page.resources,
+                            )
+                        },
+                    )?;
+                } else {
+                    let mut cks = match doc.decode_stream_chunks(st, rem_budget) {
+                        Ok(c) => c,
+                        Err(e @ crate::error::PdfError::Limit(_)) => return Err(e),
+                        Err(_) => continue,
+                    };
+                    let got: usize = cks.iter().map(|c| c.len()).sum();
+                    rem_budget = rem_budget.saturating_sub(got);
+                    if let Some(last) = cks.last_mut() {
+                        last.push(b'\n');
+                    }
+                    let mut dummy_recycle = Vec::new();
+                    interp.execute_wave_chunks(
+                        &mut cks,
+                        &mut dummy_recycle,
+                        is_last_stream,
+                        &mut wave_st,
+                        &page.resources,
+                    )?;
+                }
+            }
+            // Flush any tiny tail or carried chunks if the last stream ended empty
+            if !wave_st.tail_buf.is_empty() || !wave_st.carry_pure.is_empty() {
+                let mut empty = Vec::new();
+                let mut dummy_recycle = Vec::new();
+                interp.execute_wave_chunks(
+                    &mut empty,
+                    &mut dummy_recycle,
+                    true,
+                    &mut wave_st,
+                    &page.resources,
+                )?;
+            }
+        } else {
+            let mut chunks = doc.read_page_content_chunks(page, 1536 * 1024 * 1024)?;
+            if chunks.len() == 1 {
+                interp.execute_stream(&chunks[0], &page.resources)?;
+            } else if chunks.len() >= 2 {
+                interp.execute_stream_chunks(&mut chunks, &page.resources)?;
+            }
         }
         interp.flush_pending_clip_fill();
         interp.render_annotations(page);
@@ -158,6 +291,9 @@ impl<'a> Interpreter<'a> {
 
     #[inline]
     pub fn flush_pending_clip_fill(&mut self) {
+        if !self.fill_batch.is_empty() {
+            self.flush_fill_batch();
+        }
         if self.dash_layer.active {
             self.surface.ensure_bg();
             self.dash_layer
@@ -173,6 +309,136 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// 10-core parallel flattening, tight analytical coverage rasterization, and disjoint-band
+    /// exact painter's-order compositing for queued filled vector shapes on high-res surfaces.
+    fn flush_fill_batch(&mut self) {
+        if self.fill_batch.is_empty() {
+            return;
+        }
+        let items = std::mem::take(&mut self.fill_batch);
+        self.surface.ensure_bg();
+        let w = self.surface.width;
+        let h = self.surface.height;
+        let bbox = [0, 0, w, h];
+        let flat_tol = if w.max(h) > 2000 { 0.35 } else { 0.22 };
+
+        if items.len() == 1 || self.surface.rgb8.is_none() {
+            let mut subs = std::mem::take(&mut self.flat_scratch);
+            for item in items {
+                flatten_path_into(&item.path, item.ctm, flat_tol, &mut subs);
+                if !fill_subpaths_micro_direct(
+                    &mut self.surface,
+                    &subs,
+                    bbox,
+                    item.rule,
+                    item.rgb,
+                    item.opacity,
+                    None,
+                ) {
+                    if let Some(mask) = rasterize_subpaths(&subs, w, h, bbox, item.rule) {
+                        fill_surface_solid(
+                            &mut self.surface,
+                            &mask,
+                            item.rgb,
+                            item.opacity,
+                            BlendMode::Normal,
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
+            self.flat_scratch = subs;
+            return;
+        }
+
+        // Stage 1: Flatten & rasterize all queued shapes in parallel across all CPU cores!
+        let n = items.len();
+        let masks_mut: Vec<std::sync::Mutex<Option<crate::render::raster::CoverageMask>>> =
+            (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+        let items_ref = &items;
+        crate::pool::parallel_for(n, |i| {
+            let item = &items_ref[i];
+            let subs = flatten_path(&item.path, item.ctm, flat_tol);
+            let m = rasterize_subpaths(&subs, w, h, bbox, item.rule);
+            *masks_mut[i].lock().unwrap() = m;
+        });
+
+        let mut layers: Vec<(crate::render::raster::CoverageMask, [f32; 3], f32)> =
+            Vec::with_capacity(n);
+        let mut min_y = h;
+        let mut max_y = 0usize;
+        for (i, mm) in masks_mut.into_iter().enumerate() {
+            if let Some(m) = mm.into_inner().unwrap() {
+                if m.x0 < m.x1 && m.y0 < m.y1 {
+                    if m.y0 < min_y { min_y = m.y0; }
+                    if m.y1 > max_y { max_y = m.y1; }
+                    layers.push((m, items[i].rgb, items[i].opacity));
+                }
+            }
+        }
+        if layers.is_empty() || min_y >= max_y {
+            return;
+        }
+
+        // Stage 2: Composite all masks onto `rgb8` in EXACT painter's order across disjoint horizontal bands!
+        let rgb8 = self.surface.rgb8.as_mut().unwrap();
+        let n_threads = crate::pool::num_threads().min((max_y - min_y).max(1));
+        let span_h = max_y - min_y;
+        let rows_per = (span_h + n_threads - 1) / n_threads;
+        let n_bands = (span_h + rows_per - 1) / rows_per;
+        let dst_ptr = rgb8.as_mut_ptr() as usize;
+        let layers_ref = &layers;
+
+        crate::pool::parallel_for(n_bands, |tid| {
+            let r0 = min_y + tid * rows_per;
+            let r1 = (r0 + rows_per).min(max_y);
+            for (mask, rgb, opacity) in layers_ref {
+                let lo = r0.max(mask.y0);
+                let hi = r1.min(mask.y1);
+                if lo >= hi {
+                    continue;
+                }
+                let mw = mask.x1 - mask.x0;
+                let sr = rgb[0];
+                let sg = rgb[1];
+                let sb = rgb[2];
+                let sr_u8 = (sr.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                let sg_u8 = (sg.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                let sb_u8 = (sb.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                let op = *opacity;
+                for y in lo..hi {
+                    let mrow = (y - mask.y0) * mw;
+                    let cov_row = &mask.cov[mrow..mrow + mw];
+                    let dst_row = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (dst_ptr as *mut u8).add((y * w + mask.x0) * 3),
+                            mw * 3,
+                        )
+                    };
+                    for (dx, &c) in cov_row.iter().enumerate() {
+                        if c <= 1e-6 {
+                            continue;
+                        }
+                        let a_s = (c * op).clamp(0.0, 1.0);
+                        let o = dx * 3;
+                        if a_s >= 0.99999 {
+                            dst_row[o] = sr_u8;
+                            dst_row[o + 1] = sg_u8;
+                            dst_row[o + 2] = sb_u8;
+                        } else {
+                            let inv = 1.0 - a_s;
+                            let a255 = a_s * 255.0;
+                            dst_row[o] = (dst_row[o] as f32 * inv + sr * a255 + 0.5) as u8;
+                            dst_row[o + 1] = (dst_row[o + 1] as f32 * inv + sg * a255 + 0.5) as u8;
+                            dst_row[o + 2] = (dst_row[o + 2] as f32 * inv + sb * a255 + 0.5) as u8;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     /// Zero-allocation fast content stream interpreter!
     /// Numeric operands & hot path/color/state/text operators (`m, l, c, v, y, h, re, f, f*, S, rg, RG,
     /// sc, SC, scn, SCN, g, G, k, K, w, J, j, M, q, Q, cm, W, W*, n, BT, ET, Td, TD, Tm, T*`) run on a
@@ -183,9 +449,9 @@ impl<'a> Interpreter<'a> {
         // Type 3 glyphs, and patterns pass stack-allocated `PdfObj` resources that can reuse the
         // exact same stack address across sequential invocations.
         self.active_font = None;
-        // For huge top-level streams (>= 16 MB, e.g. `abismo` 515 MB / `helipuerto` 685 MB),
+        // For large top-level streams (>= 4 MB, e.g. `abismo` / `helipuerto`),
         // run our Blelloch parallel pure-segment executor across all CPU cores!
-        let res = if data.len() >= 16 * 1024 * 1024
+        let res = if data.len() >= 4 * 1024 * 1024
             && self.form_depth == 0
             && self.hidden_depth == 0
             && self.surface.isolated
@@ -210,6 +476,11 @@ impl<'a> Interpreter<'a> {
         let mut next_par_path_probe = 0usize;
 
         while pos < len {
+            if let Some(ref sp) = self.spec {
+                if sp.aborted {
+                    return Ok(());
+                }
+            }
             // Skip whitespace and `%comment` inline
             loop {
                 while pos < len && is_whitespace(data[pos]) {
@@ -227,12 +498,12 @@ impl<'a> Interpreter<'a> {
                 break;
             }
 
-            // 10-core parallel parser (and direct parse+stroke!) for giant pure path-construction runs (>= 2 MB)!
+            // 10-core parallel parser (and direct parse+stroke!) for giant pure path-construction runs (>= 1 MB)!
             if self.form_depth == 0
                 && operands.is_empty()
                 && n_nums == 0
                 && pos >= next_par_path_probe
-                && len - pos >= 2 * 1024 * 1024
+                && len - pos >= 1024 * 1024
             {
                 if let Some(consumed) = self.try_parallel_path_run_or_stroke(&data[pos..]) {
                     pos += consumed;
@@ -271,10 +542,64 @@ impl<'a> Interpreter<'a> {
                 }
             }
 
-            // Fast operator word (starts with non-delimiter, non-number)
+            // Fast inline 1-byte path-construction operators (`m`, `l`, `c`, `v`, `y`, `h`) ->
+            // bypasses `match word` and `dispatch_fast_numeric` on 25M+ path ops!
             if !is_delimiter(b) {
+                if operands.is_empty() && (pos + 1 == len || is_ws_or_delim(data[pos + 1])) {
+                    match b {
+                        b'm' if n_nums == 2 => {
+                            self.path.move_to(nums[0], nums[1]);
+                            n_nums = 0;
+                            pos += 1;
+                            continue;
+                        }
+                        b'l' if n_nums == 2 => {
+                            self.path.line_to(nums[0], nums[1]);
+                            n_nums = 0;
+                            pos += 1;
+                            continue;
+                        }
+                        b'c' if n_nums == 6 => {
+                            self.path.cubic_to(nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]);
+                            n_nums = 0;
+                            pos += 1;
+                            continue;
+                        }
+                        b'v' if n_nums == 4 => {
+                            let (cx, cy) = (self.path.cur_x, self.path.cur_y);
+                            self.path.cubic_to(cx, cy, nums[0], nums[1], nums[2], nums[3]);
+                            n_nums = 0;
+                            pos += 1;
+                            continue;
+                        }
+                        b'y' if n_nums == 4 => {
+                            self.path.cubic_to(nums[0], nums[1], nums[2], nums[3], nums[2], nums[3]);
+                            n_nums = 0;
+                            pos += 1;
+                            continue;
+                        }
+                        b'h' if n_nums == 0 => {
+                            self.path.close();
+                            pos += 1;
+                            continue;
+                        }
+                        b'f' | b'F' if n_nums == 0 => {
+                            if let Some(ref mut sp) = self.spec {
+                                sp.read_before_write |= (1 | 8) & !sp.written;
+                            }
+                            if self.hidden_depth == 0 {
+                                self.paint_fill(FillRule::NonZero, resources);
+                            }
+                            self.apply_pending_clip();
+                            self.path.clear();
+                            pos += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 let start = pos;
-                while pos < len && !is_whitespace(data[pos]) && !is_delimiter(data[pos]) {
+                while pos < len && !is_ws_or_delim(data[pos]) {
                     pos += 1;
                 }
                 let word = &data[start..pos];
@@ -298,6 +623,10 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                     b"BI" => {
+                        if let Some(ref mut sp) = self.spec {
+                            sp.aborted = true;
+                            return Ok(());
+                        }
                         n_nums = 0;
                         operands.clear();
                         let mut lex = Lexer::new(data, pos);
@@ -312,6 +641,15 @@ impl<'a> Interpreter<'a> {
                         } else {
                             pos = lex.pos;
                         }
+                    }
+                    b"BT" if operands.is_empty() && n_nums == 0 => {
+                        // Ultra-fast fused `BT /Font sz Tf x y Td (plain_str) Tj ET` path!
+                        // Eliminates 6 outer-loop dispatches and matrix round-trips on 1.5M+ labels!
+                        if let Some(next_pos) = self.try_fused_bt_tf_td_tj_et(data, pos, resources) {
+                            pos = next_pos;
+                            continue;
+                        }
+                        self.dispatch_fast_numeric(b"BT", &[], resources);
                     }
                     _ => {
                         if operands.is_empty() && self.dispatch_fast_numeric(word, &nums[..n_nums], resources) {
@@ -359,6 +697,11 @@ impl<'a> Interpreter<'a> {
                                         self.state.text.font_name.extend_from_slice(name_slice);
                                     }
                                     self.state.text.font_size = sz;
+                                    if let Some(ref mut sp) = self.spec {
+                                        if self.stack.is_empty() {
+                                            sp.written |= 4;
+                                        }
+                                    }
                                     pos = p_op + 2;
                                     continue;
                                 }
@@ -368,11 +711,54 @@ impl<'a> Interpreter<'a> {
                 }
             }
 
-            // 2) `(literal) Tj` or `<hex> Tj` (zero `PdfObj::Str` allocation!)
+            // 2) `(literal) Tj` or `<hex> Tj` (zero `PdfObj::Str` allocation AND zero-copy for plain ASCII literals!)
             if (b == b'(' || (b == b'<' && pos + 1 < len && data[pos + 1] != b'<'))
                 && operands.is_empty()
                 && n_nums == 0
             {
+                // Ultra-fast zero-copy path for plain `(abc)` literals without `\` or nested `(`!
+                if b == b'(' {
+                    let mut p = pos + 1;
+                    let mut plain = true;
+                    while p < len {
+                        let c = unsafe { *data.as_ptr().add(p) };
+                        if c == b')' {
+                            break;
+                        }
+                        if c == b'\\' || c == b'(' || c == b'\r' {
+                            plain = false;
+                            break;
+                        }
+                        p += 1;
+                    }
+                    if plain && p < len {
+                        let p_op = skip_ws_comments(data, p + 1);
+                        if p_op + 2 <= len
+                            && data[p_op] == b'T'
+                            && data[p_op + 1] == b'j'
+                            && (p_op + 2 == len
+                                || is_whitespace(data[p_op + 2])
+                                || is_delimiter(data[p_op + 2]))
+                        {
+                            if let Some(ref mut sp) = self.spec {
+                                sp.read_before_write |= (1 | 4 | 8) & !sp.written;
+                            }
+                            if self.dash_layer.active
+                                || self.deferred_clip.is_active()
+                                || !self.fill_batch.is_empty()
+                            {
+                                self.flush_pending_clip_fill();
+                            }
+                            if self.ensure_active_font(resources) {
+                                let cached = self.active_font.take().unwrap();
+                                self.render_glyph_run(&cached.2, &data[pos + 1..p], resources);
+                                self.active_font = Some(cached);
+                            }
+                            pos = p_op + 2;
+                            continue;
+                        }
+                    }
+                }
                 if let Some(p_after_str) = fast_read_string_into(data, pos, &mut self.str_scratch) {
                     let p_op = skip_ws_comments(data, p_after_str);
                     if p_op + 2 <= len
@@ -382,11 +768,21 @@ impl<'a> Interpreter<'a> {
                             || is_whitespace(data[p_op + 2])
                             || is_delimiter(data[p_op + 2]))
                     {
-                        self.flush_pending_clip_fill();
-                        if let Some(font) = self.resolve_current_font(resources) {
+                        if let Some(ref mut sp) = self.spec {
+                            sp.read_before_write |= (1 | 4 | 8) & !sp.written;
+                        }
+                        if self.dash_layer.active
+                            || self.deferred_clip.is_active()
+                            || !self.fill_batch.is_empty()
+                        {
+                            self.flush_pending_clip_fill();
+                        }
+                        if self.ensure_active_font(resources) {
+                            let cached = self.active_font.take().unwrap();
                             let tmp = std::mem::take(&mut self.str_scratch);
-                            self.render_glyph_run(&font, &tmp, resources);
+                            self.render_glyph_run(&cached.2, &tmp, resources);
                             self.str_scratch = tmp;
+                            self.active_font = Some(cached);
                         }
                         pos = p_op + 2;
                         continue;
@@ -405,9 +801,21 @@ impl<'a> Interpreter<'a> {
                             || is_whitespace(data[p_op + 2])
                             || is_delimiter(data[p_op + 2]))
                     {
-                        self.flush_pending_clip_fill();
-                        let font = self.resolve_current_font(resources);
-                        let vertical = font.as_ref().map(|f| f.is_vertical()).unwrap_or(false);
+                        if let Some(ref mut sp) = self.spec {
+                            sp.read_before_write |= (1 | 4 | 8) & !sp.written;
+                        }
+                        if self.dash_layer.active
+                            || self.deferred_clip.is_active()
+                            || !self.fill_batch.is_empty()
+                        {
+                            self.flush_pending_clip_fill();
+                        }
+                        let cached = if self.ensure_active_font(resources) {
+                            self.active_font.take()
+                        } else {
+                            None
+                        };
+                        let vertical = cached.as_ref().map(|c| c.2.is_vertical()).unwrap_or(false);
                         let fs = self.state.text.font_size;
                         let hs = self.state.text.h_scale / 100.0;
                         let mut ap = pos + 1;
@@ -417,13 +825,46 @@ impl<'a> Interpreter<'a> {
                                 break;
                             }
                             let ab = data[ap];
-                            if ab == b'(' || ab == b'<' {
+                            if ab == b'(' {
+                                // Fast zero-copy plain `(...)` inside `[...] TJ`!
+                                let mut pe = ap + 1;
+                                let mut plain = true;
+                                while pe < p_end_arr - 1 {
+                                    let c = unsafe { *data.as_ptr().add(pe) };
+                                    if c == b')' {
+                                        break;
+                                    }
+                                    if c == b'\\' || c == b'(' || c == b'\r' {
+                                        plain = false;
+                                        break;
+                                    }
+                                    pe += 1;
+                                }
+                                if plain && pe < p_end_arr - 1 {
+                                    if let Some(ref c) = cached {
+                                        self.render_glyph_run(&c.2, &data[ap + 1..pe], resources);
+                                    }
+                                    ap = pe + 1;
+                                    continue;
+                                }
                                 if let Some(next_p) =
                                     fast_read_string_into(data, ap, &mut self.str_scratch)
                                 {
-                                    if let Some(ref f) = font {
+                                    if let Some(ref c) = cached {
                                         let tmp = std::mem::take(&mut self.str_scratch);
-                                        self.render_glyph_run(f, &tmp, resources);
+                                        self.render_glyph_run(&c.2, &tmp, resources);
+                                        self.str_scratch = tmp;
+                                    }
+                                    ap = next_p;
+                                    continue;
+                                }
+                            } else if ab == b'<' {
+                                if let Some(next_p) =
+                                    fast_read_string_into(data, ap, &mut self.str_scratch)
+                                {
+                                    if let Some(ref c) = cached {
+                                        let tmp = std::mem::take(&mut self.str_scratch);
+                                        self.render_glyph_run(&c.2, &tmp, resources);
                                         self.str_scratch = tmp;
                                     }
                                     ap = next_p;
@@ -445,6 +886,9 @@ impl<'a> Interpreter<'a> {
                                 }
                             }
                             ap += 1;
+                        }
+                        if cached.is_some() {
+                            self.active_font = cached;
                         }
                         pos = p_op + 2;
                         continue;
@@ -483,6 +927,1020 @@ impl<'a> Interpreter<'a> {
         Ok(())
     }
 
+    /// Zero-copy parallel chunked stream executor!
+    /// Aligns chunk boundaries with ~150-byte prefix copies onto safe paint (`f`/`S`/`ET`) or subpath (`h`/`re`) cuts,
+    /// eliminating the 515 MB contiguous copy AND `find_safe_paint_cut` 32 MB serial scans!
+    pub fn execute_stream_chunks(&mut self, chunks: &mut Vec<Vec<u8>>, resources: &PdfObj) -> Result<()> {
+        let mut wave_st = WaveExecState::new();
+        let mut recycle = Vec::new();
+        self.execute_wave_chunks(chunks, &mut recycle, true, &mut wave_st, resources)
+    }
+
+    /// Persistent wave-pipelined chunk executor: executes a wave of decoded chunks while reusing
+    /// `wave_st.layer_pool` across waves, carrying tiny partial operators (`tail_buf`) and any
+    /// cross-wave open giant pure-path chunks (`carry_pure`) with ZERO extra RAM overhead!
+    fn execute_wave_chunks(
+        &mut self,
+        chunks: &mut Vec<Vec<u8>>,
+        recycle_bin: &mut Vec<Vec<u8>>,
+        is_final: bool,
+        wave_st: &mut WaveExecState,
+        resources: &PdfObj,
+    ) -> Result<()> {
+        self.active_font = None;
+        let n_threads = crate::pool::num_threads();
+
+        // Take any carried pure-path chunks and partial tail from the previous wave
+        let mut prev_carry = std::mem::take(&mut wave_st.carry_pure);
+        let mut bridge: Vec<u8> = Vec::new();
+        let mut first_start = 0usize;
+
+        if !wave_st.tail_buf.is_empty() {
+            bridge = std::mem::take(&mut wave_st.tail_buf);
+            if !chunks.is_empty() && !chunks[0].is_empty() {
+                let next = &chunks[0];
+                let lim16 = next.len().min(16 * 1024);
+                let cut = find_safe_paint_cut(next, 0, lim16)
+                    .or_else(|| find_subpath_end_cut(next, 0, lim16))
+                    .or_else(|| {
+                        let lim256 = next.len().min(256 * 1024);
+                        find_safe_paint_cut(next, 0, lim256)
+                            .or_else(|| find_subpath_end_cut(next, 0, lim256))
+                    });
+                if let Some(c) = cut {
+                    bridge.extend_from_slice(&next[..c]);
+                    first_start = c;
+                } else {
+                    bridge.extend_from_slice(next);
+                    first_start = next.len();
+                }
+            }
+        }
+
+        // 1) Parallel zero-copy boundary alignment across `chunks[0..m]`!
+        let m = chunks.len();
+        let cut_offsets: Vec<std::sync::atomic::AtomicUsize> = (0..m)
+            .map(|_| std::sync::atomic::AtomicUsize::new(usize::MAX))
+            .collect();
+        if m >= 2 {
+            let chunks_ref: &[Vec<u8>] = chunks;
+            crate::pool::parallel_for(m - 1, |ci| {
+                let next = &chunks_ref[ci + 1];
+                if next.is_empty() {
+                    cut_offsets[ci].store(0, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+                let lim16 = next.len().min(16 * 1024);
+                let c = find_safe_paint_cut(next, 0, lim16)
+                    .or_else(|| find_subpath_end_cut(next, 0, lim16))
+                    .or_else(|| {
+                        let lim256 = next.len().min(256 * 1024);
+                        find_safe_paint_cut(next, 0, lim256)
+                            .or_else(|| find_subpath_end_cut(next, 0, lim256))
+                    });
+                if let Some(v) = c {
+                    cut_offsets[ci].store(v, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
+
+        let mut starts = vec![0usize; m];
+        if m > 0 {
+            starts[0] = first_start;
+        }
+        let mut merged_mask = vec![false; m];
+        for ci in 0..m.saturating_sub(1) {
+            let cut = cut_offsets[ci].load(std::sync::atomic::Ordering::Relaxed);
+            if cut != usize::MAX && cut <= chunks[ci + 1].len() {
+                let mut target = ci;
+                while target > 0 && merged_mask[target] {
+                    target -= 1;
+                }
+                if target == 0 && starts[0] == chunks[0].len() && !bridge.is_empty() {
+                    bridge.extend_from_slice(&chunks[ci + 1][..cut]);
+                } else {
+                    let (left, right) = chunks.split_at_mut(ci + 1);
+                    left[target].extend_from_slice(&right[0][..cut]);
+                }
+                starts[ci + 1] = cut;
+            } else {
+                let mut target = ci;
+                while target > 0 && merged_mask[target] {
+                    target -= 1;
+                }
+                if target == 0 && starts[0] == chunks[0].len() && !bridge.is_empty() {
+                    bridge.extend_from_slice(&chunks[ci + 1][starts[ci + 1]..]);
+                } else {
+                    let (left, right) = chunks.split_at_mut(ci + 1);
+                    left[target].extend_from_slice(&right[0][starts[ci + 1]..]);
+                }
+                starts[ci + 1] = chunks[ci + 1].len();
+                merged_mask[ci + 1] = true;
+            }
+        }
+
+        // Collect non-empty slices: `prev_carry` + `bridge` + `chunks`
+        let mut raw_segs: Vec<&[u8]> = Vec::with_capacity(prev_carry.len() + m + 2);
+        for pc in &prev_carry {
+            if !pc.is_empty() {
+                raw_segs.push(pc.as_slice());
+            }
+        }
+        if !bridge.is_empty() {
+            raw_segs.push(bridge.as_slice());
+        }
+        for (c, &s) in chunks.iter().zip(starts.iter()) {
+            if s < c.len() {
+                raw_segs.push(&c[s..]);
+            }
+        }
+        if raw_segs.is_empty() {
+            recycle_bin.extend(prev_carry.drain(..));
+            return Ok(());
+        }
+
+        // If `!is_final`, trim the tiny trailing partial command after the last safe cut into `wave_st.tail_buf`
+        if !is_final {
+            if let Some(last) = raw_segs.pop() {
+                let search_from = last.len().saturating_sub(256 * 1024);
+                let cut_opt = rfind_safe_paint_cut(&last[search_from..])
+                    .or_else(|| rfind_subpath_end_cut(&last[search_from..], last.len() - search_from))
+                    .map(|rel| search_from + rel);
+                if let Some(cut) = cut_opt {
+                    if cut > 0 {
+                        raw_segs.push(&last[..cut]);
+                    }
+                    if cut < last.len() {
+                        wave_st.tail_buf.extend_from_slice(&last[cut..]);
+                    }
+                } else {
+                    wave_st.tail_buf.extend_from_slice(last);
+                }
+            }
+        }
+        if raw_segs.is_empty() {
+            recycle_bin.extend(prev_carry.drain(..));
+            return Ok(());
+        }
+
+        if n_threads < 2
+            || self.form_depth != 0
+            || self.hidden_depth != 0
+            || !self.surface.isolated
+            || self.surface.knockout
+            || self.surface.width * self.surface.height > 4_000_000
+        {
+            for seg in raw_segs {
+                self.execute_stream_serial(seg, resources)?;
+            }
+            recycle_bin.extend(prev_carry.drain(..));
+            self.active_font = None;
+            return Ok(());
+        }
+
+        // Subdivide large non-open-path chunks (> 5 MB) into ~3.2 MB pieces in parallel
+        // so heterogeneous P+E cores stay 100% balanced even across mixed building/text chunks!
+        let sub_cuts: Vec<std::sync::Mutex<Vec<usize>>> = (0..raw_segs.len())
+            .map(|_| std::sync::Mutex::new(Vec::new()))
+            .collect();
+        {
+            let raw_ref = &raw_segs;
+            crate::pool::parallel_for(raw_segs.len(), |ri| {
+                let s = raw_ref[ri];
+                if s.len() <= 5_000_000 {
+                    return;
+                }
+                if s[..128].iter().all(|&b| is_pure_path_byte(b)) {
+                    return;
+                }
+                let pieces = (s.len() / 3_200_000).max(2);
+                let step = s.len() / pieces;
+                let mut v = Vec::new();
+                let mut last = 0usize;
+                for p in 1..pieces {
+                    let approx = p * step;
+                    if approx <= last + 512 * 1024 {
+                        continue;
+                    }
+                    let lim = (approx + 64 * 1024).min(s.len());
+                    if let Some(c) = find_safe_paint_cut(s, approx, lim) {
+                        if c > last + 512 * 1024 && c + 64 * 1024 < s.len() {
+                            v.push(c);
+                            last = c;
+                        }
+                    }
+                }
+                if !v.is_empty() {
+                    *sub_cuts[ri].lock().unwrap() = v;
+                }
+            });
+        }
+        let mut segs: Vec<&[u8]> = Vec::with_capacity(raw_segs.len() * 2);
+        for (s, mc) in raw_segs.into_iter().zip(sub_cuts.into_iter()) {
+            let cs = mc.into_inner().unwrap();
+            if cs.is_empty() {
+                segs.push(s);
+            } else {
+                let mut prev = 0usize;
+                for c in cs {
+                    segs.push(&s[prev..c]);
+                    prev = c;
+                }
+                if prev < s.len() {
+                    segs.push(&s[prev..]);
+                }
+            }
+        }
+
+        // On the final wave, split the very last segment near its tail so a tiny witness block
+        // doesn't serialize a whole chunk!
+        if is_final {
+            if let Some(&last_seg) = segs.last() {
+                if last_seg.len() > 2 * 1024 * 1024 {
+                    let near_tail = last_seg.len() - 512 * 1024;
+                    if let Some(c) = find_safe_paint_cut(last_seg, near_tail, last_seg.len() - 64 * 1024) {
+                        if c > 512 * 1024 && c < last_seg.len() {
+                            segs.pop();
+                            segs.push(&last_seg[..c]);
+                            segs.push(&last_seg[c..]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pre-warm fonts in `resources` ONCE across all waves!
+        if !wave_st.fonts_warmed {
+            wave_st.fonts_warmed = true;
+            if let Some(fdict_raw) = resources.dict_get(b"Font") {
+                if let Ok(fdict) = self.doc.resolve(fdict_raw) {
+                    if let Some(entries) = fdict.as_dict() {
+                        for (_, v) in entries {
+                            if let Some((obj_num, _)) = v.as_ref() {
+                                if !self.cache.fonts.contains_key(&obj_num) {
+                                    if let Ok(f) = PdfFont::from_obj(self.doc, v) {
+                                        self.cache.fonts.insert(obj_num, Arc::new(f));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let w = self.surface.width;
+        let h = self.surface.height;
+        let total_px = w * h;
+        let batch_cap = if n_threads >= 6 { n_threads * 2 - 2 } else { n_threads };
+        let layer_pool = &mut wave_st.layer_pool;
+
+        let is_pure_path_head = |s: &[u8]| -> bool {
+            s.len() >= 128 && s[..128].iter().all(|&b| is_pure_path_byte(b))
+        };
+        let is_pure_path_tail = |s: &[u8]| -> bool {
+            s.len() >= 512 * 1024 && s[s.len() - 256..].iter().all(|&b| is_pure_path_byte(b))
+        };
+
+        let mut carry_out_slices: Vec<(usize, usize)> = Vec::new();
+        let mut idx = 0usize;
+        while idx < segs.len() {
+
+            // Mixed segment with non-path prefix + giant pure-path tail: split cleanly!
+            if !is_pure_path_head(segs[idx]) && is_pure_path_tail(segs[idx]) {
+                if let Some(p_start) = rfind_pure_path_tail_start(segs[idx]) {
+                    let s = segs[idx];
+                    if p_start > 0 && s.len() - p_start >= 1024 {
+                        let prefix = &s[..p_start];
+                        let tail = &s[p_start..];
+                        let piece = (prefix.len() / n_threads).clamp(256 * 1024, 2 * 1024 * 1024);
+                        let mut repl = subdivide_slice_for_parallel(prefix, piece);
+                        repl.push(tail);
+                        segs.splice(idx..=idx, repl);
+                        continue;
+                    }
+                }
+            }
+
+            // Fast multi-chunk direct stroke for giant paths spanning 1+ chunks (pooled, zero-`PathOp`!)
+            if is_pure_path_head(segs[idx]) {
+                match self.try_parallel_path_chunks_stroke(&segs[idx..]) {
+                    MultiPathOutcome::Stroked(consumed_segs, trailing_opt) => {
+                        if let Some(tr) = trailing_opt {
+                            let trimmed = tr.trim_ascii_start();
+                            if !trimmed.is_empty() {
+                                let last_i = idx + consumed_segs - 1;
+                                if !is_pure_path_head(trimmed) && trimmed.len() > 768 * 1024 {
+                                    let piece = (trimmed.len() / n_threads).clamp(256 * 1024, 2 * 1024 * 1024);
+                                    let repl = subdivide_slice_for_parallel(trimmed, piece);
+                                    segs.splice(last_i..=last_i, repl);
+                                } else {
+                                    segs[last_i] = trimmed;
+                                }
+                                idx = last_i;
+                                continue;
+                            }
+                        }
+                        idx += consumed_segs;
+                        continue;
+                    }
+                    MultiPathOutcome::OpenPureToEnd if !is_final => {
+                        // Entire remainder `segs[idx..]` is an open giant pure path continuing into the next wave!
+                        // Defer it untouched so Wave `w+1` strokes or fills ALL chunks together with 0 assumptions!
+                        for &s in &segs[idx..] {
+                            carry_out_slices.push((s.as_ptr() as usize, s.len()));
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+
+            // Can we launch a zero-prescan Speculative Parallel Batch here?
+            let base_ok = self.path.is_empty()
+                && self.pending_clip.is_none()
+                && self.state.blend_mode == BlendMode::Normal
+                && self.state.soft_mask.is_none()
+                && self.state.fill_pattern.is_none()
+                && self.state.stroke_pattern.is_none()
+                && self.state.fill_alpha >= 0.9999
+                && self.state.stroke_alpha >= 0.9999
+                && !is_pure_path_head(segs[idx])
+                && !is_pure_path_tail(segs[idx])
+                && !is_spec_head_impure(segs[idx]);
+
+            // Collect up to `batch_cap` candidate segments (stopping before any giant path chunk!)
+            let mut end_run = idx;
+            if base_ok {
+                while end_run < segs.len()
+                    && (end_run - idx) < batch_cap
+                    && !is_pure_path_head(segs[end_run])
+                    && !is_pure_path_tail(segs[end_run])
+                {
+                    end_run += 1;
+                }
+            }
+            let run_len = end_run - idx;
+            // If we have fewer chunks than `batch_cap` (e.g. 10 chunks on 8P+2E cores totaling >= 8 MB),
+            // dynamically subdivide the large segments so P-cores take 2 pieces and E-cores never stall the tail!
+            let run_bytes: usize = segs[idx..end_run].iter().map(|s| s.len()).sum();
+            let want_split = base_ok
+                && ((run_len >= 1 && run_len < n_threads && run_bytes >= 1024 * 1024)
+                    || (run_len >= n_threads && run_len < batch_cap && run_bytes >= 8 * 1024 * 1024));
+            if want_split {
+                let target_cnt = if run_bytes >= 8 * 1024 * 1024 { batch_cap } else { n_threads };
+                let target_piece = (run_bytes / target_cnt).clamp(256 * 1024, 2 * 1024 * 1024);
+                let mut expanded: Vec<&[u8]> = Vec::with_capacity(target_cnt + 4);
+                let mut did_split = false;
+                for &s in &segs[idx..end_run] {
+                    if s.len() > target_piece * 3 / 2 {
+                        let parts = subdivide_slice_for_parallel(s, target_piece);
+                        if parts.len() > 1 {
+                            did_split = true;
+                        }
+                        expanded.extend(parts);
+                    } else {
+                        expanded.push(s);
+                    }
+                }
+                if did_split {
+                    segs.splice(idx..end_run, expanded);
+                    continue;
+                }
+            }
+            if run_len < 2 {
+                self.execute_stream_serial(segs[idx], resources)?;
+                idx += 1;
+                continue;
+            }
+
+            self.flush_pending_clip_fill();
+            while layer_pool.len() < run_len {
+                layer_pool.push((Vec::new(), 0, 0));
+            }
+
+            // Predict entry states in ~1 µs per segment by scanning ONLY the last 2 KB of each segment!
+            let mut pred_states = Vec::with_capacity(run_len);
+            let mut cur_pred = self.state.clone();
+            for k in 0..run_len {
+                pred_states.push(cur_pred.clone());
+                predict_tail_state(segs[idx + k], &mut cur_pred);
+            }
+
+            let base_ctm = self.base_ctm;
+            let doc_ref = self.doc;
+            let shared_fonts = self.cache.fonts.clone();
+            let states_ref = &pred_states;
+
+            struct WorkerOut {
+                buf: Vec<[f32; 4]>,
+                dirty_y0: usize,
+                dirty_y1: usize,
+                valid_pure: bool,
+                read_before_write: u8,
+                exit_state: GraphicsState,
+            }
+            let active_in: Vec<std::sync::Mutex<(Vec<[f32; 4]>, usize, usize)>> = (0..run_len)
+                .map(|k| std::sync::Mutex::new(std::mem::take(&mut layer_pool[k])))
+                .collect();
+            let active_out: Vec<std::sync::Mutex<Option<WorkerOut>>> =
+                (0..run_len).map(|_| std::sync::Mutex::new(None)).collect();
+
+            let run_segs = &segs[idx..end_run];
+            // LPT scheduling: dispatch longest segments to P-cores first (keeps `outs[k]` in exact order!)
+            let mut dispatch_order: Vec<usize> = (0..run_len).collect();
+            dispatch_order.sort_unstable_by(|&a, &b| run_segs[b].len().cmp(&run_segs[a].len()));
+            let order_ref = &dispatch_order;
+            crate::pool::parallel_for(run_len, |oi| {
+                let k = order_ref[oi];
+                let (mut buf, py0, py1) = std::mem::take(&mut *active_in[k].lock().unwrap());
+                if buf.len() != total_px {
+                    buf = vec![[0.0, 0.0, 0.0, 0.0]; total_px];
+                } else if py0 < py1 {
+                    let y0 = py0.min(h);
+                    let y1 = py1.min(h);
+                    if y0 < y1 {
+                        buf[y0 * w..y1 * w].fill([0.0, 0.0, 0.0, 0.0]);
+                    }
+                }
+                let mut local_cache = RenderCache {
+                    fonts: shared_fonts.clone(),
+                    ..RenderCache::default()
+                };
+                let mut sub = Interpreter {
+                    doc: doc_ref,
+                    cache: &mut local_cache,
+                    surface: Surface {
+                        width: w,
+                        height: h,
+                        pixels: buf,
+                        rgb8: None,
+                        initial_backdrop: None,
+                        group_shape: None,
+                        group_alpha: None,
+                        isolated: true,
+                        knockout: false,
+                        pending_bg: None,
+                        premul: true,
+                        dirty_y0: h,
+                        dirty_y1: 0,
+                    },
+                    base_ctm,
+                    state: states_ref[k].clone(),
+                    stack: Vec::with_capacity(8),
+                    path: Path::new(),
+                    pending_clip: None,
+                    text_clip_path: Path::new(),
+                    form_depth: 1,
+                    screen_scale: 1.0,
+                    oc_stack: Vec::new(),
+                    hidden_depth: 0,
+                    bx_depth: 0,
+                    deferred_clip: DeferredClipFill::new(),
+                    clip_scratch: ClipScratch::new(),
+                    dash_layer: DeferredDashLayer::new(),
+                    in_type3_d1: false,
+                    active_font: None,
+                    flat_scratch: Vec::with_capacity(8),
+                    str_scratch: Vec::with_capacity(128),
+                    stroke_pool: Vec::new(),
+                    fill_batch: Vec::new(),
+                    spec: Some(SpecGuard::default()),
+                };
+                let ok_exec = sub.execute_stream_serial(run_segs[k], resources).is_ok();
+                sub.flush_pending_clip_fill();
+                let sp = sub.spec.unwrap();
+                let valid_pure = ok_exec
+                    && !sp.aborted
+                    && sp.bt_depth == 0
+                    && sub.stack.is_empty()
+                    && sub.path.is_empty()
+                    && sub.pending_clip.is_none();
+                *active_out[k].lock().unwrap() = Some(WorkerOut {
+                    buf: sub.surface.pixels,
+                    dirty_y0: sub.surface.dirty_y0,
+                    dirty_y1: sub.surface.dirty_y1,
+                    valid_pure,
+                    read_before_write: sp.read_before_write,
+                    exit_state: sub.state,
+                });
+            });
+
+            // Validate speculative results in exact sequential order (`0..run_len`)!
+            let mut outs: Vec<WorkerOut> = active_out
+                .into_iter()
+                .map(|m| m.into_inner().unwrap().unwrap())
+                .collect();
+            let mut valid_len = 0usize;
+            let mut cur_state = self.state.clone();
+            for k in 0..run_len {
+                let wo = &outs[k];
+                if !wo.valid_pure {
+                    break;
+                }
+                let rbw = wo.read_before_write;
+                let ps = &pred_states[k];
+                let state_ok = ((rbw & 1) == 0 || ps.fill_color == cur_state.fill_color)
+                    && ((rbw & 8) == 0 || cs_eq(&ps.fill_cs, &cur_state.fill_cs))
+                    && ((rbw & 2) == 0 || ps.stroke_color == cur_state.stroke_color)
+                    && ((rbw & 16) == 0 || cs_eq(&ps.stroke_cs, &cur_state.stroke_cs))
+                    && ((rbw & 4) == 0
+                        || (ps.text.font_name == cur_state.text.font_name
+                            && (ps.text.font_size - cur_state.text.font_size).abs() < 1e-9))
+                    && ((rbw & 32) == 0
+                        || (ps.text.leading - cur_state.text.leading).abs() < 1e-9);
+                if !state_ok {
+                    break;
+                }
+                // Commit worker `k`'s exact exit state into `cur_state`!
+                cur_state.fill_cs = wo.exit_state.fill_cs.clone();
+                cur_state.fill_color = wo.exit_state.fill_color.clone();
+                cur_state.stroke_cs = wo.exit_state.stroke_cs.clone();
+                cur_state.stroke_color = wo.exit_state.stroke_color.clone();
+                cur_state.text.font_name = wo.exit_state.text.font_name.clone();
+                cur_state.text.font_size = wo.exit_state.text.font_size;
+                cur_state.text.leading = wo.exit_state.text.leading;
+                valid_len += 1;
+            }
+
+            // Always return ALL buffers + dirty bounds to `layer_pool` (even aborted ones, so they get cleared!)
+            for (k, wo) in outs.drain(..).enumerate() {
+                layer_pool[k] = (wo.buf, wo.dirty_y0, wo.dirty_y1);
+            }
+
+            if valid_len > 0 {
+                // Dirty-band parallel premultiplied compositing: each row ONLY visits layers touching it!
+                self.surface.ensure_bg();
+                let layers_slice = &layer_pool[..valid_len];
+                let mut min_y = h;
+                let mut max_y = 0usize;
+                for &(_, dy0, dy1) in layers_slice {
+                    if dy0 < dy1 {
+                        if dy0 < min_y { min_y = dy0; }
+                        if dy1 > max_y { max_y = dy1; }
+                    }
+                }
+                let max_y = max_y.min(h);
+                if min_y < max_y {
+                    let span_h = max_y - min_y;
+                    let rows_per = (span_h + n_threads - 1) / n_threads;
+                    let n_bands = (span_h + rows_per - 1) / rows_per;
+                    if let Some(ref mut rgb8) = self.surface.rgb8 {
+                        let dst_ptr = rgb8.as_mut_ptr() as usize;
+                        crate::pool::parallel_for(n_bands, |tid| {
+                            let r0 = min_y + tid * rows_per;
+                            let r1 = (r0 + rows_per).min(max_y);
+                            for &(ref layer, dy0, dy1) in layers_slice {
+                                let lo = r0.max(dy0);
+                                let hi = r1.min(dy1);
+                                if lo >= hi {
+                                    continue;
+                                }
+                                let p0 = lo * w;
+                                let p1 = hi * w;
+                                let src = &layer[p0..p1];
+                                let dst = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        (dst_ptr as *mut u8).add(p0 * 3),
+                                        (p1 - p0) * 3,
+                                    )
+                                };
+                                for (i, &s) in src.iter().enumerate() {
+                                    let a_s = s[3];
+                                    if a_s <= 0.0 {
+                                        continue;
+                                    }
+                                    let o = i * 3;
+                                    if a_s >= 0.99999 {
+                                        dst[o] = (s[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                        dst[o + 1] = (s[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                        dst[o + 2] = (s[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                    } else {
+                                        let inv = 1.0 - a_s;
+                                        dst[o] = (dst[o] as f32 * inv + s[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                                        dst[o + 1] = (dst[o + 1] as f32 * inv + s[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                                        dst[o + 2] = (dst[o + 2] as f32 * inv + s[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                                    }
+                                }
+                            }
+                        });
+                    } else {
+                        let dst_ptr = self.surface.pixels.as_mut_ptr() as usize;
+                        self.surface.mark_dirty_rows(min_y, max_y);
+                        crate::pool::parallel_for(n_bands, |tid| {
+                            let r0 = min_y + tid * rows_per;
+                            let r1 = (r0 + rows_per).min(max_y);
+                            for &(ref layer, dy0, dy1) in layers_slice {
+                                let lo = r0.max(dy0);
+                                let hi = r1.min(dy1);
+                                if lo >= hi {
+                                    continue;
+                                }
+                                let p0 = lo * w;
+                                let p1 = hi * w;
+                                let src = &layer[p0..p1];
+                                let dst = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        (dst_ptr as *mut [f32; 4]).add(p0),
+                                        p1 - p0,
+                                    )
+                                };
+                                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                                    let a_s = s[3];
+                                    if a_s <= 0.0 {
+                                        continue;
+                                    }
+                                    if a_s >= 0.99999 {
+                                        *d = s;
+                                    } else {
+                                        let a_b = d[3];
+                                        let a_r = a_b + a_s - a_b * a_s;
+                                        let inv = 1.0 / a_r;
+                                        let kb = a_b * (1.0 - a_s);
+                                        d[0] = (kb * d[0] + s[0]) * inv;
+                                        d[1] = (kb * d[1] + s[1]) * inv;
+                                        d[2] = (kb * d[2] + s[2]) * inv;
+                                        d[3] = a_r;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+                self.state = cur_state;
+                idx += valid_len;
+            } else {
+                // First segment in batch was genuinely impure -> run serially!
+                self.execute_stream_serial(segs[idx], resources)?;
+                idx += 1;
+            }
+        }
+        // Release borrows of `prev_carry`, `bridge`, and `chunks`, then zero-copy carry any open pure-path chunks!
+        drop(segs);
+        if !carry_out_slices.is_empty() {
+            for (ptr, len) in carry_out_slices {
+                if len == 0 {
+                    continue;
+                }
+                let mut moved = false;
+                for v in &mut prev_carry {
+                    if !v.is_empty() && v.as_ptr() as usize == ptr && v.len() == len {
+                        wave_st.carry_pure.push(std::mem::take(v));
+                        moved = true;
+                        break;
+                    }
+                }
+                if !moved {
+                    for v in chunks.iter_mut() {
+                        if !v.is_empty() && v.as_ptr() as usize == ptr && v.len() == len {
+                            wave_st.carry_pure.push(std::mem::take(v));
+                            moved = true;
+                            break;
+                        }
+                    }
+                }
+                if !moved {
+                    let s = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+                    wave_st.carry_pure.push(s.to_vec());
+                }
+            }
+        }
+        for v in prev_carry.drain(..) {
+            if v.capacity() >= 256 * 1024 {
+                recycle_bin.push(v);
+            }
+        }
+        self.active_font = None;
+        Ok(())
+    }
+
+    /// Direct zero-allocation parallel parse+stroke for a giant path spanning 1+ consecutive Flate chunks!
+    /// Uses persistent `self.stroke_pool` buffers, skips `delta` allocation/reduction for hairline DDA,
+    /// parses directly `&[u8] -> dda_hairline_segment` with ZERO `PathOp`/`Subpath` intermediates,
+    /// and returns `(consumed_segs, trailing_after_s)` so trailing paths continue directly without `Vec<PathOp>`!
+    fn try_parallel_path_chunks_stroke<'b>(
+        &mut self,
+        rem_segs: &[&'b [u8]],
+    ) -> MultiPathOutcome<'b> {
+        if rem_segs.is_empty()
+            || self.pending_clip.is_some()
+            || self.state.stroke_pattern.is_some()
+            || self.hidden_depth != 0
+        {
+            return MultiPathOutcome::NotApplicable;
+        }
+        // Check if `rem_segs[0]` starts as pure path bytes (handle tiny bridge slices < 128 B too!)
+        let is_pure_head_seg = |s: &[u8]| -> bool {
+            if s.is_empty() {
+                false
+            } else if s.len() < 128 {
+                s.iter().all(|&b| is_pure_path_byte(b))
+            } else {
+                s[..128].iter().all(|&b| is_pure_path_byte(b))
+            }
+        };
+        let is_pure_ends_seg = |s: &[u8]| -> bool {
+            if s.is_empty() {
+                true
+            } else if s.len() <= 256 {
+                s.iter().all(|&b| is_pure_path_byte(b))
+            } else {
+                s[..128].iter().all(|&b| is_pure_path_byte(b))
+                    && s[s.len() - 128..].iter().all(|&b| is_pure_path_byte(b))
+            }
+        };
+        if !is_pure_head_seg(rem_segs[0]) {
+            return MultiPathOutcome::NotApplicable;
+        }
+        // Bound `max_scan` in < 1 µs: stop at the FIRST chunk whose head OR tail isn't pure path bytes
+        // (avoids scanning 250 MB of unrelated future chunks on every call!).
+        let mut max_scan = 0usize;
+        for seg in rem_segs.iter().take(64) {
+            max_scan += 1;
+            if !is_pure_ends_seg(seg) {
+                break;
+            }
+        }
+        // Parallel scan across `rem_segs[..max_scan]`, sub-chunking large segments (> 4 MB) across ALL cores!
+        let mut scan_tasks: Vec<(usize, usize, usize)> = Vec::with_capacity(max_scan * 4);
+        let n_scan_threads = crate::pool::num_threads().max(1);
+        for (ci, seg) in rem_segs[..max_scan].iter().enumerate() {
+            if seg.len() > 4 * 1024 * 1024 && max_scan < n_scan_threads {
+                let parts = n_scan_threads;
+                let step = (seg.len() + parts - 1) / parts;
+                let mut s0 = 0usize;
+                while s0 < seg.len() {
+                    let s1 = (s0 + step).min(seg.len());
+                    scan_tasks.push((ci, s0, s1));
+                    s0 = s1;
+                }
+            } else {
+                scan_tasks.push((ci, 0, seg.len()));
+            }
+        }
+        let chunk_stops: Vec<std::sync::atomic::AtomicUsize> = (0..max_scan)
+            .map(|ci| std::sync::atomic::AtomicUsize::new(rem_segs[ci].len()))
+            .collect();
+        let tasks_ref = &scan_tasks;
+        crate::pool::parallel_for(scan_tasks.len(), |ti| {
+            let (ci, s0, s1) = tasks_ref[ti];
+            let seg = rem_segs[ci];
+            let mut prev = if s0 > 0 { seg[s0 - 1] } else { 0u8 };
+            for i in s0..s1 {
+                let b = seg[i];
+                if !is_pure_path_byte(b) || (prev == b'c' && b == b'm') {
+                    chunk_stops[ci].fetch_min(i, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+                prev = b;
+            }
+        });
+        let mut pure_chunks: Vec<&'b [u8]> = Vec::new();
+        let mut trailing_after_s: Option<&'b [u8]> = None;
+        let mut consumed = 0usize;
+        let mut saw_s = false;
+        let mut total_pure_bytes = 0usize;
+        for ci in 0..max_scan {
+            let seg = rem_segs[ci];
+            let stop_idx = chunk_stops[ci].load(std::sync::atomic::Ordering::Relaxed);
+            if stop_idx == seg.len() {
+                pure_chunks.push(seg);
+                total_pure_bytes += seg.len();
+                consumed += 1;
+            } else if stop_idx < seg.len()
+                && seg[stop_idx] == b'S'
+                && (stop_idx + 1 == seg.len()
+                    || is_whitespace(seg[stop_idx + 1])
+                    || is_delimiter(seg[stop_idx + 1]))
+            {
+                if stop_idx > 0 {
+                    pure_chunks.push(&seg[..stop_idx]);
+                    total_pure_bytes += stop_idx;
+                }
+                if stop_idx + 1 < seg.len() {
+                    trailing_after_s = Some(&seg[stop_idx + 1..]);
+                }
+                consumed += 1;
+                saw_s = true;
+                break;
+            } else {
+                return MultiPathOutcome::NotApplicable;
+            }
+        }
+        if !saw_s {
+            if consumed == rem_segs.len() && total_pure_bytes >= 512 * 1024 {
+                return MultiPathOutcome::OpenPureToEnd;
+            }
+            return MultiPathOutcome::NotApplicable;
+        }
+        if pure_chunks.is_empty() || (consumed < 2 && total_pure_bytes < 512 * 1024) {
+            return MultiPathOutcome::NotApplicable;
+        }
+
+        // Partition each pure chunk into ~1 MB sub-slices at `h`/`re` boundaries for 10-core work stealing!
+        let mut sub_slices: Vec<(&[u8], bool)> = Vec::new();
+        for (ci, &pc) in pure_chunks.iter().enumerate() {
+            let mut cur = 0usize;
+            while cur < pc.len() {
+                if pc.len() - cur <= 1024 * 1024 {
+                    sub_slices.push((&pc[cur..], ci > 0 || cur > 0));
+                    break;
+                }
+                let approx = cur + 1024 * 1024;
+                if let Some(c) = find_subpath_end_cut(pc, approx, pc.len()) {
+                    sub_slices.push((&pc[cur..c], ci > 0 || cur > 0));
+                    cur = c;
+                } else {
+                    sub_slices.push((&pc[cur..], ci > 0 || cur > 0));
+                    break;
+                }
+            }
+        }
+        let k = sub_slices.len();
+        let bbox = self.clip_bbox();
+        let bx0 = bbox[0].min(self.surface.width);
+        let by0 = bbox[1].min(self.surface.height);
+        let bx1 = bbox[2].min(self.surface.width);
+        let by1 = bbox[3].min(self.surface.height);
+        if bx0 >= bx1 || by0 >= by1 {
+            self.path.clear();
+            return MultiPathOutcome::Stroked(consumed, trailing_after_s);
+        }
+
+        let bw = bx1 - bx0;
+        let bh = by1 - by0;
+        let stride = bw + 1;
+        let buf_len = bh * stride;
+        let scale = self.state.ctm.avg_scale();
+        let lw_px = if self.state.line_width == 0.0 { 1.0 } else { (self.state.line_width * scale).max(1e-6) };
+        let (_, duty) = dash_subpaths(&[], &self.state.dash_array, self.state.dash_phase, scale, None);
+
+        let ctm = self.state.ctm;
+        let dash_array = &self.state.dash_array;
+        let dash_phase = self.state.dash_phase;
+        let line_cap = self.state.line_cap;
+        let line_join = self.state.line_join;
+        let miter_limit = self.state.miter_limit;
+        let hairline_fast = dash_array.is_empty() && lw_px <= 0.35;
+        let init0 = if self.path.has_cur {
+            Some((self.path.cur_x, self.path.cur_y, self.path.start_x, self.path.start_y))
+        } else {
+            None
+        };
+        let prior_ops = &self.path.ops;
+        let mut prior_cuts: Vec<usize> = Vec::new();
+        if !prior_ops.is_empty() {
+            prior_cuts.push(0);
+            let mut cur = 0usize;
+            while cur < prior_ops.len() {
+                let mut be = (cur + 4096).min(prior_ops.len());
+                while be < prior_ops.len() && !matches!(prior_ops[be], PathOp::MoveTo(_, _)) {
+                    be += 1;
+                }
+                prior_cuts.push(be);
+                cur = be;
+            }
+        }
+        let n_prior_batches = prior_cuts.len().saturating_sub(1);
+        let next_prior = std::sync::atomic::AtomicUsize::new(0);
+        let prior_cuts_ref = &prior_cuts;
+        let n_threads = crate::pool::num_threads();
+        let work_bytes = total_pure_bytes + prior_ops.len() * 24;
+        let ideal_workers = (work_bytes / 400_000).clamp(1, n_threads);
+        let n_workers = ideal_workers.min(k.max(n_prior_batches).max(1));
+        let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let slices_ref = &sub_slices;
+
+        // Reuse persistent pooled `(area, delta)` buffers across calls (ZERO repeated `mmap`/`munmap`!)
+        while self.stroke_pool.len() < n_workers {
+            self.stroke_pool.push((Vec::new(), Vec::new()));
+        }
+        let partials: Vec<std::sync::Mutex<(Vec<f32>, Vec<f32>, bool)>> = (0..n_workers)
+            .map(|wid| {
+                let (a, d) = std::mem::take(&mut self.stroke_pool[wid]);
+                std::sync::Mutex::new((a, d, false))
+            })
+            .collect();
+
+        crate::pool::parallel_for(n_workers, |wid| {
+            let (mut area, mut delta, _) = std::mem::take(&mut *partials[wid].lock().unwrap());
+            if area.len() != buf_len {
+                area = vec![0.0f32; buf_len];
+            } else {
+                area.fill(0.0);
+            }
+            let mut delta_used = false;
+            let mut sub_scratch: Vec<Subpath> = Vec::with_capacity(64);
+            let mut dash_scratch: Vec<Subpath> = Vec::with_capacity(64);
+            loop {
+                let pid = next_prior.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if pid >= n_prior_batches {
+                    break;
+                }
+                accumulate_stroke_ops_batch(
+                    &prior_ops[prior_cuts_ref[pid]..prior_cuts_ref[pid + 1]],
+                    ctm, dash_array, dash_phase, scale, lw_px, line_cap, line_join, miter_limit,
+                    bx0, by0, bw, bx1, by1, stride, &mut sub_scratch, &mut dash_scratch,
+                    &mut area, &mut delta, &mut delta_used,
+                );
+            }
+            loop {
+                if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                    *partials[wid].lock().unwrap() = (area, delta, delta_used);
+                    return;
+                }
+                let cid = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if cid >= k {
+                    break;
+                }
+                let (chunk, req_m) = slices_ref[cid];
+                let ok = if hairline_fast {
+                    stream_parse_hairline_dda(
+                        chunk,
+                        req_m,
+                        if cid == 0 { init0 } else { None },
+                        ctm, lw_px, line_cap, line_join, miter_limit,
+                        bx0, by0, bw, bx1, by1, stride,
+                        &mut sub_scratch, &mut dash_scratch,
+                        &mut area, &mut delta, &mut delta_used,
+                    )
+                } else {
+                    parse_path_ops_chunk_batched(
+                        chunk,
+                        req_m,
+                        if cid == 0 { init0 } else { None },
+                        |batch| {
+                            accumulate_stroke_ops_batch(
+                                batch, ctm, dash_array, dash_phase, scale, lw_px, line_cap, line_join, miter_limit,
+                                bx0, by0, bw, bx1, by1, stride, &mut sub_scratch, &mut dash_scratch,
+                                &mut area, &mut delta, &mut delta_used,
+                            );
+                        },
+                    )
+                };
+                if !ok {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    *partials[wid].lock().unwrap() = (area, delta, delta_used);
+                    return;
+                }
+            }
+            *partials[wid].lock().unwrap() = (area, delta, delta_used);
+        });
+
+        let mut buffers = Vec::with_capacity(n_workers);
+        for m in partials {
+            buffers.push(m.into_inner().unwrap());
+        }
+        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+            for (wid, (a, d, _)) in buffers.into_iter().enumerate() {
+                self.stroke_pool[wid] = (a, d);
+            }
+            return MultiPathOutcome::NotApplicable;
+        }
+        self.path.clear();
+        if duty > 0.0 {
+            if self.dash_layer.active {
+                self.dash_layer.flush(&mut self.surface, self.state.clip.as_deref());
+            }
+            self.flush_pending_clip_fill();
+            let rgb = self.state.stroke_rgb();
+            if self.surface.rgb8.is_some()
+                && self.state.blend_mode == BlendMode::Normal
+                && self.state.soft_mask.is_none()
+                && self.surface.isolated
+                && !self.surface.knockout
+            {
+                reduce_and_blend_stroke_rgb8(
+                    &mut self.surface,
+                    &buffers,
+                    bx0,
+                    by0,
+                    bx1,
+                    by1,
+                    rgb,
+                    self.state.stroke_alpha * duty,
+                    self.state.clip.as_deref(),
+                );
+            } else {
+                let mask = reduce_stroke_buffers_to_mask(&buffers, bx0, by0, bx1, by1);
+                fill_surface_solid(
+                    &mut self.surface,
+                    &mask,
+                    rgb,
+                    self.state.stroke_alpha * duty,
+                    self.state.blend_mode,
+                    self.state.clip.as_deref(),
+                    self.state.soft_mask.as_deref(),
+                );
+            }
+        }
+        for (wid, (a, d, _)) in buffers.into_iter().enumerate() {
+            self.stroke_pool[wid] = (a, d);
+        }
+        MultiPathOutcome::Stroked(consumed, trailing_after_s)
+    }
+
     /// Blelloch-style parallel pure-segment content stream executor for giant streams (>= 16 MB).
     /// Partitions the stream at provably safe paint boundaries, verifies per-segment purity in parallel,
     /// renders contiguous pure runs onto local transparent surfaces across all 10 cores, and composites
@@ -492,18 +1950,24 @@ impl<'a> Interpreter<'a> {
         let target_segs = (n_threads * 4).min(data.len() / (2 * 1024 * 1024)).max(2);
         let seg_size = data.len() / target_segs;
 
-        // 1) Find provably safe top-level paint boundaries (`f`, `S`, `ET` with empty path & bt_depth==0)
-        let mut cuts = Vec::with_capacity(target_segs + 1);
-        cuts.push(0usize);
-        for i in 1..target_segs {
-            let approx = i * seg_size;
-            if approx <= *cuts.last().unwrap() + 512 * 1024 {
-                continue;
+        // 1) Find provably safe top-level paint boundaries in PARALLEL across all CPU cores!
+        let n_probes = target_segs.saturating_sub(1);
+        let probe_cuts: Vec<std::sync::atomic::AtomicUsize> = (0..n_probes)
+            .map(|_| std::sync::atomic::AtomicUsize::new(usize::MAX))
+            .collect();
+        crate::pool::parallel_for(n_probes, |pi| {
+            let approx = (pi + 1) * seg_size;
+            let limit = (approx + 4 * 1024 * 1024).min(data.len());
+            if let Some(c) = find_safe_paint_cut(data, approx, limit) {
+                probe_cuts[pi].store(c, std::sync::atomic::Ordering::Relaxed);
             }
-            if let Some(c) = find_safe_paint_cut(data, approx, (approx + 4 * 1024 * 1024).min(data.len())) {
-                if c > *cuts.last().unwrap() + 512 * 1024 && c + 64 * 1024 < data.len() {
-                    cuts.push(c);
-                }
+        });
+        let mut cuts = Vec::with_capacity(target_segs + 2);
+        cuts.push(0usize);
+        for pc in &probe_cuts {
+            let c = pc.load(std::sync::atomic::Ordering::Relaxed);
+            if c != usize::MAX && c > *cuts.last().unwrap() + 512 * 1024 && c + 64 * 1024 < data.len() {
+                cuts.push(c);
             }
         }
         // Add an extra near-tail cut so a tiny trailing witness block (e.g. final 80 KB with `q W Q`)
@@ -571,7 +2035,8 @@ impl<'a> Interpreter<'a> {
         let h = self.surface.height;
         let total_px = w * h;
         // Reusable worker layer buffers (allocated at most ONCE per worker slot across all batches!)
-        let mut layer_pool: Vec<Vec<[f32; 4]>> = Vec::with_capacity(n_threads);
+        let batch_cap = if n_threads >= 6 { n_threads * 2 - 2 } else { n_threads };
+        let mut layer_pool: Vec<Vec<[f32; 4]>> = Vec::with_capacity(batch_cap);
 
         // 3) Execute segments in exact order, parallelizing contiguous pure runs!
         let mut idx = 0usize;
@@ -658,6 +2123,9 @@ impl<'a> Interpreter<'a> {
                         isolated: true,
                         knockout: false,
                         pending_bg: None,
+                        premul: false,
+                        dirty_y0: 0,
+                        dirty_y1: h,
                     },
                     base_ctm,
                     state: states_ref[k].clone(),
@@ -666,6 +2134,7 @@ impl<'a> Interpreter<'a> {
                     pending_clip: None,
                     text_clip_path: Path::new(),
                     form_depth: 1,
+                    screen_scale: 1.0,
                     oc_stack: Vec::new(),
                     hidden_depth: 0,
                     bx_depth: 0,
@@ -676,6 +2145,9 @@ impl<'a> Interpreter<'a> {
                     active_font: None,
                     flat_scratch: Vec::with_capacity(8),
                     str_scratch: Vec::with_capacity(128),
+                    stroke_pool: Vec::new(),
+                    fill_batch: Vec::new(),
+                    spec: None,
                 };
                 let seg = &data[cuts_ref[idx + k]..cuts_ref[idx + k + 1]];
                 let _ = sub.execute_stream_serial(seg, resources);
@@ -787,6 +2259,9 @@ impl<'a> Interpreter<'a> {
                 return true;
             }
             b"f" | b"F" => {
+                if let Some(ref mut sp) = self.spec {
+                    sp.read_before_write |= (1 | 8) & !sp.written;
+                }
                 if self.hidden_depth == 0 {
                     self.paint_fill(FillRule::NonZero, resources);
                 }
@@ -795,6 +2270,9 @@ impl<'a> Interpreter<'a> {
                 return true;
             }
             b"f*" => {
+                if let Some(ref mut sp) = self.spec {
+                    sp.read_before_write |= (1 | 8) & !sp.written;
+                }
                 if self.hidden_depth == 0 {
                     self.paint_fill(FillRule::EvenOdd, resources);
                 }
@@ -803,6 +2281,9 @@ impl<'a> Interpreter<'a> {
                 return true;
             }
             b"S" => {
+                if let Some(ref mut sp) = self.spec {
+                    sp.read_before_write |= (2 | 16) & !sp.written;
+                }
                 if self.hidden_depth == 0 {
                     self.paint_stroke(resources);
                 }
@@ -811,6 +2292,9 @@ impl<'a> Interpreter<'a> {
                 return true;
             }
             b"s" => {
+                if let Some(ref mut sp) = self.spec {
+                    sp.read_before_write |= (2 | 16) & !sp.written;
+                }
                 self.path.close();
                 if self.hidden_depth == 0 {
                     self.paint_stroke(resources);
@@ -825,21 +2309,42 @@ impl<'a> Interpreter<'a> {
                 return true;
             }
             b"W" => {
+                if let Some(ref mut sp) = self.spec {
+                    sp.aborted = true;
+                    return true;
+                }
                 self.pending_clip = Some(FillRule::NonZero);
                 return true;
             }
             b"W*" => {
+                if let Some(ref mut sp) = self.spec {
+                    sp.aborted = true;
+                    return true;
+                }
                 self.pending_clip = Some(FillRule::EvenOdd);
                 return true;
             }
             b"d1" => {
+                if let Some(ref mut sp) = self.spec {
+                    sp.aborted = true;
+                    return true;
+                }
                 self.in_type3_d1 = true;
                 return true;
             }
             b"d0" => {
+                if let Some(ref mut sp) = self.spec {
+                    sp.aborted = true;
+                    return true;
+                }
                 return true;
             }
             b"rg" if n >= 3 => {
+                if let Some(ref mut sp) = self.spec {
+                    if self.stack.is_empty() {
+                        sp.written |= 1 | 8;
+                    }
+                }
                 if !self.in_type3_d1 {
                     self.state.fill_cs = ColorSpace::DeviceRGB;
                     self.state.fill_pattern = None;
@@ -849,6 +2354,11 @@ impl<'a> Interpreter<'a> {
                 return true;
             }
             b"RG" if n >= 3 => {
+                if let Some(ref mut sp) = self.spec {
+                    if self.stack.is_empty() {
+                        sp.written |= 2 | 16;
+                    }
+                }
                 if !self.in_type3_d1 {
                     self.state.stroke_cs = ColorSpace::DeviceRGB;
                     self.state.stroke_pattern = None;
@@ -858,6 +2368,11 @@ impl<'a> Interpreter<'a> {
                 return true;
             }
             b"g" if n >= 1 => {
+                if let Some(ref mut sp) = self.spec {
+                    if self.stack.is_empty() {
+                        sp.written |= 1 | 8;
+                    }
+                }
                 if !self.in_type3_d1 {
                     self.state.fill_cs = ColorSpace::DeviceGray;
                     self.state.fill_pattern = None;
@@ -867,6 +2382,11 @@ impl<'a> Interpreter<'a> {
                 return true;
             }
             b"G" if n >= 1 => {
+                if let Some(ref mut sp) = self.spec {
+                    if self.stack.is_empty() {
+                        sp.written |= 2 | 16;
+                    }
+                }
                 if !self.in_type3_d1 {
                     self.state.stroke_cs = ColorSpace::DeviceGray;
                     self.state.stroke_pattern = None;
@@ -876,6 +2396,11 @@ impl<'a> Interpreter<'a> {
                 return true;
             }
             b"k" if n >= 4 => {
+                if let Some(ref mut sp) = self.spec {
+                    if self.stack.is_empty() {
+                        sp.written |= 1 | 8;
+                    }
+                }
                 if !self.in_type3_d1 {
                     self.state.fill_cs = ColorSpace::DeviceCMYK;
                     self.state.fill_pattern = None;
@@ -885,6 +2410,11 @@ impl<'a> Interpreter<'a> {
                 return true;
             }
             b"K" if n >= 4 => {
+                if let Some(ref mut sp) = self.spec {
+                    if self.stack.is_empty() {
+                        sp.written |= 2 | 16;
+                    }
+                }
                 if !self.in_type3_d1 {
                     self.state.stroke_cs = ColorSpace::DeviceCMYK;
                     self.state.stroke_pattern = None;
@@ -894,12 +2424,28 @@ impl<'a> Interpreter<'a> {
                 return true;
             }
             b"sc" | b"scn" if n >= 1 => {
+                if let Some(ref mut sp) = self.spec {
+                    if (sp.written & 8) == 0 {
+                        sp.read_before_write |= 8;
+                    }
+                    if self.stack.is_empty() {
+                        sp.written |= 1;
+                    }
+                }
                 self.state.fill_pattern = None;
                 self.state.fill_color.clear();
                 self.state.fill_color.extend_from_slice(&a[..n]);
                 return true;
             }
             b"SC" | b"SCN" if n >= 1 => {
+                if let Some(ref mut sp) = self.spec {
+                    if (sp.written & 16) == 0 {
+                        sp.read_before_write |= 16;
+                    }
+                    if self.stack.is_empty() {
+                        sp.written |= 2;
+                    }
+                }
                 self.state.stroke_pattern = None;
                 self.state.stroke_color.clear();
                 self.state.stroke_color.extend_from_slice(&a[..n]);
@@ -912,6 +2458,12 @@ impl<'a> Interpreter<'a> {
                 return true;
             }
             b"Q" => {
+                if let Some(ref mut sp) = self.spec {
+                    if self.stack.is_empty() {
+                        sp.aborted = true;
+                        return true;
+                    }
+                }
                 if let Some(prev) = self.stack.pop() {
                     let same_clip = match (&self.state.clip, &prev.clip) {
                         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -926,33 +2478,73 @@ impl<'a> Interpreter<'a> {
                 return true;
             }
             b"cm" if n >= 6 => {
+                if let Some(ref mut sp) = self.spec {
+                    if (a[0] - 1.0).abs() > 1e-9
+                        || a[1].abs() > 1e-9
+                        || a[2].abs() > 1e-9
+                        || (a[3] - 1.0).abs() > 1e-9
+                        || a[4].abs() > 1e-9
+                        || a[5].abs() > 1e-9
+                    {
+                        sp.aborted = true;
+                        return true;
+                    }
+                }
                 let m = Matrix([a[0], a[1], a[2], a[3], a[4], a[5]]);
                 self.state.ctm = self.state.ctm.concat(m);
                 return true;
             }
             b"w" if n >= 1 => {
+                if let Some(ref mut sp) = self.spec {
+                    sp.aborted = true;
+                    return true;
+                }
                 self.state.line_width = a[0].max(0.0);
                 return true;
             }
             b"J" if n >= 1 => {
+                if let Some(ref mut sp) = self.spec {
+                    sp.aborted = true;
+                    return true;
+                }
                 self.state.line_cap = a[0].clamp(0.0, 2.0) as u8;
                 return true;
             }
             b"j" if n >= 1 => {
+                if let Some(ref mut sp) = self.spec {
+                    sp.aborted = true;
+                    return true;
+                }
                 self.state.line_join = a[0].clamp(0.0, 2.0) as u8;
                 return true;
             }
             b"M" if n >= 1 => {
+                if let Some(ref mut sp) = self.spec {
+                    sp.aborted = true;
+                    return true;
+                }
                 self.state.miter_limit = a[0].max(1.0);
                 return true;
             }
             b"BT" => {
+                if let Some(ref mut sp) = self.spec {
+                    sp.bt_depth += 1;
+                }
                 self.state.text.text_matrix = Matrix::IDENTITY;
                 self.state.text.line_matrix = Matrix::IDENTITY;
-                self.text_clip_path.clear();
+                if !self.text_clip_path.is_empty() {
+                    self.text_clip_path.clear();
+                }
                 return true;
             }
             b"ET" => {
+                if let Some(ref mut sp) = self.spec {
+                    sp.bt_depth -= 1;
+                    if sp.bt_depth < 0 {
+                        sp.aborted = true;
+                        return true;
+                    }
+                }
                 if !self.text_clip_path.is_empty() {
                     let subs = flatten_path(&self.text_clip_path, Matrix::IDENTITY, 0.15);
                     if self.state.clip.as_ref().map_or(false, |c| Arc::strong_count(c) > 1) {
@@ -974,12 +2566,25 @@ impl<'a> Interpreter<'a> {
                 return true;
             }
             b"Td" if n >= 2 => {
-                let m = Matrix([1.0, 0.0, 0.0, 1.0, a[0], a[1]]);
-                self.state.text.line_matrix = self.state.text.line_matrix.concat(m);
-                self.state.text.text_matrix = self.state.text.line_matrix;
+                let lm = self.state.text.line_matrix;
+                let nm = Matrix([
+                    lm.0[0],
+                    lm.0[1],
+                    lm.0[2],
+                    lm.0[3],
+                    lm.0[0] * a[0] + lm.0[2] * a[1] + lm.0[4],
+                    lm.0[1] * a[0] + lm.0[3] * a[1] + lm.0[5],
+                ]);
+                self.state.text.line_matrix = nm;
+                self.state.text.text_matrix = nm;
                 return true;
             }
             b"TD" if n >= 2 => {
+                if let Some(ref mut sp) = self.spec {
+                    if self.stack.is_empty() {
+                        sp.written |= 32;
+                    }
+                }
                 self.state.text.leading = -a[1];
                 let m = Matrix([1.0, 0.0, 0.0, 1.0, a[0], a[1]]);
                 self.state.text.line_matrix = self.state.text.line_matrix.concat(m);
@@ -993,36 +2598,70 @@ impl<'a> Interpreter<'a> {
                 return true;
             }
             b"T*" => {
+                if let Some(ref mut sp) = self.spec {
+                    if (sp.written & 32) == 0 {
+                        sp.read_before_write |= 32;
+                    }
+                }
                 let m = Matrix([1.0, 0.0, 0.0, 1.0, 0.0, -self.state.text.leading]);
                 self.state.text.line_matrix = self.state.text.line_matrix.concat(m);
                 self.state.text.text_matrix = self.state.text.line_matrix;
                 return true;
             }
             b"Tc" if n >= 1 => {
+                if let Some(ref mut sp) = self.spec {
+                    sp.aborted = true;
+                    return true;
+                }
                 self.state.text.char_space = a[0];
                 return true;
             }
             b"Tw" if n >= 1 => {
+                if let Some(ref mut sp) = self.spec {
+                    sp.aborted = true;
+                    return true;
+                }
                 self.state.text.word_space = a[0];
                 return true;
             }
             b"Tz" if n >= 1 => {
+                if let Some(ref mut sp) = self.spec {
+                    sp.aborted = true;
+                    return true;
+                }
                 self.state.text.h_scale = a[0];
                 return true;
             }
             b"TL" if n >= 1 => {
+                if let Some(ref mut sp) = self.spec {
+                    sp.aborted = true;
+                    return true;
+                }
                 self.state.text.leading = a[0];
                 return true;
             }
             b"Tr" if n >= 1 => {
+                if let Some(ref mut sp) = self.spec {
+                    if a[0].abs() > 1e-6 {
+                        sp.aborted = true;
+                        return true;
+                    }
+                }
                 self.state.text.render_mode = a[0].clamp(0.0, 7.0) as i32;
                 return true;
             }
             b"Ts" if n >= 1 => {
+                if let Some(ref mut sp) = self.spec {
+                    sp.aborted = true;
+                    return true;
+                }
                 self.state.text.rise = a[0];
                 return true;
             }
             b"B" | b"B*" | b"b" | b"b*" => {
+                if let Some(ref mut sp) = self.spec {
+                    sp.read_before_write |= (1 | 2 | 8 | 16) & !sp.written;
+                }
                 let close = op[0] == b'b';
                 let rule = if op.len() == 2 && op[1] == b'*' {
                     FillRule::EvenOdd
@@ -1044,6 +2683,43 @@ impl<'a> Interpreter<'a> {
     }
 
     fn dispatch_op(&mut self, op: &[u8], args: &[PdfObj], resources: &PdfObj) {
+        if let Some(ref mut sp) = self.spec {
+            match op {
+                b"cs" if args.len() == 1
+                    && matches!(
+                        args[0].as_name(),
+                        Some(b"DeviceRGB") | Some(b"DeviceGray") | Some(b"DeviceCMYK")
+                    ) =>
+                {
+                    if self.stack.is_empty() {
+                        sp.written |= 1 | 8;
+                    }
+                }
+                b"CS" if args.len() == 1
+                    && matches!(
+                        args[0].as_name(),
+                        Some(b"DeviceRGB") | Some(b"DeviceGray") | Some(b"DeviceCMYK")
+                    ) =>
+                {
+                    if self.stack.is_empty() {
+                        sp.written |= 2 | 16;
+                    }
+                }
+                b"ri" => {}
+                b"Tf" if args.len() >= 2 => {
+                    if self.stack.is_empty() {
+                        sp.written |= 4;
+                    }
+                }
+                b"Tj" | b"TJ" => {
+                    sp.read_before_write |= (1 | 4 | 8) & !sp.written;
+                }
+                _ => {
+                    sp.aborted = true;
+                    return;
+                }
+            }
+        }
         // Marked content & compatibility operators run even while hidden!
         match op {
             b"BX" => {
@@ -1537,6 +3213,21 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    #[inline]
+    fn ensure_active_font(&mut self, resources: &PdfObj) -> bool {
+        let fname = &self.state.text.font_name;
+        if fname.is_empty() {
+            return false;
+        }
+        let res_ptr = resources as *const PdfObj as usize;
+        if let Some((rp, ref cached_name, _)) = self.active_font {
+            if rp == res_ptr && cached_name.as_slice() == fname.as_slice() {
+                return true;
+            }
+        }
+        self.resolve_current_font(resources).is_some()
+    }
+
     fn resolve_current_font(&mut self, resources: &PdfObj) -> Option<Arc<PdfFont>> {
         let fname = &self.state.text.font_name;
         if fname.is_empty() {
@@ -1630,6 +3321,212 @@ impl<'a> Interpreter<'a> {
             let font_ptr = font as *const PdfFont as usize;
             let mut combined_dev_path = Path::new();
 
+            // Hoist invariant linear transform, scale_px, and area_scale ONCE per glyph run!
+            // Fast translation-only path skips 3 matrix multiplies when `text_matrix` has identity linear part!
+            let tm = self.state.text.text_matrix;
+            let ctm = self.state.ctm;
+            let tm_is_trans = tm.0[0] == 1.0 && tm.0[1] == 0.0 && tm.0[2] == 0.0 && tm.0[3] == 1.0;
+            let (trm0, ctm_tm_lin) = if tm_is_trans && rise == 0.0 && hs == 1.0 {
+                let tx0 = ctm.0[0] * tm.0[4] + ctm.0[2] * tm.0[5] + ctm.0[4];
+                let ty0 = ctm.0[1] * tm.0[4] + ctm.0[3] * tm.0[5] + ctm.0[5];
+                (
+                    Matrix([ctm.0[0] * fs, ctm.0[1] * fs, ctm.0[2] * fs, ctm.0[3] * fs, tx0, ty0]),
+                    [ctm.0[0], ctm.0[1], ctm.0[2], ctm.0[3]],
+                )
+            } else {
+                let ctm_tm = ctm.concat(tm);
+                (
+                    ctm_tm.concat(Matrix([fs * hs, 0.0, 0.0, fs, 0.0, rise])),
+                    [ctm_tm.0[0], ctm_tm.0[1], ctm_tm.0[2], ctm_tm.0[3]],
+                )
+            };
+            let scale_px = trm0.avg_scale();
+            let det_abs_g = trm0.det_abs() * 1e-6;
+            let base_subpixel = fast_solid_fill && scale_px < 0.7;
+
+            if base_subpixel && bbox[0] < bbox[2] && bbox[1] < bbox[3] {
+                // Ultra-fast O(1) subpixel ink density loop: flat 4 KB L1D metrics + same-pixel batching!
+                let [a, b_m, c_m, d_m, mut tx, mut ty] = trm0.0;
+                let g00 = a * 0.001;
+                let g01 = b_m * 0.001;
+                let g10 = c_m * 0.001;
+                let g11 = d_m * 0.001;
+                let [ca, cb, cc, cd] = ctm_tm_lin;
+                let sw = self.surface.width;
+                let premul = self.surface.premul;
+                let bx0 = bbox[0] as f64;
+                let by0 = bbox[1] as f64;
+                let bx1 = bbox[2] as f64;
+                let by1 = bbox[3] as f64;
+                let mut total_dx_t = 0.0f64;
+                let mut total_dy_t = 0.0f64;
+                let mut min_py = self.surface.dirty_y0;
+                let mut max_py = self.surface.dirty_y1;
+
+                if !font.is_type0 && !vertical && cs == 0.0 && ws == 0.0 {
+                    // Ultra-hot flat 4 KB L1D table path for simple 1-byte fonts (zero `OnceLock` per char,
+                    // batches consecutive glyphs hitting the same pixel into ONE pixel write!).
+                    let metrics = font.simple_subpixel_metrics();
+                    let fs_hs_001 = 0.001 * fs * hs;
+                    let step_tx_unit = ca * fs_hs_001;
+                    let step_ty_unit = cb * fs_hs_001;
+                    let mut last_idx = usize::MAX;
+                    let mut last_py = 0usize;
+                    let mut acc_cov = 0.0f32;
+                    let mut total_adv = 0.0f64;
+                    let clip_ref = self.state.clip.as_deref();
+                    let det_f32 = det_abs_g as f32;
+
+                    for &code in bytes {
+                        let (area_1000, adv_x, cx_g, cy_g) = metrics[code as usize];
+                        if area_1000 > 0.0 {
+                            let px_f = g00 * cx_g as f64 + g10 * cy_g as f64 + tx;
+                            let py_f = g01 * cx_g as f64 + g11 * cy_g as f64 + ty;
+                            if px_f >= bx0 && px_f < bx1 && py_f >= by0 && py_f < by1 {
+                                let py = py_f as usize;
+                                let idx = py * sw + (px_f as usize);
+                                let cov = (area_1000 * det_f32).min(1.0);
+                                if idx == last_idx {
+                                    acc_cov = (acc_cov + cov).min(1.0);
+                                } else {
+                                    if last_idx != usize::MAX && acc_cov > 1e-6 {
+                                        let mut c = acc_cov;
+                                        if let Some(cl) = clip_ref { c *= cl.alpha[last_idx]; }
+                                        let a_s = (c * opacity).clamp(0.0, 1.0);
+                                        if a_s > 1e-6 {
+                                            if let Some(ref mut rgb8) = self.surface.rgb8 {
+                                                let off = last_idx * 3;
+                                                blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
+                                            } else {
+                                                if last_py < min_py { min_py = last_py; }
+                                                if last_py + 1 > max_py { max_py = last_py + 1; }
+                                                blend_f32_pixel(&mut self.surface.pixels[last_idx], rgb, a_s, premul);
+                                            }
+                                        }
+                                    }
+                                    last_idx = idx;
+                                    last_py = py;
+                                    acc_cov = cov;
+                                }
+                            }
+                        }
+                        let adv_f = adv_x as f64;
+                        total_adv += adv_f;
+                        tx += step_tx_unit * adv_f;
+                        ty += step_ty_unit * adv_f;
+                    }
+                    if last_idx != usize::MAX && acc_cov > 1e-6 {
+                        let mut c = acc_cov;
+                        if let Some(cl) = clip_ref { c *= cl.alpha[last_idx]; }
+                        let a_s = (c * opacity).clamp(0.0, 1.0);
+                        if a_s > 1e-6 {
+                            if let Some(ref mut rgb8) = self.surface.rgb8 {
+                                let off = last_idx * 3;
+                                blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
+                            } else {
+                                if last_py < min_py { min_py = last_py; }
+                                if last_py + 1 > max_py { max_py = last_py + 1; }
+                                blend_f32_pixel(&mut self.surface.pixels[last_idx], rgb, a_s, premul);
+                            }
+                        }
+                    }
+                    self.surface.dirty_y0 = min_py;
+                    self.surface.dirty_y1 = max_py;
+                    let dtx = total_adv * fs_hs_001;
+                    self.state.text.text_matrix.0[4] += self.state.text.text_matrix.0[0] * dtx;
+                    self.state.text.text_matrix.0[5] += self.state.text.text_matrix.0[1] * dtx;
+                    return;
+                }
+
+                let mut emit_sub = |cg: &crate::font::CachedGlyph, is_space: bool| {
+                    if cg.area_1000 > 0.0 {
+                        let cx_g = 0.5 * (cg.bbox[0] + cg.bbox[2]) + cg.origin_offset.0;
+                        let cy_g = 0.5 * (cg.bbox[1] + cg.bbox[3]) + cg.origin_offset.1;
+                        let px_f = g00 * cx_g + g10 * cy_g + tx;
+                        let py_f = g01 * cx_g + g11 * cy_g + ty;
+                        if px_f >= bx0 && px_f < bx1 && py_f >= by0 && py_f < by1 {
+                            let py = py_f as usize;
+                            let idx = py * sw + (px_f as usize);
+                            let mut cov = (cg.area_1000 * det_abs_g).min(1.0) as f32;
+                            if let Some(ref cl) = self.state.clip {
+                                cov *= cl.alpha[idx];
+                            }
+                            let a_s = (cov * opacity).clamp(0.0, 1.0);
+                            if a_s > 1e-6 {
+                                if let Some(ref mut rgb8) = self.surface.rgb8 {
+                                    let off = idx * 3;
+                                    blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
+                                } else {
+                                    if py < min_py { min_py = py; }
+                                    if py + 1 > max_py { max_py = py + 1; }
+                                    blend_f32_pixel(&mut self.surface.pixels[idx], rgb, a_s, premul);
+                                }
+                            }
+                        }
+                    }
+                    let extra_ws = if is_space { ws } else { 0.0 };
+                    let (dtx, dty) = if vertical {
+                        (0.0, (cg.advance.1 * 0.001) * fs + cs + extra_ws)
+                    } else {
+                        (((cg.advance.0 * 0.001) * fs + cs + extra_ws) * hs, 0.0)
+                    };
+                    total_dx_t += dtx;
+                    total_dy_t += dty;
+                    tx += ca * dtx + cc * dty;
+                    ty += cb * dtx + cd * dty;
+                };
+
+                if font.is_type0 {
+                    if let Some(ref cm) = font.cmap {
+                        if cm.is_identity {
+                            // Zero-allocation Identity-H/V 2-byte big-endian CID loop!
+                            for pair in bytes.chunks_exact(2) {
+                                let cid = u16::from_be_bytes([pair[0], pair[1]]) as u32;
+                                if let Some(cg) = font.get_cid_fast(cid) {
+                                    emit_sub(cg, false);
+                                } else {
+                                    let cg = font.get_cid_cached(cid);
+                                    emit_sub(&cg, false);
+                                }
+                            }
+                        } else {
+                            let is_1byte = cm.codespaces.iter().any(|c| c.len == 1 && 0x20 >= c.lo && 0x20 <= c.hi);
+                            for (code, cid) in cm.decode_cids(bytes) {
+                                if let Some(cg) = font.get_cid_fast(cid) {
+                                    emit_sub(cg, is_1byte && code == 0x20);
+                                } else {
+                                    let cg = font.get_cid_cached(cid);
+                                    emit_sub(&cg, is_1byte && code == 0x20);
+                                }
+                            }
+                        }
+                    } else {
+                        for &b in bytes {
+                            let cid = b as u32;
+                            if let Some(cg) = font.get_cid_fast(cid) {
+                                emit_sub(cg, b == 0x20);
+                            } else {
+                                let cg = font.get_cid_cached(cid);
+                                emit_sub(&cg, b == 0x20);
+                            }
+                        }
+                    }
+                } else {
+                    for &code in bytes {
+                        let cg = font.get_simple_cached(code);
+                        emit_sub(cg, code == 0x20);
+                    }
+                }
+                self.surface.dirty_y0 = min_py;
+                self.surface.dirty_y1 = max_py;
+                self.state.text.text_matrix = self
+                    .state
+                    .text
+                    .text_matrix
+                    .concat(Matrix([1.0, 0.0, 0.0, 1.0, total_dx_t, total_dy_t]));
+                return;
+            }
+
             // Helper closure to advance text matrix after each glyph
             let advance_tm = |tm: &mut Matrix, adv: (f64, f64), is_space: bool| {
                 let extra_ws = if is_space { ws } else { 0.0 };
@@ -1682,15 +3579,9 @@ impl<'a> Interpreter<'a> {
                                     let off = idx * 3;
                                     blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
                                 } else {
-                                    let p = &mut interp.surface.pixels[idx];
-                                    let a_b = p[3];
-                                    let a_r = a_b + a_s - a_b * a_s;
-                                    let inv = 1.0 / a_r;
-                                    let kb = a_b * (1.0 - a_s);
-                                    p[0] = (kb * p[0] + a_s * rgb[0]) * inv;
-                                    p[1] = (kb * p[1] + a_s * rgb[1]) * inv;
-                                    p[2] = (kb * p[2] + a_s * rgb[2]) * inv;
-                                    p[3] = a_r;
+                                    let premul = interp.surface.premul;
+                                    interp.surface.mark_dirty_rows(py, py + 1);
+                                    blend_f32_pixel(&mut interp.surface.pixels[idx], rgb, a_s, premul);
                                 }
                             }
                         }
@@ -1754,7 +3645,13 @@ impl<'a> Interpreter<'a> {
                             let gx0 = ix + gmask.dx;
                             let gy0 = iy + gmask.dy;
                             let sw = interp.surface.width;
+                            let premul = interp.surface.premul;
                             let clip_ref = interp.state.clip.as_deref();
+                            let dy_lo = gy0.max(bbox[1] as i32).min(bbox[3] as i32) as usize;
+                            let dy_hi = (gy0 + gmask.h as i32).max(bbox[1] as i32).min(bbox[3] as i32) as usize;
+                            if dy_lo < dy_hi {
+                                interp.surface.mark_dirty_rows(dy_lo, dy_hi);
+                            }
                             for mr in 0..gmask.h {
                                 let py = gy0 + mr as i32;
                                 if py < bbox[1] as i32 || py >= bbox[3] as i32 {
@@ -1786,19 +3683,7 @@ impl<'a> Interpreter<'a> {
                                         let off = idx * 3;
                                         blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
                                     } else {
-                                        let p = &mut interp.surface.pixels[idx];
-                                        if a_s >= 0.99999 {
-                                            *p = [rgb[0], rgb[1], rgb[2], 1.0];
-                                        } else {
-                                            let a_b = p[3];
-                                            let a_r = a_b + a_s - a_b * a_s;
-                                            let inv = 1.0 / a_r;
-                                            let kb = a_b * (1.0 - a_s);
-                                            p[0] = (kb * p[0] + a_s * rgb[0]) * inv;
-                                            p[1] = (kb * p[1] + a_s * rgb[1]) * inv;
-                                            p[2] = (kb * p[2] + a_s * rgb[2]) * inv;
-                                            p[3] = a_r;
-                                        }
+                                        blend_f32_pixel(&mut interp.surface.pixels[idx], rgb, a_s, premul);
                                     }
                                 }
                             }
@@ -1817,17 +3702,37 @@ impl<'a> Interpreter<'a> {
 
             if font.is_type0 {
                 if let Some(ref cm) = font.cmap {
-                    // ISO 32000-1 §9.3.3: Tw word spacing ONLY applies to single-byte code 0x20, NOT multi-byte codes!
-                    let is_1byte_cmap = cm.codespaces.iter().any(|cs| cs.len == 1 && 0x20 >= cs.lo && 0x20 <= cs.hi);
-                    for (code, cid) in cm.decode_cids(bytes) {
-                        let cg = font.get_cid_cached(cid);
-                        render_one(self, cid, &cg, is_1byte_cmap && code == 0x20);
+                    if cm.is_identity {
+                        for pair in bytes.chunks_exact(2) {
+                            let cid = u16::from_be_bytes([pair[0], pair[1]]) as u32;
+                            if let Some(cg) = font.get_cid_fast(cid) {
+                                render_one(self, cid, cg, false);
+                            } else {
+                                let cg = font.get_cid_cached(cid);
+                                render_one(self, cid, &cg, false);
+                            }
+                        }
+                    } else {
+                        // ISO 32000-1 §9.3.3: Tw word spacing ONLY applies to single-byte code 0x20, NOT multi-byte codes!
+                        let is_1byte_cmap = cm.codespaces.iter().any(|cs| cs.len == 1 && 0x20 >= cs.lo && 0x20 <= cs.hi);
+                        for (code, cid) in cm.decode_cids(bytes) {
+                            if let Some(cg) = font.get_cid_fast(cid) {
+                                render_one(self, cid, cg, is_1byte_cmap && code == 0x20);
+                            } else {
+                                let cg = font.get_cid_cached(cid);
+                                render_one(self, cid, &cg, is_1byte_cmap && code == 0x20);
+                            }
+                        }
                     }
                 } else {
                     for &b in bytes {
                         let cid = b as u32;
-                        let cg = font.get_cid_cached(cid);
-                        render_one(self, cid, &cg, b == 0x20);
+                        if let Some(cg) = font.get_cid_fast(cid) {
+                            render_one(self, cid, cg, b == 0x20);
+                        } else {
+                            let cg = font.get_cid_cached(cid);
+                            render_one(self, cid, &cg, b == 0x20);
+                        }
                     }
                 }
             } else {
@@ -2127,16 +4032,40 @@ impl<'a> Interpreter<'a> {
             return;
         }
 
-        self.flush_pending_clip_fill();
-
         let fast_solid = self.state.fill_pattern.is_none()
             && self.state.blend_mode == BlendMode::Normal
             && self.state.soft_mask.is_none()
             && self.surface.isolated
             && !self.surface.knockout;
 
+        // Defer complex filled paths on high-res RGB8 canvases into a 10-core parallel batch
+        // (crushes multi-shape high-res zoom like `pergamino` 4032px from 16 ms -> ~3.5 ms!).
+        if fast_solid
+            && self.state.clip.is_none()
+            && self.surface.rgb8.is_some()
+            && self.surface.width * self.surface.height >= 1_500_000
+            && self.form_depth <= 1
+            && self.path.ops.len() >= 8
+            && self.spec.is_none()
+        {
+            self.fill_batch.push(PendingFillItem {
+                path: std::mem::take(&mut self.path),
+                ctm: self.state.ctm,
+                rule,
+                rgb: self.state.fill_rgb(),
+                opacity: self.state.fill_alpha,
+            });
+            if self.fill_batch.len() >= 64 {
+                self.flush_fill_batch();
+            }
+            return;
+        }
+
+        self.flush_pending_clip_fill();
+
         // Fast-path axis-aligned single rectangle fill (zero mask allocation + deferred full-page bg!)
-        if fast_solid {
+        // A single rectangle NEVER has > 6 PathOps -> skip scanning 8+ vertex polygons!
+        if fast_solid && self.path.ops.len() <= 6 {
             if let Some([rx0, ry0, rx1, ry1]) = extract_axis_aligned_rect(&self.path, self.state.ctm) {
                 let rgb = self.state.fill_rgb();
                 // If an opaque unclipped full-page fill covers the entire untouched surface,
@@ -2226,7 +4155,10 @@ impl<'a> Interpreter<'a> {
             return;
         }
         self.surface.ensure_bg();
-        // Flush deferred clip fill (keep `dash_layer` alive if we're continuing a dashed stripe family!)
+        // Flush deferred fill batch & clip fill (keep `dash_layer` alive if continuing a dashed stripe family!)
+        if !self.fill_batch.is_empty() {
+            self.flush_fill_batch();
+        }
         if self.deferred_clip.is_active() {
             flush_clip_pending_fill(
                 &mut self.deferred_clip,
@@ -2275,7 +4207,7 @@ impl<'a> Interpreter<'a> {
         }
 
         // Massive stroked path (>= 4096 PathOps, e.g. `abismo`'s 1M-box grids):
-        // End-to-end 10-core parallel flatten + dash + stroke directly into thread-local area/delta buffers!
+        // End-to-end 10-core parallel flatten + dash + stroke directly into pooled area/delta buffers!
         if self.path.ops.len() >= 4096 {
             if self.dash_layer.active {
                 self.dash_layer
@@ -2295,6 +4227,7 @@ impl<'a> Interpreter<'a> {
                 self.surface.width,
                 self.surface.height,
                 bbox,
+                &mut self.stroke_pool,
             ) else {
                 return;
             };
@@ -2443,6 +4376,33 @@ impl<'a> Interpreter<'a> {
             self.dash_layer
                 .flush(&mut self.surface, self.state.clip.as_deref());
         }
+        let fast_solid = self.state.stroke_pattern.is_none()
+            && self.state.blend_mode == BlendMode::Normal
+            && self.state.soft_mask.is_none()
+            && self.surface.isolated
+            && !self.surface.knockout;
+
+        if dashed.len() < 1024 && fast_solid {
+            let polys = stroke_to_polygons(
+                &dashed,
+                lw_px,
+                self.state.line_cap,
+                self.state.line_join,
+                self.state.miter_limit,
+            );
+            if fill_subpaths_micro_direct(
+                &mut self.surface,
+                &polys,
+                bbox,
+                FillRule::NonZero,
+                self.state.stroke_rgb(),
+                self.state.stroke_alpha * duty,
+                self.state.clip.as_deref(),
+            ) {
+                return;
+            }
+        }
+
         let mask_opt = if dashed.len() >= 1024 {
             // Massive stroked path (`abismo`'s 1M-box grid!): 10-core parallel analytical stroke (30× faster!)
             stroke_subpaths_parallel_analytical(
@@ -2454,6 +4414,7 @@ impl<'a> Interpreter<'a> {
                 self.surface.width,
                 self.surface.height,
                 bbox,
+                &mut self.stroke_pool,
             )
         } else {
             let polys = stroke_to_polygons(
@@ -2497,6 +4458,9 @@ impl<'a> Interpreter<'a> {
         };
         if self.path.is_empty() {
             return;
+        }
+        if !self.fill_batch.is_empty() {
+            self.flush_fill_batch();
         }
         let mut subs = std::mem::take(&mut self.flat_scratch);
         flatten_path_into(&self.path, self.state.ctm, 0.15, &mut subs);
@@ -2644,6 +4608,9 @@ impl<'a> Interpreter<'a> {
             isolated: true,
             knockout: false,
             pending_bg: None,
+            premul: false,
+            dirty_y0: 0,
+            dirty_y1: h,
         };
 
         // Render the /G Form XObject onto `child_surf`
@@ -2860,8 +4827,6 @@ impl<'a> Interpreter<'a> {
                     let max_x = corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
                     let min_y = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
                     let max_y = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
-                    let sw = (max_x - min_x).max(0.0);
-                    let sh = (max_y - min_y).max(0.0);
                     // Cull completely off-screen forms
                     if max_x <= 0.0
                         || min_x >= self.surface.width as f64
@@ -2870,16 +4835,22 @@ impl<'a> Interpreter<'a> {
                     {
                         return;
                     }
-                    // Use geometrically bucketed cache when smaller than full page (nested fractal levels!)
-                    // Geometric buckets preserve 100% sibling cache hits while shrinking smoothly down the DAG.
-                    if sw <= 600.0 && sh <= 600.0 {
-                        const BUCKETS: [usize; 14] = [8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768];
+                    // Rotation-invariant true screen-space extent of the Form's X/Y axes!
+                    // Tracks `screen_scale` across recursive Form DAGs so each level renders at
+                    // 2× its true screen footprint (down to a 64 px floor) instead of re-inflating
+                    // every nested level to 1024×1024!
+                    let edge_w = (corners[1].0 - corners[0].0).hypot(corners[1].1 - corners[0].1);
+                    let edge_h = (corners[3].0 - corners[0].0).hypot(corners[3].1 - corners[0].1);
+                    let screen_w = edge_w * self.screen_scale;
+                    let screen_h = edge_h * self.screen_scale;
+                    if screen_w <= 650.0 && screen_h <= 650.0 {
+                        const BUCKETS: [usize; 5] = [64, 128, 256, 512, 1024];
                         let pick_bucket = |s: f64| -> usize {
-                            let target = (s * 1.35).ceil().max(8.0) as usize;
-                            BUCKETS.iter().copied().find(|&b| b >= target).unwrap_or(768)
+                            let target = (s * 2.0).ceil().max(64.0) as usize;
+                            BUCKETS.iter().copied().find(|&b| b >= target).unwrap_or(1024)
                         };
-                        let rw = pick_bucket(sw);
-                        let rh = pick_bucket(sh);
+                        let rw = pick_bucket(screen_w);
+                        let rh = pick_bucket(screen_h);
                         let key = (st.obj_num, rw, rh);
                         let cached = if let Some(hit) = self.cache.isolated_forms.get(&key) {
                             Arc::clone(hit)
@@ -2905,6 +4876,9 @@ impl<'a> Interpreter<'a> {
                                 isolated: true,
                                 knockout: false,
                                 pending_bg: None,
+                                premul: false,
+                                dirty_y0: 0,
+                                dirty_y1: rh,
                             };
                             self.flush_pending_clip_fill();
                             let saved_surf = std::mem::replace(&mut self.surface, child_surf);
@@ -2912,9 +4886,11 @@ impl<'a> Interpreter<'a> {
                             let saved_path = std::mem::take(&mut self.path);
                             let saved_clip = self.pending_clip.take();
                             let saved_base = self.base_ctm;
+                            let saved_screen_scale = self.screen_scale;
 
                             self.state = GraphicsState::new(local_ctm);
                             self.base_ctm = local_ctm;
+                            self.screen_scale = (screen_w / rw as f64).max(screen_h / rh as f64);
                             self.form_depth += 1;
                             let form_res = match dict_get(&st.dict, b"Resources") {
                                 Some(r) => self.doc.resolve(r).unwrap_or_else(|_| parent_res.clone()),
@@ -2931,13 +4907,14 @@ impl<'a> Interpreter<'a> {
                             self.path = saved_path;
                             self.pending_clip = saved_clip;
                             self.base_ctm = saved_base;
+                            self.screen_scale = saved_screen_scale;
 
-                            let entry = Arc::new(CachedFormSurface {
-                                width: rw,
-                                height: rh,
-                                bbox: bb,
-                                pixels: done.pixels,
-                            });
+                            let entry = Arc::new(CachedFormSurface::from_straight(
+                                rw,
+                                rh,
+                                bb,
+                                done.pixels,
+                            ));
                             if self.cache.isolated_forms.len() < 256 {
                                 self.cache.isolated_forms.insert(key, Arc::clone(&entry));
                             }
@@ -2992,6 +4969,9 @@ impl<'a> Interpreter<'a> {
                     isolated: true,
                     knockout: false,
                     pending_bg: None,
+                    premul: false,
+                    dirty_y0: 0,
+                    dirty_y1: h,
                 };
                 self.flush_pending_clip_fill();
                 let saved_surf = std::mem::replace(&mut self.surface, stamp_surf);
@@ -3094,7 +5074,7 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
-        // Clip to /BBox
+        // Clip to /BBox (skip exact no-op full-canvas axis-aligned /BBox to avoid allocating a 46 MB ClipMask!)
         if let Some(bb_raw) = dict_get(&st.dict, b"BBox") {
             if let Ok(bb_obj) = self.doc.resolve(bb_raw) {
                 if let Some(arr) = bb_obj.as_array() {
@@ -3103,20 +5083,40 @@ impl<'a> Interpreter<'a> {
                         let y0 = self.doc.resolve_f64(&arr[1]).unwrap_or(0.0);
                         let x1 = self.doc.resolve_f64(&arr[2]).unwrap_or(0.0);
                         let y1 = self.doc.resolve_f64(&arr[3]).unwrap_or(0.0);
-                        let mut p = Path::new();
-                        p.rect(x0, y0, x1 - x0, y1 - y0);
-                        let subs = flatten_path(&p, self.state.ctm, 0.15);
-                        let clip_arc = self.state.clip.get_or_insert_with(|| {
-                            Arc::new(ClipMask::full(self.surface.width, self.surface.height))
-                        });
-                        intersect_clip_mask(
-                            Arc::make_mut(clip_arc),
-                            &subs,
-                            FillRule::NonZero,
-                            &mut self.deferred_clip,
-                            &mut self.clip_scratch,
-                            Some(&mut self.surface),
-                        );
+                        let is_noop_bbox = if self.state.ctm.0[1].abs() < 1e-6
+                            && self.state.ctm.0[2].abs() < 1e-6
+                        {
+                            let (ax, ay) = self.state.ctm.transform(x0, y0);
+                            let (bx, by) = self.state.ctm.transform(x1, y1);
+                            let (min_x, max_x) = if ax < bx { (ax, bx) } else { (bx, ax) };
+                            let (min_y, max_y) = if ay < by { (ay, by) } else { (by, ay) };
+                            let cb = self.clip_bbox();
+                            min_x <= cb[0] as f64 + 1e-4
+                                && min_y <= cb[1] as f64 + 1e-4
+                                && max_x >= cb[2] as f64 - 1e-4
+                                && max_y >= cb[3] as f64 - 1e-4
+                        } else {
+                            false
+                        };
+                        if !is_noop_bbox {
+                            if !self.fill_batch.is_empty() {
+                                self.flush_fill_batch();
+                            }
+                            let mut p = Path::new();
+                            p.rect(x0, y0, x1 - x0, y1 - y0);
+                            let subs = flatten_path(&p, self.state.ctm, 0.15);
+                            let clip_arc = self.state.clip.get_or_insert_with(|| {
+                                Arc::new(ClipMask::full(self.surface.width, self.surface.height))
+                            });
+                            intersect_clip_mask(
+                                Arc::make_mut(clip_arc),
+                                &subs,
+                                FillRule::NonZero,
+                                &mut self.deferred_clip,
+                                &mut self.clip_scratch,
+                                Some(&mut self.surface),
+                            );
+                        }
                     }
                 }
             }
@@ -4012,15 +6012,24 @@ impl<'a> Interpreter<'a> {
             .and_then(|o| self.doc.resolve(o).ok())
             .and_then(|o| o.as_stream().cloned())
             .and_then(|sm_st| {
-                let sw = dict_get(&sm_st.dict, b"Width")?.as_i64()? as usize;
-                let sh = dict_get(&sm_st.dict, b"Height")?.as_i64()? as usize;
+                let sw_i = dict_get(&sm_st.dict, b"Width")
+                    .and_then(|o| self.doc.resolve(o).ok())
+                    .and_then(|o| o.as_i64())?;
+                let sh_i = dict_get(&sm_st.dict, b"Height")
+                    .and_then(|o| self.doc.resolve(o).ok())
+                    .and_then(|o| o.as_i64())?;
+                if sw_i <= 0 || sh_i <= 0 {
+                    return None;
+                }
+                let sw = sw_i as usize;
+                let sh = sh_i as usize;
                 let sbpc = dict_get(&sm_st.dict, b"BitsPerComponent")
                     .and_then(|o| o.as_i64())
                     .unwrap_or(8)
                     .clamp(1, 16) as usize;
-                let srow_bytes = (sw.saturating_mul(sbpc) + 7) / 8;
-                let sbytes = (srow_bytes as u64).saturating_mul(sh as u64);
-                if sw == 0 || sh == 0 || sbytes > 64 * 1024 * 1024 {
+                let srow_bytes = (sw.saturating_mul(sbpc).saturating_add(7)) / 8;
+                let sbytes = (srow_bytes as u64).checked_mul(sh as u64)?;
+                if sbytes > 64 * 1024 * 1024 {
                     return None;
                 }
                 let (sd0, sd1) = dict_get(&sm_st.dict, b"Decode")
@@ -4107,9 +6116,18 @@ impl<'a> Interpreter<'a> {
             .as_ref()
             .and_then(|o| o.as_stream().cloned())
             .and_then(|m_st| {
-                let mw = dict_get(&m_st.dict, b"Width")?.as_i64()? as usize;
-                let mh = dict_get(&m_st.dict, b"Height")?.as_i64()? as usize;
-                if mw == 0 || mh == 0 || (mw as u64) * (mh as u64) > MAX_IMAGE_PIXELS {
+                let mw_i = dict_get(&m_st.dict, b"Width")
+                    .and_then(|o| self.doc.resolve(o).ok())
+                    .and_then(|o| o.as_i64())?;
+                let mh_i = dict_get(&m_st.dict, b"Height")
+                    .and_then(|o| self.doc.resolve(o).ok())
+                    .and_then(|o| o.as_i64())?;
+                if mw_i <= 0 || mh_i <= 0 {
+                    return None;
+                }
+                let mw = mw_i as usize;
+                let mh = mh_i as usize;
+                if (mw as u64).checked_mul(mh as u64).map_or(true, |p| p > MAX_IMAGE_PIXELS) {
                     return None;
                 }
                 let mbpc = dict_get(&m_st.dict, b"BitsPerComponent")
@@ -4123,7 +6141,7 @@ impl<'a> Interpreter<'a> {
                     .map(|a| (a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(1.0)))
                     .unwrap_or((0.0, 1.0));
                 let mdata = self.doc.decode_stream(&m_st, 64 * 1024 * 1024).ok()?;
-                let mrow_bytes = (mw * mbpc + 7) / 8;
+                let mrow_bytes = (mw.saturating_mul(mbpc).saturating_add(7)) / 8;
                 let maxv = ((1u32 << mbpc) - 1) as f64;
                 let is_img_mask = dict_get(&m_st.dict, b"ImageMask")
                     .and_then(|o| o.as_bool())
@@ -4682,24 +6700,28 @@ fn blit_cached_form(
     let Some(inv) = total_ctm.invert() else {
         return;
     };
-    let sw = src.width;
-    let sh = src.height;
     let dw = dst.width;
+    // Pick optimal premultiplied mip level whose resolution sits closest above the screen footprint!
+    let base_du_dx = inv.0[0] * (src.width as f64 / bw_pt);
+    let base_dv_dx = -inv.0[1] * (src.height as f64 / bh_pt);
+    let base_du_dy = inv.0[2] * (src.width as f64 / bw_pt);
+    let base_dv_dy = -inv.0[3] * (src.height as f64 / bh_pt);
+    let base_tpp = base_du_dx.hypot(base_dv_dx).max(base_du_dy.hypot(base_dv_dy));
+    let mut mip_idx = 0usize;
+    let mut cur_tpp = base_tpp;
+    while mip_idx + 1 < src.mips.len() && cur_tpp * 0.5 >= 1.0 {
+        mip_idx += 1;
+        cur_tpp *= 0.5;
+    }
+    let (sw, sh, ref mip_px) = src.mips[mip_idx];
     let inv_bw = sw as f64 / bw_pt;
     let inv_bh = sh as f64 / bh_pt;
-
-    // Anisotropic supersampling factor `ns × ns` based on source texels per destination pixel!
-    // Eliminates subsampling aliasing & rotated-edge jaggedness on nested isolated Forms (`fractal`, `infinito`).
-    let du_dx = inv.0[0] * inv_bw;
-    let dv_dx = -inv.0[1] * inv_bh;
-    let du_dy = inv.0[2] * inv_bw;
-    let dv_dy = -inv.0[3] * inv_bh;
-    let texels_per_px = du_dx.hypot(dv_dx).max(du_dy.hypot(dv_dy));
-    let ns = (texels_per_px.ceil() as usize).clamp(2, 8);
+    // 2×2 supersampled bilinear on the exact selected mip level (eliminates border smear & rotation jaggedness!)
+    let ns = (cur_tpp.ceil() as usize).clamp(2, 4);
     let inv_ns = 1.0 / ns as f64;
     let inv_n2 = 1.0f32 / (ns * ns) as f32;
-    let sw_max = (sw - 1) as f64;
-    let sh_max = (sh - 1) as f64;
+    let sw_i = sw as isize;
+    let sh_i = sh as isize;
 
     dst.ensure_bg();
     if mode != BlendMode::Normal || smask.is_some() || !dst.isolated || dst.knockout {
@@ -4716,36 +6738,57 @@ fn blit_cached_form(
             for sx in 0..ns {
                 let fx_px = px as f64 + (sx as f64 + 0.5) * inv_ns;
                 let (fx, fy) = inv.transform(fx_px, fy_px);
-                if fx < bb[0] || fx > bb[2] || fy < bb[1] || fy > bb[3] {
+                let su = (fx - bb[0]) * inv_bw - 0.5;
+                let sv = (bb[3] - fy) * inv_bh - 0.5;
+                let ix0 = su.floor() as isize;
+                let iy0 = sv.floor() as isize;
+                if ix0 < -1 || ix0 >= sw_i || iy0 < -1 || iy0 >= sh_i {
                     continue;
                 }
-                let su = ((fx - bb[0]) * inv_bw - 0.5).clamp(0.0, sw_max);
-                let sv = ((bb[3] - fy) * inv_bh - 0.5).clamp(0.0, sh_max);
-                let ix0 = su.floor() as usize;
-                let iy0 = sv.floor() as usize;
-                let ix1 = (ix0 + 1).min(sw - 1);
-                let iy1 = (iy0 + 1).min(sh - 1);
                 let tx = (su - ix0 as f64) as f32;
                 let ty = (sv - iy0 as f64) as f32;
-
-                let p00 = src.pixels[iy0 * sw + ix0];
-                let p10 = src.pixels[iy0 * sw + ix1];
-                let p01 = src.pixels[iy1 * sw + ix0];
-                let p11 = src.pixels[iy1 * sw + ix1];
-
                 let w00 = (1.0 - tx) * (1.0 - ty);
                 let w10 = tx * (1.0 - ty);
                 let w01 = (1.0 - tx) * ty;
                 let w11 = tx * ty;
-
-                let a00 = w00 * p00[3];
-                let a10 = w10 * p10[3];
-                let a01 = w01 * p01[3];
-                let a11 = w11 * p11[3];
-                sum_a += a00 + a10 + a01 + a11;
-                sum_r += a00 * p00[0] + a10 * p10[0] + a01 * p01[0] + a11 * p11[0];
-                sum_g += a00 * p00[1] + a10 * p10[1] + a01 * p01[1] + a11 * p11[1];
-                sum_b += a00 * p00[2] + a10 * p10[2] + a01 * p01[2] + a11 * p11[2];
+                // Outside-of-bbox texels are strictly transparent `[0, 0, 0, 0]` (zero border smear!)
+                if iy0 >= 0 && iy0 < sh_i {
+                    let r0 = (iy0 as usize) * sw;
+                    if ix0 >= 0 && ix0 < sw_i {
+                        let p = mip_px[r0 + ix0 as usize];
+                        sum_r += w00 * p[0];
+                        sum_g += w00 * p[1];
+                        sum_b += w00 * p[2];
+                        sum_a += w00 * p[3];
+                    }
+                    let ix1 = ix0 + 1;
+                    if ix1 >= 0 && ix1 < sw_i {
+                        let p = mip_px[r0 + ix1 as usize];
+                        sum_r += w10 * p[0];
+                        sum_g += w10 * p[1];
+                        sum_b += w10 * p[2];
+                        sum_a += w10 * p[3];
+                    }
+                }
+                let iy1 = iy0 + 1;
+                if iy1 >= 0 && iy1 < sh_i {
+                    let r1 = (iy1 as usize) * sw;
+                    if ix0 >= 0 && ix0 < sw_i {
+                        let p = mip_px[r1 + ix0 as usize];
+                        sum_r += w01 * p[0];
+                        sum_g += w01 * p[1];
+                        sum_b += w01 * p[2];
+                        sum_a += w01 * p[3];
+                    }
+                    let ix1 = ix0 + 1;
+                    if ix1 >= 0 && ix1 < sw_i {
+                        let p = mip_px[r1 + ix1 as usize];
+                        sum_r += w11 * p[0];
+                        sum_g += w11 * p[1];
+                        sum_b += w11 * p[2];
+                        sum_a += w11 * p[3];
+                    }
+                }
             }
         }
         let a = sum_a * inv_n2;
@@ -4759,7 +6802,7 @@ fn blit_cached_form(
                 (sum_g * inv_sa).clamp(0.0, 1.0),
                 (sum_b * inv_sa).clamp(0.0, 1.0),
             ],
-            a,
+            a.clamp(0.0, 1.0),
         ))
     };
 
@@ -4920,6 +6963,9 @@ fn stamp_disk_direct(
         return;
     }
     let r2 = r * r;
+    surface.ensure_bg();
+    let premul = surface.premul;
+    surface.mark_dirty_rows(y0, y1);
     let w = surface.width;
     let fast_normal = mode == BlendMode::Normal
         && smask.is_none()
@@ -4964,19 +7010,7 @@ fn stamp_disk_direct(
                     let off = (srow + px) * 3;
                     blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
                 } else {
-                    let p = &mut surface.pixels[srow + px];
-                    if a_s >= 0.99999 {
-                        *p = [rgb[0], rgb[1], rgb[2], 1.0];
-                    } else {
-                        let a_b = p[3];
-                        let a_r = a_b + a_s - a_b * a_s;
-                        let inv = 1.0 / a_r;
-                        let kb = a_b * (1.0 - a_s);
-                        p[0] = (kb * p[0] + a_s * rgb[0]) * inv;
-                        p[1] = (kb * p[1] + a_s * rgb[1]) * inv;
-                        p[2] = (kb * p[2] + a_s * rgb[2]) * inv;
-                        p[3] = a_r;
-                    }
+                    blend_f32_pixel(&mut surface.pixels[srow + px], rgb, a_s, premul);
                 }
             } else {
                 let mut c = cov;
@@ -5600,6 +7634,8 @@ fn fast_find_simple_tj_end(data: &[u8], start: usize) -> Option<usize> {
 }
 
 /// Fast zero-allocation ASCII PDF number parser (handles `+`/`-`, `.5`, `100.`, integers & floats).
+/// Fast ASCII PDF number parser (runs 50M+ times on `abismo`!).
+/// Eliminates per-digit `i < len` bounds checks on the 99.999% interior fast path (`start + 20 <= len`).
 /// Returns `(value, new_pos, ok)`.
 #[inline(always)]
 fn fast_parse_number(data: &[u8], start: usize) -> (f64, usize, bool) {
@@ -5610,6 +7646,83 @@ fn fast_parse_number(data: &[u8], start: usize) -> (f64, usize, bool) {
     let len = data.len();
     let ptr = data.as_ptr();
     let mut i = start;
+    if start + 20 <= len {
+        unsafe {
+            let mut neg = false;
+            let b0 = *ptr.add(i);
+            if b0 == b'-' {
+                neg = true;
+                i += 1;
+            } else if b0 == b'+' {
+                i += 1;
+            }
+            let mut acc: u64 = 0;
+            let int_start = i;
+            let lim = start + 18;
+            // SWAR 4-digit fast path for integer part (parses 4 digits in 6 cycles, 0 branches!)
+            let raw_int = (ptr.add(i) as *const u32).read_unaligned().to_le();
+            let sub_int = raw_int.wrapping_sub(0x3030_3030);
+            if ((sub_int | raw_int.wrapping_add(0x4646_4646) | raw_int) & 0x8080_8080) == 0 {
+                let p2 = (sub_int & 0x00FF_00FF).wrapping_mul(10) + ((sub_int >> 8) & 0x00FF_00FF);
+                acc = ((p2 & 0xFFFF) * 100 + (p2 >> 16)) as u64;
+                i += 4;
+            }
+            loop {
+                let d = (*ptr.add(i)).wrapping_sub(b'0');
+                if d < 10 {
+                    acc = acc * 10 + d as u64;
+                    i += 1;
+                    if i >= lim {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let mut digits = i - int_start;
+            let mut frac_digits = 0usize;
+            if *ptr.add(i) == b'.' && i < lim {
+                i += 1;
+                let f_start = i;
+                // SWAR 4-digit fast path for fractional part (`.dddd` is 95%+ of PDF coords!)
+                if i + 4 <= lim {
+                    let raw_f = (ptr.add(i) as *const u32).read_unaligned().to_le();
+                    let sub_f = raw_f.wrapping_sub(0x3030_3030);
+                    if ((sub_f | raw_f.wrapping_add(0x4646_4646) | raw_f) & 0x8080_8080) == 0 {
+                        let p2 = (sub_f & 0x00FF_00FF).wrapping_mul(10) + ((sub_f >> 8) & 0x00FF_00FF);
+                        let v4 = ((p2 & 0xFFFF) * 100 + (p2 >> 16)) as u64;
+                        acc = acc * 10_000 + v4;
+                        i += 4;
+                    }
+                }
+                if i < lim {
+                    loop {
+                        let d = (*ptr.add(i)).wrapping_sub(b'0');
+                        if d < 10 {
+                            acc = acc * 10 + d as u64;
+                            i += 1;
+                            if i >= lim {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                frac_digits = i - f_start;
+                digits += frac_digits;
+            }
+            if is_ws_or_delim(*ptr.add(i)) && digits > 0 && digits <= 16 && frac_digits < POW10.len() {
+                let mut val = (acc as f64) * *POW10.get_unchecked(frac_digits);
+                if neg {
+                    val = -val;
+                }
+                return (val, i, true);
+            }
+        }
+        // Fallback for >16-digit numbers, exponents, or malformed tokens
+        i = start;
+    }
     let mut neg = false;
     if i < len {
         let b0 = unsafe { *ptr.add(i) };
@@ -5650,8 +7763,8 @@ fn fast_parse_number(data: &[u8], start: usize) -> (f64, usize, bool) {
     }
     if i < len {
         let b = unsafe { *ptr.add(i) };
-        if !is_whitespace(b) && !is_delimiter(b) {
-            while i < len && !is_whitespace(data[i]) && !is_delimiter(data[i]) {
+        if !is_ws_or_delim(b) {
+            while i < len && !is_ws_or_delim(data[i]) {
                 i += 1;
             }
             if let Some(v) = parse_f64_pdf(&data[start..i]) {
@@ -5754,6 +7867,7 @@ fn extract_axis_aligned_rect(path: &Path, ctm: Matrix) -> Option<[f64; 4]> {
 /// Ultra-fast sparse RGBA8 stamp blit (native integer RGB8 fast path for `pergamino` `scroll`!).
 #[inline]
 fn blit_compact_stamp(surface: &mut Surface, stamp: &CompactStamp) {
+    surface.ensure_bg();
     if let Some(ref mut rgb8) = surface.rgb8 {
         let max_px = rgb8.len() / 3;
         if stamp.spans.len() >= 120_000 && crate::pool::num_threads() >= 2 {
@@ -5847,27 +7961,35 @@ fn blit_compact_stamp(surface: &mut Surface, stamp: &CompactStamp) {
     }
 }
 
+const PURE_PATH_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = b'0';
+    while i <= b'9' {
+        t[i as usize] = 1;
+        i += 1;
+    }
+    t[b'.' as usize] = 1;
+    t[b'+' as usize] = 1;
+    t[b'-' as usize] = 1;
+    t[b' ' as usize] = 1;
+    t[b'\t' as usize] = 1;
+    t[b'\r' as usize] = 1;
+    t[b'\n' as usize] = 1;
+    t[0x0c] = 1;
+    t[b'm' as usize] = 1;
+    t[b'l' as usize] = 1;
+    t[b'c' as usize] = 1;
+    t[b'v' as usize] = 1;
+    t[b'y' as usize] = 1;
+    t[b'h' as usize] = 1;
+    t[b'r' as usize] = 1;
+    t[b'e' as usize] = 1;
+    t
+};
+
 #[inline(always)]
 fn is_pure_path_byte(b: u8) -> bool {
-    b.is_ascii_digit()
-        || matches!(
-            b,
-            b'.' | b'+'
-                | b'-'
-                | b' '
-                | b'\t'
-                | b'\r'
-                | b'\n'
-                | b'\x0c'
-                | b'm'
-                | b'l'
-                | b'c'
-                | b'v'
-                | b'y'
-                | b'h'
-                | b'r'
-                | b'e'
-        )
+    PURE_PATH_LUT[b as usize] != 0
 }
 
 /// Find the end offset of a complete `h` or `re` operator at or after `start` (bounded by `limit`).
@@ -5887,6 +8009,32 @@ fn find_subpath_end_cut(data: &[u8], start: usize, limit: usize) -> Option<usize
             }
         }
         i += 1;
+    }
+    None
+}
+
+/// Find the LAST safe top-level paint cut inside `data` using string/comment-aware `find_safe_paint_cut`.
+/// Checks the final 16 KB first (~10 µs) and falls back to the full slice if needed.
+fn rfind_safe_paint_cut(data: &[u8]) -> Option<usize> {
+    let n = data.len();
+    for &window in &[16 * 1024usize, n] {
+        let base = n.saturating_sub(window);
+        let mut cur = base;
+        let mut last = None;
+        while cur < n {
+            if let Some(c) = find_safe_paint_cut(data, cur, n) {
+                last = Some(c);
+                cur = c;
+            } else {
+                break;
+            }
+        }
+        if last.is_some() {
+            return last;
+        }
+        if window == n {
+            break;
+        }
     }
     None
 }
@@ -5995,6 +8143,1021 @@ fn parse_path_ops_chunk(
     Some(path)
 }
 
+/// Quick structural equality for simple Device color spaces (used by SpecGuard validation).
+#[inline]
+fn cs_eq(a: &ColorSpace, b: &ColorSpace) -> bool {
+    matches!(
+        (a, b),
+        (ColorSpace::DeviceRGB, ColorSpace::DeviceRGB)
+            | (ColorSpace::DeviceGray, ColorSpace::DeviceGray)
+            | (ColorSpace::DeviceCMYK, ColorSpace::DeviceCMYK)
+    )
+}
+
+/// Fused `BT /Font sz Tf x y Td (plain_str) Tj ET` interpreter fast path!
+/// Executes the most common 1-line label pattern in one pass with zero loop overhead or scratch copies.
+impl<'a> Interpreter<'a> {
+    #[inline]
+    fn try_fused_bt_tf_td_tj_et(
+        &mut self,
+        data: &[u8],
+        after_bt: usize,
+        resources: &PdfObj,
+    ) -> Option<usize> {
+        let len = data.len();
+        let p0 = skip_ws_comments(data, after_bt);
+        if p0 >= len || data[p0] != b'/' {
+            return None;
+        }
+        // 1) `/FontName`
+        let mut p = p0 + 1;
+        while p < len {
+            let c = unsafe { *data.as_ptr().add(p) };
+            if c == b'#' {
+                return None;
+            }
+            if is_whitespace(c) || is_delimiter(c) {
+                break;
+            }
+            p += 1;
+        }
+        if p <= p0 + 1 {
+            return None;
+        }
+        let font_name = &data[p0 + 1..p];
+        // 2) `sz Tf`
+        let p_sz = skip_ws_comments(data, p);
+        let (sz, p_after_sz, ok_sz) = fast_parse_number(data, p_sz);
+        if !ok_sz {
+            return None;
+        }
+        let p_tf = skip_ws_comments(data, p_after_sz);
+        if p_tf + 2 > len || data[p_tf] != b'T' || data[p_tf + 1] != b'f' {
+            return None;
+        }
+        let p_after_tf = p_tf + 2;
+        if p_after_tf < len && !is_whitespace(data[p_after_tf]) && !is_delimiter(data[p_after_tf]) {
+            return None;
+        }
+        // 3) `tx ty Td` | `tx ty TD` | `a b c d e f Tm`
+        let p_n0 = skip_ws_comments(data, p_after_tf);
+        let (v0, p_a0, ok0) = fast_parse_number(data, p_n0);
+        if !ok0 {
+            return None;
+        }
+        let p_n1 = skip_ws_comments(data, p_a0);
+        let (v1, p_a1, ok1) = fast_parse_number(data, p_n1);
+        if !ok1 {
+            return None;
+        }
+        let p_op2 = skip_ws_comments(data, p_a1);
+        let (tm, set_leading, p_after_tm) = if p_op2 + 2 <= len
+            && data[p_op2] == b'T'
+            && (data[p_op2 + 1] == b'd' || data[p_op2 + 1] == b'D')
+            && (p_op2 + 2 == len
+                || is_whitespace(data[p_op2 + 2])
+                || is_delimiter(data[p_op2 + 2]))
+        {
+            let lead = if data[p_op2 + 1] == b'D' { Some(-v1) } else { None };
+            (Matrix([1.0, 0.0, 0.0, 1.0, v0, v1]), lead, p_op2 + 2)
+        } else {
+            // Try 6-number `a b c d e f Tm`
+            let (v2, p_a2, ok2) = fast_parse_number(data, p_op2);
+            if !ok2 { return None; }
+            let p_n3 = skip_ws_comments(data, p_a2);
+            let (v3, p_a3, ok3) = fast_parse_number(data, p_n3);
+            if !ok3 { return None; }
+            let p_n4 = skip_ws_comments(data, p_a3);
+            let (v4, p_a4, ok4) = fast_parse_number(data, p_n4);
+            if !ok4 { return None; }
+            let p_n5 = skip_ws_comments(data, p_a4);
+            let (v5, p_a5, ok5) = fast_parse_number(data, p_n5);
+            if !ok5 { return None; }
+            let p_tm = skip_ws_comments(data, p_a5);
+            if p_tm + 2 > len || data[p_tm] != b'T' || data[p_tm + 1] != b'm' {
+                return None;
+            }
+            let p_end_tm = p_tm + 2;
+            if p_end_tm < len && !is_whitespace(data[p_end_tm]) && !is_delimiter(data[p_end_tm]) {
+                return None;
+            }
+            (Matrix([v0, v1, v2, v3, v4, v5]), None, p_end_tm)
+        };
+
+        // 4) `(plain_str) Tj` | `<hex> Tj` | `[...] TJ`
+        let p_str = skip_ws_comments(data, p_after_tm);
+        if p_str >= len {
+            return None;
+        }
+        enum FusedShow {
+            Plain(usize, usize),
+            Hex(usize, usize),
+            Array(usize, usize),
+        }
+        let (show_kind, p_after_show) = match data[p_str] {
+            b'(' => {
+                let mut pe = p_str + 1;
+                while pe < len {
+                    let c = unsafe { *data.as_ptr().add(pe) };
+                    if c == b')' {
+                        break;
+                    }
+                    if c == b'\\' || c == b'(' || c == b'\r' {
+                        return None;
+                    }
+                    pe += 1;
+                }
+                if pe >= len {
+                    return None;
+                }
+                let p_tj = skip_ws_comments(data, pe + 1);
+                if p_tj + 2 > len || data[p_tj] != b'T' || data[p_tj + 1] != b'j' {
+                    return None;
+                }
+                let pa = p_tj + 2;
+                if pa < len && !is_whitespace(data[pa]) && !is_delimiter(data[pa]) {
+                    return None;
+                }
+                (FusedShow::Plain(p_str + 1, pe), pa)
+            }
+            b'<' if p_str + 1 < len && data[p_str + 1] != b'<' => {
+                let mut pe = p_str + 1;
+                while pe < len && unsafe { *data.as_ptr().add(pe) } != b'>' {
+                    pe += 1;
+                }
+                if pe >= len {
+                    return None;
+                }
+                let p_tj = skip_ws_comments(data, pe + 1);
+                if p_tj + 2 > len || data[p_tj] != b'T' || data[p_tj + 1] != b'j' {
+                    return None;
+                }
+                let pa = p_tj + 2;
+                if pa < len && !is_whitespace(data[pa]) && !is_delimiter(data[pa]) {
+                    return None;
+                }
+                (FusedShow::Hex(p_str, pe + 1), pa)
+            }
+            b'[' => {
+                let p_end_arr = fast_find_simple_tj_end(data, p_str)?;
+                let p_tj = skip_ws_comments(data, p_end_arr);
+                if p_tj + 2 > len || data[p_tj] != b'T' || data[p_tj + 1] != b'J' {
+                    return None;
+                }
+                let pa = p_tj + 2;
+                if pa < len && !is_whitespace(data[pa]) && !is_delimiter(data[pa]) {
+                    return None;
+                }
+                (FusedShow::Array(p_str + 1, p_end_arr - 1), pa)
+            }
+            _ => return None,
+        };
+
+        // 5) `ET`
+        let p_et = skip_ws_comments(data, p_after_show);
+        if p_et + 2 > len || data[p_et] != b'E' || data[p_et + 1] != b'T' {
+            return None;
+        }
+        let p_end = p_et + 2;
+        if p_end < len && !is_whitespace(data[p_end]) && !is_delimiter(data[p_end]) {
+            return None;
+        }
+
+        // All 5 ops matched! Execute with ZERO intermediate matrix/string overhead!
+        if self.state.text.font_name.as_slice() != font_name {
+            self.state.text.font_name.clear();
+            self.state.text.font_name.extend_from_slice(font_name);
+        }
+        self.state.text.font_size = sz;
+        if let Some(lead) = set_leading {
+            self.state.text.leading = lead;
+            if let Some(ref mut sp) = self.spec {
+                if self.stack.is_empty() {
+                    sp.written |= 32;
+                }
+            }
+        }
+        self.state.text.line_matrix = tm;
+        self.state.text.text_matrix = tm;
+        if !self.text_clip_path.is_empty() {
+            self.text_clip_path.clear();
+        }
+        if let Some(ref mut sp) = self.spec {
+            if self.stack.is_empty() {
+                sp.written |= 4;
+            }
+            sp.read_before_write |= (1 | 8) & !sp.written;
+        }
+        if self.dash_layer.active || self.deferred_clip.is_active() || !self.fill_batch.is_empty() {
+            self.flush_pending_clip_fill();
+        }
+        if self.ensure_active_font(resources) {
+            let cached = self.active_font.take().unwrap();
+            let font = &cached.2;
+            // Ultra-fast fused subpixel text loop for simple 1-byte fonts (handles `Plain`, `Hex`,
+            // AND `[...] TJ` in ONE single same-pixel-batched pass with ZERO `sqrt()` and ZERO dead `text_matrix` writes!)
+            let can_fast_sub = !font.is_type0
+                && !font.is_type3()
+                && !font.is_vertical()
+                && self.state.text.render_mode == 0
+                && self.state.text.char_space == 0.0
+                && self.state.text.word_space == 0.0
+                && self.state.text.rise == 0.0
+                && self.state.fill_pattern.is_none()
+                && self.state.blend_mode == BlendMode::Normal
+                && self.state.soft_mask.is_none()
+                && self.state.clip.is_none()
+                && self.surface.isolated
+                && !self.surface.knockout
+                && self.hidden_depth == 0;
+            let mut handled_sub = false;
+            if can_fast_sub {
+                let hs = self.state.text.h_scale / 100.0;
+                let ctm_tm = self.state.ctm.concat(tm);
+                let a = ctm_tm.0[0] * sz * hs;
+                let b_m = ctm_tm.0[1] * sz * hs;
+                let c_m = ctm_tm.0[2] * sz;
+                let d_m = ctm_tm.0[3] * sz;
+                // Exact `sqrt`-free check: `avg_scale < 0.7` iff both column lengths < 0.7 -> sq < 0.49
+                if a * a + b_m * b_m < 0.49 && c_m * c_m + d_m * d_m < 0.49 {
+                    let det_f32 = ((a * d_m - b_m * c_m).abs() * 1e-6) as f32;
+                    let g00 = a * 0.001;
+                    let g01 = b_m * 0.001;
+                    let g10 = c_m * 0.001;
+                    let g11 = d_m * 0.001;
+                    let mut tx = ctm_tm.0[4];
+                    let mut ty = ctm_tm.0[5];
+                    let fs_hs_001 = 0.001 * sz * hs;
+                    let step_tx_unit = ctm_tm.0[0] * fs_hs_001;
+                    let step_ty_unit = ctm_tm.0[1] * fs_hs_001;
+                    let sw = self.surface.width;
+                    let sh = self.surface.height;
+                    let bx1 = sw as f64;
+                    let by1 = sh as f64;
+                    let rgb = self.state.fill_rgb();
+                    let opacity = self.state.fill_alpha;
+                    let metrics = font.simple_subpixel_metrics();
+                    self.surface.ensure_bg();
+                    let premul = self.surface.premul;
+                    let mut min_py = self.surface.dirty_y0;
+                    let mut max_py = self.surface.dirty_y1;
+                    let mut last_idx = usize::MAX;
+                    let mut last_py = 0usize;
+                    let mut acc_cov = 0.0f32;
+
+                    macro_rules! flush_acc {
+                        () => {
+                            if last_idx != usize::MAX && acc_cov > 1e-6 {
+                                let a_s = (acc_cov * opacity).clamp(0.0, 1.0);
+                                if a_s > 1e-6 {
+                                    if let Some(ref mut rgb8) = self.surface.rgb8 {
+                                        let off = last_idx * 3;
+                                        blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
+                                    } else {
+                                        if last_py < min_py { min_py = last_py; }
+                                        if last_py + 1 > max_py { max_py = last_py + 1; }
+                                        blend_f32_pixel(&mut self.surface.pixels[last_idx], rgb, a_s, premul);
+                                    }
+                                }
+                            }
+                        };
+                    }
+                    macro_rules! emit_bytes {
+                        ($slice:expr) => {
+                            for &code in $slice {
+                                let (area_1000, adv_x, cx_g, cy_g) = metrics[code as usize];
+                                if area_1000 > 0.0 {
+                                    let px_f = g00 * cx_g as f64 + g10 * cy_g as f64 + tx;
+                                    let py_f = g01 * cx_g as f64 + g11 * cy_g as f64 + ty;
+                                    if px_f >= 0.0 && px_f < bx1 && py_f >= 0.0 && py_f < by1 {
+                                        let py = py_f as usize;
+                                        let idx = py * sw + (px_f as usize);
+                                        let cov = (area_1000 * det_f32).min(1.0);
+                                        if idx == last_idx {
+                                            acc_cov = (acc_cov + cov).min(1.0);
+                                        } else {
+                                            flush_acc!();
+                                            last_idx = idx;
+                                            last_py = py;
+                                            acc_cov = cov;
+                                        }
+                                    }
+                                }
+                                let adv_f = adv_x as f64;
+                                tx += step_tx_unit * adv_f;
+                                ty += step_ty_unit * adv_f;
+                            }
+                        };
+                    }
+
+                    match show_kind {
+                        FusedShow::Plain(s0, s1) => {
+                            emit_bytes!(&data[s0..s1]);
+                        }
+                        FusedShow::Hex(h0, _) => {
+                            if fast_read_string_into(data, h0, &mut self.str_scratch).is_some() {
+                                let tmp = std::mem::take(&mut self.str_scratch);
+                                emit_bytes!(&tmp);
+                                self.str_scratch = tmp;
+                            }
+                        }
+                        FusedShow::Array(a0, a1) => {
+                            let mut ap = a0;
+                            while ap < a1 {
+                                ap = skip_ws_comments(data, ap);
+                                if ap >= a1 {
+                                    break;
+                                }
+                                let ab = unsafe { *data.as_ptr().add(ap) };
+                                if ab == b'(' {
+                                    let mut pe = ap + 1;
+                                    let mut plain = true;
+                                    while pe < a1 {
+                                        let c = unsafe { *data.as_ptr().add(pe) };
+                                        if c == b')' { break; }
+                                        if c == b'\\' || c == b'(' || c == b'\r' {
+                                            plain = false;
+                                            break;
+                                        }
+                                        pe += 1;
+                                    }
+                                    if plain && pe < a1 {
+                                        emit_bytes!(&data[ap + 1..pe]);
+                                        ap = pe + 1;
+                                        continue;
+                                    }
+                                    if let Some(next_p) = fast_read_string_into(data, ap, &mut self.str_scratch) {
+                                        let tmp = std::mem::take(&mut self.str_scratch);
+                                        emit_bytes!(&tmp);
+                                        self.str_scratch = tmp;
+                                        ap = next_p;
+                                        continue;
+                                    }
+                                } else if ab == b'<' {
+                                    if let Some(next_p) = fast_read_string_into(data, ap, &mut self.str_scratch) {
+                                        let tmp = std::mem::take(&mut self.str_scratch);
+                                        emit_bytes!(&tmp);
+                                        self.str_scratch = tmp;
+                                        ap = next_p;
+                                        continue;
+                                    }
+                                } else if ab.is_ascii_digit() || ab == b'.' || ab == b'+' || ab == b'-' {
+                                    let (adj, next_p, ok) = fast_parse_number(data, ap);
+                                    if ok {
+                                        tx -= step_tx_unit * adj;
+                                        ty -= step_ty_unit * adj;
+                                        ap = next_p;
+                                        continue;
+                                    }
+                                }
+                                ap += 1;
+                            }
+                        }
+                    }
+                    flush_acc!();
+                    self.surface.dirty_y0 = min_py;
+                    self.surface.dirty_y1 = max_py;
+                    handled_sub = true;
+                }
+            }
+            if !handled_sub {
+                match show_kind {
+                    FusedShow::Plain(s0, s1) => {
+                        self.render_glyph_run(&cached.2, &data[s0..s1], resources);
+                    }
+                    FusedShow::Hex(h0, _h1) => {
+                        if fast_read_string_into(data, h0, &mut self.str_scratch).is_some() {
+                            let tmp = std::mem::take(&mut self.str_scratch);
+                            self.render_glyph_run(&cached.2, &tmp, resources);
+                            self.str_scratch = tmp;
+                        }
+                    }
+                    FusedShow::Array(a0, a1) => {
+                        let vertical = cached.2.is_vertical();
+                        let hs = self.state.text.h_scale / 100.0;
+                        let mut ap = a0;
+                        while ap < a1 {
+                            ap = skip_ws_comments(data, ap);
+                            if ap >= a1 {
+                                break;
+                            }
+                            let ab = unsafe { *data.as_ptr().add(ap) };
+                            if ab == b'(' {
+                                let mut pe = ap + 1;
+                                let mut plain = true;
+                                while pe < a1 {
+                                    let c = unsafe { *data.as_ptr().add(pe) };
+                                    if c == b')' {
+                                        break;
+                                    }
+                                    if c == b'\\' || c == b'(' || c == b'\r' {
+                                        plain = false;
+                                        break;
+                                    }
+                                    pe += 1;
+                                }
+                                if plain && pe < a1 {
+                                    self.render_glyph_run(&cached.2, &data[ap + 1..pe], resources);
+                                    ap = pe + 1;
+                                    continue;
+                                }
+                                if let Some(next_p) =
+                                    fast_read_string_into(data, ap, &mut self.str_scratch)
+                                {
+                                    let tmp = std::mem::take(&mut self.str_scratch);
+                                    self.render_glyph_run(&cached.2, &tmp, resources);
+                                    self.str_scratch = tmp;
+                                    ap = next_p;
+                                    continue;
+                                }
+                            } else if ab == b'<' {
+                                if let Some(next_p) =
+                                    fast_read_string_into(data, ap, &mut self.str_scratch)
+                                {
+                                    let tmp = std::mem::take(&mut self.str_scratch);
+                                    self.render_glyph_run(&cached.2, &tmp, resources);
+                                    self.str_scratch = tmp;
+                                    ap = next_p;
+                                    continue;
+                                }
+                            } else if ab.is_ascii_digit() || ab == b'.' || ab == b'+' || ab == b'-' {
+                                let (adj, next_p, ok) = fast_parse_number(data, ap);
+                                if ok {
+                                    let delta = -adj / 1000.0 * sz;
+                                    if vertical {
+                                        self.state.text.text_matrix.0[4] +=
+                                            self.state.text.text_matrix.0[2] * delta;
+                                        self.state.text.text_matrix.0[5] +=
+                                            self.state.text.text_matrix.0[3] * delta;
+                                    } else {
+                                        let dx = delta * hs;
+                                        self.state.text.text_matrix.0[4] +=
+                                            self.state.text.text_matrix.0[0] * dx;
+                                        self.state.text.text_matrix.0[5] +=
+                                            self.state.text.text_matrix.0[1] * dx;
+                                    }
+                                    ap = next_p;
+                                    continue;
+                                }
+                            }
+                            ap += 1;
+                        }
+                    }
+                }
+            }
+            self.active_font = Some(cached);
+        }
+        if !self.text_clip_path.is_empty() {
+            self.dispatch_fast_numeric(b"ET", &[], resources);
+        }
+        Some(p_end)
+    }
+}
+
+/// 50-ns head-purity probe: checks ONLY the first 256 bytes of `seg` for obvious top-level
+/// graphics-state / clip / XObject mutations (`w`, `d`, `J`, `j`, `M`, `cm`, `gs`, `W`, `Do`, `sh`)
+/// so we never waste an entire 18-worker speculative batch on an impure leading segment!
+#[inline]
+fn is_spec_head_impure(seg: &[u8]) -> bool {
+    let head = &seg[..seg.len().min(256)];
+    let n = head.len();
+    let mut i = 0usize;
+    while i < n {
+        let b = head[i];
+        if b == b'(' {
+            i += 1;
+            let mut depth = 1u32;
+            while i < n && depth > 0 {
+                if head[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if head[i] == b'(' { depth += 1; }
+                else if head[i] == b')' { depth -= 1; }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'<' {
+            i += 1;
+            while i < n && head[i] != b'>' { i += 1; }
+            i += 1;
+            continue;
+        }
+        if b == b'/' {
+            i += 1;
+            while i < n && !is_whitespace(head[i]) && !is_delimiter(head[i]) { i += 1; }
+            continue;
+        }
+        if b.is_ascii_alphabetic() {
+            let s = i;
+            while i < n && !is_whitespace(head[i]) && !is_delimiter(head[i]) { i += 1; }
+            let prev_ok = s == 0 || is_whitespace(head[s - 1]) || is_delimiter(head[s - 1]);
+            if prev_ok {
+                match &head[s..i] {
+                    b"w" | b"d" | b"J" | b"j" | b"M" | b"cm" | b"gs" | b"W" | b"W*" | b"Do"
+                    | b"sh" | b"BI" => return true,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 1-µs tail state predictor: scans ONLY the last 2048 bytes of `seg` to predict its exit
+/// fill/stroke color & font for Speculative Parallel Execution. If no fill color op appears in the
+/// last 2 KB (e.g. a color-set followed by 100 KB of text labels), performs a fast reverse lookup
+/// for the last `rg`/`g`/`k`/`sc`/`scn` so batch boundaries have 0% misprediction!
+fn predict_tail_state(seg: &[u8], st: &mut GraphicsState) {
+    let tail = if seg.len() > 2048 {
+        let slice = &seg[seg.len() - 2048..];
+        if let Some(c) = find_safe_paint_cut(slice, 0, slice.len()) {
+            &slice[c..]
+        } else if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+            &slice[nl + 1..]
+        } else {
+            return;
+        }
+    } else {
+        seg
+    };
+    let info = scan_segment_info(tail);
+    if info.pure {
+        let had_fill = info.end_fill_color.is_some();
+        info.apply_exit_state(st);
+        // ONLY search backwards if `seg` transitioned from colored shapes at its head (`rg`/`sc`/`k`/`g`)
+        // to uncolored text/shapes at its tail (avoids 60 ms backward scans on pure-text chunks!).
+        if !had_fill && seg.len() > 2048 {
+            let head = &seg[..seg.len().min(1024)];
+            let head_had_fill = head.windows(3).any(|w| {
+                is_whitespace(w[0])
+                    && ((w[1] == b'r' && w[2] == b'g')
+                        || (w[1] == b's' && w[2] == b'c')
+                        || (w[1] == b'g' && (is_whitespace(w[2]) || is_delimiter(w[2])))
+                        || (w[1] == b'k' && (is_whitespace(w[2]) || is_delimiter(w[2]))))
+            });
+            if head_had_fill {
+                if let Some((start, end)) = rfind_last_fill_color_line(seg) {
+                    let line = &seg[start..end];
+                    let li = scan_segment_info(line);
+                    if li.end_fill_cs.is_some() || li.end_fill_color.is_some() {
+                        if let Some(cs) = li.end_fill_cs {
+                            st.fill_cs = cs;
+                        }
+                        if let Some(col) = li.end_fill_color {
+                            st.fill_color = col;
+                            st.fill_pattern = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fast reverse byte scan finding `(start, end)` of the last fill color statement (`rg`/`sc`/`scn`/`g`/`k`)!
+fn rfind_last_fill_color_line(data: &[u8]) -> Option<(usize, usize)> {
+    let n = data.len();
+    let mut i = n.saturating_sub(1);
+    while i >= 3 {
+        let b = data[i];
+        let op_end = if b == b'g' && data[i - 1] == b'r' && is_whitespace(data[i - 2]) {
+            if i + 1 >= n || is_whitespace(data[i + 1]) || is_delimiter(data[i + 1]) {
+                Some(i + 1)
+            } else {
+                None
+            }
+        } else if b == b'c' && data[i - 1] == b's' && is_whitespace(data[i - 2]) {
+            if i + 1 >= n || is_whitespace(data[i + 1]) || is_delimiter(data[i + 1]) {
+                Some(i + 1)
+            } else {
+                None
+            }
+        } else if b == b'n' && i >= 4 && data[i - 1] == b'c' && data[i - 2] == b's' && is_whitespace(data[i - 3]) {
+            if i + 1 >= n || is_whitespace(data[i + 1]) || is_delimiter(data[i + 1]) {
+                Some(i + 1)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(end) = op_end {
+            // Walk back up to 256 bytes to the end of the previous paint (`f`/`S`/`ET`) statement
+            // so multi-line `/DeviceRGB\ncs\n.05 .05 .1 sc` blocks are captured completely!
+            let base = i.saturating_sub(256);
+            let start = find_safe_paint_cut(data, base, i).unwrap_or(base);
+            return Some((start, end));
+        }
+        i -= 1;
+    }
+    None
+}
+
+/// Subdivide a large non-path slice (`> piece_bytes`) at safe top-level paint cuts for parallel execution.
+fn subdivide_slice_for_parallel<'b>(s: &'b [u8], piece_bytes: usize) -> Vec<&'b [u8]> {
+    if s.len() <= piece_bytes * 3 / 2 {
+        return vec![s];
+    }
+    let pieces = (s.len() / piece_bytes).clamp(2, 16);
+    let step = s.len() / pieces;
+    let mut out = Vec::with_capacity(pieces + 1);
+    let mut prev = 0usize;
+    for p in 1..pieces {
+        let approx = p * step;
+        if approx <= prev + 256 * 1024 {
+            continue;
+        }
+        let lim = (approx + 64 * 1024).min(s.len());
+        if let Some(c) = find_safe_paint_cut(s, approx, lim) {
+            if c > prev + 256 * 1024 && c + 64 * 1024 < s.len() {
+                out.push(&s[prev..c]);
+                prev = c;
+            }
+        }
+    }
+    if prev < s.len() {
+        out.push(&s[prev..]);
+    }
+    out
+}
+
+/// Parallel reverse scan (~0.3 ms for 27 MB!) finding the exact start offset of a trailing pure-path run
+/// (`m`/`l`/`c`/`v`/`y`/`h`/`re`) inside a mixed segment (e.g. text labels + `0.056 w ... RG` + 27 MB path).
+fn rfind_pure_path_tail_start(data: &[u8]) -> Option<usize> {
+    let n = data.len();
+    if n < 512 * 1024 {
+        return None;
+    }
+    let n_threads = crate::pool::num_threads().max(1);
+    let chunk_sz = (n + n_threads - 1) / n_threads;
+    let n_tasks = (n + chunk_sz - 1) / chunk_sz;
+    let last_bads: Vec<std::sync::atomic::AtomicUsize> = (0..n_tasks)
+        .map(|_| std::sync::atomic::AtomicUsize::new(usize::MAX))
+        .collect();
+    crate::pool::parallel_for(n_tasks, |tid| {
+        let s0 = tid * chunk_sz;
+        let s1 = (s0 + chunk_sz).min(n);
+        let mut i = s1;
+        while i > s0 {
+            i -= 1;
+            let b = data[i];
+            if !is_pure_path_byte(b) || (i > 0 && data[i - 1] == b'c' && b == b'm') {
+                last_bads[tid].store(i, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+        }
+    });
+    let mut bad_pos = None;
+    for lb in last_bads.iter().rev() {
+        let v = lb.load(std::sync::atomic::Ordering::Relaxed);
+        if v != usize::MAX {
+            bad_pos = Some(v);
+            break;
+        }
+    }
+    let bad = bad_pos?;
+    let mut p = bad + 1;
+    while p < n && !is_whitespace(data[p]) && !is_delimiter(data[p]) {
+        p += 1;
+    }
+    while p < n && is_whitespace(data[p]) {
+        p += 1;
+    }
+    if p + 256 <= n
+        && data[p..p + 256].iter().all(|&b| is_pure_path_byte(b))
+        && (data[p].is_ascii_digit() || data[p] == b'.' || data[p] == b'-' || data[p] == b'+')
+    {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// Zero-intermediate direct `&[u8]` -> `dda_hairline_segment` hairline stroke parser!
+/// Eliminates BOTH `Vec<PathOp>` AND `Vec<Subpath>` allocations for pure hairline polylines/rects
+/// (`m`, `l`, `h`, `re`), falling back cleanly to `accumulate_stroke_ops_batch` only on curves
+/// (`c`/`v`/`y`) or ultra-short segments (`< 2 * lw_px`).
+#[allow(clippy::too_many_arguments)]
+fn stream_parse_hairline_dda(
+    data: &[u8],
+    require_first_moveto: bool,
+    init_state: Option<(f64, f64, f64, f64)>,
+    ctm: Matrix,
+    lw_px: f64,
+    line_cap: u8,
+    line_join: u8,
+    miter_limit: f64,
+    bx0: usize,
+    by0: usize,
+    bw: usize,
+    bx1: usize,
+    by1: usize,
+    stride: usize,
+    sub_scratch: &mut Vec<Subpath>,
+    dash_scratch: &mut Vec<Subpath>,
+    area: &mut [f32],
+    delta: &mut Vec<f32>,
+    delta_used: &mut bool,
+) -> bool {
+    let fx0 = bx0 as f64;
+    let fx1 = bx1 as f64;
+    let fy0 = by0 as f64;
+    let fy1 = by1 as f64;
+    let min_seg_len_sq = (lw_px * 2.0) * (lw_px * 2.0);
+    let [m0, m1, m2, m3, m4, m5] = ctm.0;
+    let axis_aligned = m1 == 0.0 && m2 == 0.0;
+
+    let (mut cur_ux, mut cur_uy, mut start_ux, mut start_uy, mut has_cur) = match init_state {
+        Some((cx, cy, sx, sy)) => (cx, cy, sx, sy, true),
+        None => (0.0, 0.0, 0.0, 0.0, false),
+    };
+    let (mut cur_dx, mut cur_dy) = if has_cur {
+        (m0 * cur_ux + m2 * cur_uy + m4, m1 * cur_ux + m3 * cur_uy + m5)
+    } else {
+        (0.0, 0.0)
+    };
+    let (mut start_dx, mut start_dy) = if has_cur {
+        (m0 * start_ux + m2 * start_uy + m4, m1 * start_ux + m3 * start_uy + m5)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let len = data.len();
+    let ptr = data.as_ptr();
+    let mut pos = 0usize;
+    let mut nums = [0.0f64; 8];
+    let mut n_nums = 0usize;
+    let mut saw_first_op = false;
+
+    while pos < len {
+        while pos < len && is_whitespace(unsafe { *ptr.add(pos) }) {
+            pos += 1;
+        }
+        if pos >= len {
+            break;
+        }
+        let b = unsafe { *ptr.add(pos) };
+        if b.is_ascii_digit() || b == b'.' || b == b'+' || b == b'-' {
+            let (val, end_pos, ok) = fast_parse_number(data, pos);
+            if !ok || n_nums >= 8 {
+                return false;
+            }
+            nums[n_nums] = val;
+            n_nums += 1;
+            pos = end_pos;
+            continue;
+        }
+        let s = pos;
+        let op_len = if pos + 1 == len || is_ws_or_delim(unsafe { *ptr.add(pos + 1) }) {
+            pos += 1;
+            1usize
+        } else {
+            pos += 1;
+            while pos < len && !is_ws_or_delim(unsafe { *ptr.add(pos) }) {
+                pos += 1;
+            }
+            pos - s
+        };
+        if !saw_first_op {
+            saw_first_op = true;
+            if require_first_moveto
+                && !((op_len == 1 && b == b'm') || (op_len == 2 && b == b'r' && unsafe { *ptr.add(s + 1) } == b'e'))
+            {
+                return false;
+            }
+        }
+        if op_len == 1 {
+            match b {
+                b'm' if n_nums == 2 => {
+                    cur_ux = nums[0];
+                    cur_uy = nums[1];
+                    start_ux = cur_ux;
+                    start_uy = cur_uy;
+                    if axis_aligned {
+                        cur_dx = m0 * cur_ux + m4;
+                        cur_dy = m3 * cur_uy + m5;
+                    } else {
+                        cur_dx = m0 * cur_ux + m2 * cur_uy + m4;
+                        cur_dy = m1 * cur_ux + m3 * cur_uy + m5;
+                    }
+                    start_dx = cur_dx;
+                    start_dy = cur_dy;
+                    has_cur = true;
+                }
+                b'l' if n_nums == 2 => {
+                    let nx = nums[0];
+                    let ny = nums[1];
+                    let (ndx, ndy) = if axis_aligned {
+                        (m0 * nx + m4, m3 * ny + m5)
+                    } else {
+                        (m0 * nx + m2 * ny + m4, m1 * nx + m3 * ny + m5)
+                    };
+                    if has_cur {
+                        if !dda_hairline_segment(
+                            cur_dx, cur_dy, ndx, ndy, lw_px, min_seg_len_sq,
+                            fx0, fx1, fy0, fy1, bx0, by0, bx1, by1, stride, area,
+                        ) {
+                            let fb = [PathOp::MoveTo(cur_ux, cur_uy), PathOp::LineTo(nx, ny)];
+                            accumulate_stroke_ops_batch(
+                                &fb, ctm, &[], 0.0, 1.0, lw_px, line_cap, line_join, miter_limit,
+                                bx0, by0, bw, bx1, by1, stride, sub_scratch, dash_scratch,
+                                area, delta, delta_used,
+                            );
+                        }
+                    }
+                    cur_ux = nx;
+                    cur_uy = ny;
+                    cur_dx = ndx;
+                    cur_dy = ndy;
+                    has_cur = true;
+                }
+                b'h' if n_nums == 0 => {
+                    if has_cur {
+                        if !dda_hairline_segment(
+                            cur_dx, cur_dy, start_dx, start_dy, lw_px, min_seg_len_sq,
+                            fx0, fx1, fy0, fy1, bx0, by0, bx1, by1, stride, area,
+                        ) {
+                            let fb = [PathOp::MoveTo(cur_ux, cur_uy), PathOp::LineTo(start_ux, start_uy)];
+                            accumulate_stroke_ops_batch(
+                                &fb, ctm, &[], 0.0, 1.0, lw_px, line_cap, line_join, miter_limit,
+                                bx0, by0, bw, bx1, by1, stride, sub_scratch, dash_scratch,
+                                area, delta, delta_used,
+                            );
+                        }
+                        cur_ux = start_ux;
+                        cur_uy = start_uy;
+                        cur_dx = start_dx;
+                        cur_dy = start_dy;
+                    }
+                }
+                b'c' if n_nums == 6 => {
+                    if has_cur {
+                        let fb = [
+                            PathOp::MoveTo(cur_ux, cur_uy),
+                            PathOp::CubicTo(nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]),
+                        ];
+                        accumulate_stroke_ops_batch(
+                            &fb, ctm, &[], 0.0, 1.0, lw_px, line_cap, line_join, miter_limit,
+                            bx0, by0, bw, bx1, by1, stride, sub_scratch, dash_scratch,
+                            area, delta, delta_used,
+                        );
+                    }
+                    cur_ux = nums[4];
+                    cur_uy = nums[5];
+                    cur_dx = m0 * cur_ux + m2 * cur_uy + m4;
+                    cur_dy = m1 * cur_ux + m3 * cur_uy + m5;
+                    has_cur = true;
+                }
+                b'v' if n_nums == 4 => {
+                    if has_cur {
+                        let fb = [
+                            PathOp::MoveTo(cur_ux, cur_uy),
+                            PathOp::CubicTo(cur_ux, cur_uy, nums[0], nums[1], nums[2], nums[3]),
+                        ];
+                        accumulate_stroke_ops_batch(
+                            &fb, ctm, &[], 0.0, 1.0, lw_px, line_cap, line_join, miter_limit,
+                            bx0, by0, bw, bx1, by1, stride, sub_scratch, dash_scratch,
+                            area, delta, delta_used,
+                        );
+                    }
+                    cur_ux = nums[2];
+                    cur_uy = nums[3];
+                    cur_dx = m0 * cur_ux + m2 * cur_uy + m4;
+                    cur_dy = m1 * cur_ux + m3 * cur_uy + m5;
+                    has_cur = true;
+                }
+                b'y' if n_nums == 4 => {
+                    if has_cur {
+                        let fb = [
+                            PathOp::MoveTo(cur_ux, cur_uy),
+                            PathOp::CubicTo(nums[0], nums[1], nums[2], nums[3], nums[2], nums[3]),
+                        ];
+                        accumulate_stroke_ops_batch(
+                            &fb, ctm, &[], 0.0, 1.0, lw_px, line_cap, line_join, miter_limit,
+                            bx0, by0, bw, bx1, by1, stride, sub_scratch, dash_scratch,
+                            area, delta, delta_used,
+                        );
+                    }
+                    cur_ux = nums[2];
+                    cur_uy = nums[3];
+                    cur_dx = m0 * cur_ux + m2 * cur_uy + m4;
+                    cur_dy = m1 * cur_ux + m3 * cur_uy + m5;
+                    has_cur = true;
+                }
+                _ => return false,
+            }
+        } else if op_len == 2 && b == b'r' && unsafe { *ptr.add(s + 1) } == b'e' && n_nums == 4 {
+            let (rx, ry, rw, rh) = (nums[0], nums[1], nums[2], nums[3]);
+            if axis_aligned {
+                let p0x = m0 * rx + m4;
+                let p0y = m3 * ry + m5;
+                let p2x = p0x + m0 * rw;
+                let p2y = p0y + m3 * rh;
+                let w_px = (p2x - p0x).abs();
+                let h_px = (p2y - p0y).abs();
+                let min_len = lw_px * 2.0;
+                if w_px >= min_len
+                    && h_px >= min_len
+                    && p0x >= fx0 && p0x < fx1 && p2x >= fx0 && p2x < fx1
+                    && p0y >= fy0 && p0y < fy1 && p2y >= fy0 && p2y < fy1
+                {
+                    let ix0 = p0x as usize;
+                    let ix1 = p2x as usize;
+                    let iy0 = p0y as usize;
+                    let iy1 = p2y as usize;
+                    if ix0 == ix1 && iy0 == iy1 {
+                        unsafe {
+                            *area.get_unchecked_mut((iy0 - by0) * stride + (ix0 - bx0)) +=
+                                (2.0 * (w_px + h_px) * lw_px) as f32;
+                        }
+                    } else {
+                        let _ = dda_hairline_segment(p0x, p0y, p2x, p0y, lw_px, min_seg_len_sq, fx0, fx1, fy0, fy1, bx0, by0, bx1, by1, stride, area);
+                        let _ = dda_hairline_segment(p2x, p0y, p2x, p2y, lw_px, min_seg_len_sq, fx0, fx1, fy0, fy1, bx0, by0, bx1, by1, stride, area);
+                        let _ = dda_hairline_segment(p2x, p2y, p0x, p2y, lw_px, min_seg_len_sq, fx0, fx1, fy0, fy1, bx0, by0, bx1, by1, stride, area);
+                        let _ = dda_hairline_segment(p0x, p2y, p0x, p0y, lw_px, min_seg_len_sq, fx0, fx1, fy0, fy1, bx0, by0, bx1, by1, stride, area);
+                    }
+                } else {
+                    let ok0 = dda_hairline_segment(p0x, p0y, p2x, p0y, lw_px, min_seg_len_sq, fx0, fx1, fy0, fy1, bx0, by0, bx1, by1, stride, area);
+                    let ok1 = dda_hairline_segment(p2x, p0y, p2x, p2y, lw_px, min_seg_len_sq, fx0, fx1, fy0, fy1, bx0, by0, bx1, by1, stride, area);
+                    let ok2 = dda_hairline_segment(p2x, p2y, p0x, p2y, lw_px, min_seg_len_sq, fx0, fx1, fy0, fy1, bx0, by0, bx1, by1, stride, area);
+                    let ok3 = dda_hairline_segment(p0x, p2y, p0x, p0y, lw_px, min_seg_len_sq, fx0, fx1, fy0, fy1, bx0, by0, bx1, by1, stride, area);
+                    if !(ok0 && ok1 && ok2 && ok3) {
+                        let fb = [
+                            PathOp::MoveTo(rx, ry),
+                            PathOp::LineTo(rx + rw, ry),
+                            PathOp::LineTo(rx + rw, ry + rh),
+                            PathOp::LineTo(rx, ry + rh),
+                            PathOp::Close,
+                        ];
+                        accumulate_stroke_ops_batch(
+                            &fb, ctm, &[], 0.0, 1.0, lw_px, line_cap, line_join, miter_limit,
+                            bx0, by0, bw, bx1, by1, stride, sub_scratch, dash_scratch,
+                            area, delta, delta_used,
+                        );
+                    }
+                }
+                cur_ux = rx;
+                cur_uy = ry;
+                start_ux = rx;
+                start_uy = ry;
+                cur_dx = p0x;
+                cur_dy = p0y;
+                start_dx = p0x;
+                start_dy = p0y;
+                has_cur = true;
+            } else {
+                let p0x = m0 * rx + m2 * ry + m4;
+                let p0y = m1 * rx + m3 * ry + m5;
+                let dwx = m0 * rw;
+                let dwy = m1 * rw;
+                let dhx = m2 * rh;
+                let dhy = m3 * rh;
+                let p1x = p0x + dwx;
+                let p1y = p0y + dwy;
+                let p2x = p1x + dhx;
+                let p2y = p1y + dhy;
+                let p3x = p0x + dhx;
+                let p3y = p0y + dhy;
+                let ok0 = dda_hairline_segment(p0x, p0y, p1x, p1y, lw_px, min_seg_len_sq, fx0, fx1, fy0, fy1, bx0, by0, bx1, by1, stride, area);
+                let ok1 = dda_hairline_segment(p1x, p1y, p2x, p2y, lw_px, min_seg_len_sq, fx0, fx1, fy0, fy1, bx0, by0, bx1, by1, stride, area);
+                let ok2 = dda_hairline_segment(p2x, p2y, p3x, p3y, lw_px, min_seg_len_sq, fx0, fx1, fy0, fy1, bx0, by0, bx1, by1, stride, area);
+                let ok3 = dda_hairline_segment(p3x, p3y, p0x, p0y, lw_px, min_seg_len_sq, fx0, fx1, fy0, fy1, bx0, by0, bx1, by1, stride, area);
+                if !(ok0 && ok1 && ok2 && ok3) {
+                    let fb = [
+                        PathOp::MoveTo(rx, ry),
+                        PathOp::LineTo(rx + rw, ry),
+                        PathOp::LineTo(rx + rw, ry + rh),
+                        PathOp::LineTo(rx, ry + rh),
+                        PathOp::Close,
+                    ];
+                    accumulate_stroke_ops_batch(
+                        &fb, ctm, &[], 0.0, 1.0, lw_px, line_cap, line_join, miter_limit,
+                        bx0, by0, bw, bx1, by1, stride, sub_scratch, dash_scratch,
+                        area, delta, delta_used,
+                    );
+                }
+                cur_ux = rx;
+                cur_uy = ry;
+                start_ux = rx;
+                start_uy = ry;
+                cur_dx = p0x;
+                cur_dy = p0y;
+                start_dx = p0x;
+                start_dy = p0y;
+                has_cur = true;
+            }
+        } else {
+            return false;
+        }
+        n_nums = 0;
+    }
+    n_nums == 0
+}
+
 /// Stream-parse a pure path-construction chunk in L2-resident ~2048-op batches, invoking `on_batch`
 /// on each batch of complete subpaths (ZERO giant 180 MB `Vec<PathOp>` allocation!).
 fn parse_path_ops_chunk_batched<F>(
@@ -6096,7 +9259,7 @@ impl<'a> Interpreter<'a> {
     /// strokes in L2-resident batches directly into thread-local `area`/`delta` buffers (ZERO 360 MB
     /// intermediate `PathOp` allocation or copy!).
     fn try_parallel_path_run_or_stroke(&mut self, slice: &[u8]) -> Option<usize> {
-        if slice.len() < 2 * 1024 * 1024 {
+        if slice.len() < 1024 * 1024 {
             return None;
         }
         let n_threads = crate::pool::num_threads();
@@ -6140,13 +9303,13 @@ impl<'a> Interpreter<'a> {
                 raw_end = v;
             }
         }
-        if raw_end < 2 * 1024 * 1024 {
+        if raw_end < 1024 * 1024 {
             return None;
         }
 
         // Backtrack to the end of the last complete `h` or `re` operator before `raw_end`
         let end = rfind_subpath_end_cut(slice, raw_end)?;
-        if end < 2 * 1024 * 1024 {
+        if end < 1024 * 1024 {
             return None;
         }
 
@@ -6220,59 +9383,88 @@ impl<'a> Interpreter<'a> {
                     None
                 };
                 let prior_ops = &self.path.ops;
+                // Pre-slice `prior_ops` into subpath-aligned batches so ALL workers share prior ops in parallel!
+                let mut prior_cuts: Vec<usize> = Vec::new();
+                if !prior_ops.is_empty() {
+                    prior_cuts.push(0);
+                    let mut cur = 0usize;
+                    while cur < prior_ops.len() {
+                        let mut be = (cur + 4096).min(prior_ops.len());
+                        while be < prior_ops.len() && !matches!(prior_ops[be], PathOp::MoveTo(_, _)) {
+                            be += 1;
+                        }
+                        prior_cuts.push(be);
+                        cur = be;
+                    }
+                }
+                let n_prior_batches = prior_cuts.len().saturating_sub(1);
+                let next_prior = std::sync::atomic::AtomicUsize::new(0);
+                let prior_cuts_ref = &prior_cuts;
                 let cuts_ref = &cuts;
-                let n_workers = n_threads.min(k);
+                let work_bytes = end + prior_ops.len() * 24;
+                let ideal_workers = (work_bytes / (1_500_000)).clamp(1, n_threads);
+                let n_workers = ideal_workers.min(k.max(n_prior_batches).max(1));
                 let next_chunk = std::sync::atomic::AtomicUsize::new(0);
                 let failed = std::sync::atomic::AtomicBool::new(false);
+                let hairline_fast = dash_array.is_empty() && lw_px <= 0.35;
 
-                let partials: Vec<std::sync::Mutex<Option<(Vec<f32>, Vec<f32>)>>> = (0..n_workers)
-                    .map(|_| std::sync::Mutex::new(None))
+                while self.stroke_pool.len() < n_workers {
+                    self.stroke_pool.push((Vec::new(), Vec::new()));
+                }
+                let partials: Vec<std::sync::Mutex<(Vec<f32>, Vec<f32>, bool)>> = (0..n_workers)
+                    .map(|wid| {
+                        let (a, d) = std::mem::take(&mut self.stroke_pool[wid]);
+                        std::sync::Mutex::new((a, d, false))
+                    })
                     .collect();
 
                 crate::pool::parallel_for(n_workers, |wid| {
-                    let mut area = vec![0.0f32; buf_len];
-                    let mut delta = vec![0.0f32; buf_len];
-                    let mut sub_scratch: Vec<Subpath> = Vec::with_capacity(512);
-                    let mut dash_scratch: Vec<Subpath> = Vec::with_capacity(512);
+                    let (mut area, mut delta, _) = std::mem::take(&mut *partials[wid].lock().unwrap());
+                    if area.len() != buf_len {
+                        area = vec![0.0f32; buf_len];
+                    } else {
+                        area.fill(0.0);
+                    }
+                    let mut delta_used = false;
+                    let mut sub_scratch: Vec<Subpath> = Vec::with_capacity(64);
+                    let mut dash_scratch: Vec<Subpath> = Vec::with_capacity(64);
 
-                    // Worker 0 also strokes any ops already accumulated in `self.path` (e.g. from prior streams!)
-                    if wid == 0 && !prior_ops.is_empty() {
-                        let mut cur = 0usize;
-                        while cur < prior_ops.len() {
-                            let mut be = (cur + 2048).min(prior_ops.len());
-                            while be < prior_ops.len()
-                                && !matches!(prior_ops[be], PathOp::MoveTo(_, _))
-                            {
-                                be += 1;
-                            }
-                            accumulate_stroke_ops_batch(
-                                &prior_ops[cur..be],
-                                ctm,
-                                dash_array,
-                                dash_phase,
-                                scale,
-                                lw_px,
-                                line_cap,
-                                line_join,
-                                miter_limit,
-                                bx0,
-                                by0,
-                                bw,
-                                bx1,
-                                by1,
-                                stride,
-                                &mut sub_scratch,
-                                &mut dash_scratch,
-                                &mut area,
-                                &mut delta,
-                            );
-                            cur = be;
+                    // All workers steal batches from any ops already accumulated in `self.path` (prior streams!)
+                    loop {
+                        let pid = next_prior.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if pid >= n_prior_batches {
+                            break;
                         }
+                        let b0 = prior_cuts_ref[pid];
+                        let b1 = prior_cuts_ref[pid + 1];
+                        accumulate_stroke_ops_batch(
+                            &prior_ops[b0..b1],
+                            ctm,
+                            dash_array,
+                            dash_phase,
+                            scale,
+                            lw_px,
+                            line_cap,
+                            line_join,
+                            miter_limit,
+                            bx0,
+                            by0,
+                            bw,
+                            bx1,
+                            by1,
+                            stride,
+                            &mut sub_scratch,
+                            &mut dash_scratch,
+                            &mut area,
+                            &mut delta,
+                            &mut delta_used,
+                        );
                     }
 
-                    // Dynamic work-stealing loop over all `k` (~40) chunks using this worker's single buffer!
+                    // Dynamic work-stealing loop over all `k` chunks using this worker's pooled buffer!
                     loop {
                         if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                            *partials[wid].lock().unwrap() = (area, delta, delta_used);
                             return;
                         }
                         let cid = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6280,53 +9472,60 @@ impl<'a> Interpreter<'a> {
                             break;
                         }
                         let chunk = &slice[cuts_ref[cid]..cuts_ref[cid + 1]];
-                        let ok = parse_path_ops_chunk_batched(
-                            chunk,
-                            cid > 0,
-                            if cid == 0 { init0 } else { None },
-                            |batch| {
-                                accumulate_stroke_ops_batch(
-                                    batch,
-                                    ctm,
-                                    dash_array,
-                                    dash_phase,
-                                    scale,
-                                    lw_px,
-                                    line_cap,
-                                    line_join,
-                                    miter_limit,
-                                    bx0,
-                                    by0,
-                                    bw,
-                                    bx1,
-                                    by1,
-                                    stride,
-                                    &mut sub_scratch,
-                                    &mut dash_scratch,
-                                    &mut area,
-                                    &mut delta,
-                                );
-                            },
-                        );
+                        let ok = if hairline_fast {
+                            stream_parse_hairline_dda(
+                                chunk,
+                                cid > 0,
+                                if cid == 0 { init0 } else { None },
+                                ctm, lw_px, line_cap, line_join, miter_limit,
+                                bx0, by0, bw, bx1, by1, stride,
+                                &mut sub_scratch, &mut dash_scratch,
+                                &mut area, &mut delta, &mut delta_used,
+                            )
+                        } else {
+                            parse_path_ops_chunk_batched(
+                                chunk,
+                                cid > 0,
+                                if cid == 0 { init0 } else { None },
+                                |batch| {
+                                    accumulate_stroke_ops_batch(
+                                        batch,
+                                        ctm,
+                                        dash_array,
+                                        dash_phase,
+                                        scale,
+                                        lw_px,
+                                        line_cap,
+                                        line_join,
+                                        miter_limit,
+                                        bx0,
+                                        by0,
+                                        bw,
+                                        bx1,
+                                        by1,
+                                        stride,
+                                        &mut sub_scratch,
+                                        &mut dash_scratch,
+                                        &mut area,
+                                        &mut delta,
+                                        &mut delta_used,
+                                    );
+                                },
+                            )
+                        };
                         if !ok {
                             failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            *partials[wid].lock().unwrap() = (area, delta, delta_used);
                             return;
                         }
                     }
-                    *partials[wid].lock().unwrap() = Some((area, delta));
+                    *partials[wid].lock().unwrap() = (area, delta, delta_used);
                 });
 
                 let mut buffers = Vec::with_capacity(n_workers);
-                let mut all_ok = !failed.load(std::sync::atomic::Ordering::Relaxed);
-                if all_ok {
-                    for m in partials {
-                        if let Some(b) = m.into_inner().unwrap() {
-                            buffers.push(b);
-                        } else {
-                            all_ok = false;
-                            break;
-                        }
-                    }
+                let all_ok = !failed.load(std::sync::atomic::Ordering::Relaxed);
+                for m in partials {
+                    buffers.push(m.into_inner().unwrap());
                 }
                 if all_ok {
                     self.path.clear();
@@ -6348,7 +9547,13 @@ impl<'a> Interpreter<'a> {
                             self.state.soft_mask.as_deref(),
                         );
                     }
+                    for (wid, (a, d, _)) in buffers.into_iter().enumerate() {
+                        self.stroke_pool[wid] = (a, d);
+                    }
                     return Some(after + 1);
+                }
+                for (wid, (a, d, _)) in buffers.into_iter().enumerate() {
+                    self.stroke_pool[wid] = (a, d);
                 }
             }
         }
