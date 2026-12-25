@@ -138,8 +138,8 @@ fn main() {
             emit_error("pagina", Some(page_num), &e.to_string());
             continue;
         }
-        // Reclaim RGB8 pixel buffer for the next page in `scroll` (avoids OS `munmap`/`mmap` page faults!)
-        if pix.rgb.capacity() <= 32 * 1024 * 1024 {
+        // Reclaim RGB8 pixel buffer for the next page in `scroll`/`ampliar` (up to 64 MB covers 4000px!)
+        if pix.rgb.capacity() <= 64 * 1024 * 1024 {
             render_cache.rgb8_buf = pix.rgb;
         }
         emit_page(page_num, secs, wpt, hpt, pix.width, pix.height);

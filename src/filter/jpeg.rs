@@ -16,8 +16,14 @@ const ZIGZAG: [usize; 64] = [
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
+const FAST_HUFF_BITS: u32 = 10;
+const FAST_HUFF_SIZE: usize = 1 << FAST_HUFF_BITS;
+
 #[derive(Clone)]
 struct HuffTable {
+    /// L1-resident fast LUT for all Huffman codes of length `1..=10`:
+    /// `((len as u16) << 8) | (sym as u16)`, or `0` if code length > 10.
+    fast: [u16; FAST_HUFF_SIZE],
     counts: [u16; 17],
     first_code: [u32; 17],
     first_sym: [u16; 17],
@@ -26,6 +32,7 @@ struct HuffTable {
 
 impl HuffTable {
     fn from_dht(bits: &[u8; 16], syms: &[u8]) -> Self {
+        let mut fast = [0u16; FAST_HUFF_SIZE];
         let mut counts = [0u16; 17];
         let mut first_code = [0u32; 17];
         let mut first_sym = [0u16; 17];
@@ -35,10 +42,24 @@ impl HuffTable {
             counts[l] = bits[l - 1] as u16;
             first_code[l] = code;
             first_sym[l] = sym_i;
+            if l <= FAST_HUFF_BITS as usize {
+                let shift = FAST_HUFF_BITS as usize - l;
+                let fill = 1usize << shift;
+                for i in 0..counts[l] as usize {
+                    if let Some(&sym) = syms.get(sym_i as usize + i) {
+                        let entry = ((l as u16) << 8) | (sym as u16);
+                        let base = ((code as usize) + i) << shift;
+                        if base + fill <= FAST_HUFF_SIZE {
+                            fast[base..base + fill].fill(entry);
+                        }
+                    }
+                }
+            }
             sym_i += counts[l];
             code = (code + counts[l] as u32) << 1;
         }
         Self {
+            fast,
             counts,
             first_code,
             first_sym,
@@ -46,14 +67,32 @@ impl HuffTable {
         }
     }
 
+    #[inline(always)]
     fn decode(&self, br: &mut JpegBitReader<'_>) -> Result<u8> {
-        let mut code = 0u32;
-        for l in 1..=16 {
-            let bit = br.read_bit()?;
-            code = (code << 1) | bit;
+        if br.bits < 16 {
+            br.refill();
+        }
+        let entry = self.fast[(br.buf >> (64 - FAST_HUFF_BITS)) as usize];
+        if entry != 0 {
+            let len = (entry >> 8) as u32;
+            br.consume(len);
+            return Ok((entry & 0xff) as u8);
+        }
+        self.decode_slow(br)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_slow(&self, br: &mut JpegBitReader<'_>) -> Result<u8> {
+        for l in (FAST_HUFF_BITS as usize + 1)..=16 {
             let cnt = self.counts[l] as u32;
-            if cnt > 0 && code >= self.first_code[l] && code - self.first_code[l] < cnt {
+            if cnt == 0 {
+                continue;
+            }
+            let code = (br.buf >> (64 - l as u32)) as u32;
+            if code >= self.first_code[l] && code - self.first_code[l] < cnt {
                 let idx = self.first_sym[l] as usize + (code - self.first_code[l]) as usize;
+                br.consume(l as u32);
                 return self
                     .symbols
                     .get(idx)
@@ -65,10 +104,12 @@ impl HuffTable {
     }
 }
 
+/// 64-bit MSB-aligned SWAR register bit-reservoir for JPEG entropy decoding.
+/// Invariant: valid bits occupy the top `bits` positions of `buf`; all lower `64 - bits` are 0.
 struct JpegBitReader<'a> {
     data: &'a [u8],
     pos: usize,
-    buf: u32,
+    buf: u64,
     bits: u32,
     hit_marker: Option<u8>,
 }
@@ -111,43 +152,101 @@ impl<'a> JpegBitReader<'a> {
         b
     }
 
-    #[inline]
-    fn read_bit(&mut self) -> Result<u32> {
-        if self.bits == 0 {
-            let b = self.next_byte();
-            self.buf = b as u32;
-            self.bits = 8;
+    /// Refill bit-reservoir to >= 57 bits using an 8-byte SWAR zero-0xFF fast-path.
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.bits > 56 {
+            return;
         }
-        self.bits -= 1;
-        Ok((self.buf >> self.bits) & 1)
+        if self.hit_marker.is_none() && self.pos + 8 <= self.data.len() {
+            let p = self.pos;
+            let w = u64::from_be_bytes([
+                self.data[p],
+                self.data[p + 1],
+                self.data[p + 2],
+                self.data[p + 3],
+                self.data[p + 4],
+                self.data[p + 5],
+                self.data[p + 6],
+                self.data[p + 7],
+            ]);
+            // SWAR test: any byte == 0xFF <=> any byte of (!w) == 0x00.
+            let inv = !w;
+            if (inv.wrapping_sub(0x0101_0101_0101_0101) & w & 0x8080_8080_8080_8080) == 0 {
+                if self.bits == 0 {
+                    self.buf = w;
+                    self.bits = 64;
+                    self.pos = p + 8;
+                    return;
+                }
+                let free_bytes = ((64 - self.bits) >> 3) as usize; // 1..=7
+                let free_bits = (free_bytes as u32) * 8; // 8..=56
+                let drop_low = 64 - free_bits; // 8..=56
+                let masked = (w >> drop_low) << drop_low;
+                self.buf |= masked >> self.bits;
+                self.pos = p + free_bytes;
+                self.bits += free_bits;
+                return;
+            }
+        }
+        self.refill_slow();
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
+    fn refill_slow(&mut self) {
+        while self.bits <= 56 {
+            let b = self.next_byte();
+            self.buf |= (b as u64) << (56 - self.bits);
+            self.bits += 8;
+        }
+    }
+
+    #[inline(always)]
+    fn consume(&mut self, n: u32) {
+        self.buf <<= n;
+        self.bits = self.bits.saturating_sub(n);
+    }
+
+    #[inline(always)]
+    fn read_bit(&mut self) -> Result<u32> {
+        if self.bits == 0 {
+            self.refill();
+        }
+        let bit = (self.buf >> 63) as u32;
+        self.buf <<= 1;
+        self.bits = self.bits.saturating_sub(1);
+        Ok(bit)
+    }
+
+    #[inline(always)]
     fn read_bits(&mut self, n: u32) -> Result<u32> {
         if n == 0 {
             return Ok(0);
         }
-        while self.bits < n {
-            let b = self.next_byte();
-            self.buf = (self.buf << 8) | (b as u32);
-            self.bits += 8;
+        if self.bits < n {
+            self.refill();
         }
-        self.bits -= n;
-        Ok((self.buf >> self.bits) & ((1u32 << n) - 1))
+        let v = (self.buf >> (64 - n)) as u32;
+        self.buf <<= n;
+        self.bits = self.bits.saturating_sub(n);
+        Ok(v)
     }
 
-    #[inline]
+    /// Branchless ITU-T T.81 `EXTEND(RECEIVE(n), n)`.
+    #[inline(always)]
     fn receive_extend(&mut self, n: u32) -> Result<i32> {
         if n == 0 {
             return Ok(0);
         }
-        let v = self.read_bits(n)? as i32;
-        let vt = 1i32 << (n - 1);
-        if v < vt {
-            Ok(v + ((-1i32) << n) + 1)
-        } else {
-            Ok(v)
+        if self.bits < n {
+            self.refill();
         }
+        let v = (self.buf >> (64 - n)) as i32;
+        let neg_mask = !((self.buf as i64) >> 63) as i32;
+        self.buf <<= n;
+        self.bits = self.bits.saturating_sub(n);
+        Ok(v + (neg_mask & (-1i32).wrapping_shl(n).wrapping_add(1)))
     }
 
     fn reset_restart(&mut self) {
@@ -195,7 +294,7 @@ struct Component {
     dc_pred: i32,
     blocks_w: usize,
     blocks_h: usize,
-    coeffs: Vec<[i32; 64]>,
+    coeffs: Vec<[i16; 64]>,
 }
 
 pub fn decode_jpeg(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
@@ -479,7 +578,7 @@ fn decode_jpeg_inner(
                     if nblocks > 4_000_000 {
                         return Err(PdfError::Limit("jpeg: too many blocks".into()));
                     }
-                    comp.coeffs = vec![[0i32; 64]; nblocks];
+                    comp.coeffs = vec![[0i16; 64]; nblocks];
                 }
             }
             0xda => {
@@ -534,6 +633,7 @@ fn decode_jpeg_inner(
                         let nbw = ((comp_w + 7) / 8).min(comps[ci].blocks_w);
                         let nbh = ((comp_h + 7) / 8).min(comps[ci].blocks_h);
                         let bw = comps[ci].blocks_w;
+                        let mut dc_pred = comps[ci].dc_pred;
                         for by in 0..nbh {
                             for bx in 0..nbw {
                                 if restart_interval > 0
@@ -541,17 +641,17 @@ fn decode_jpeg_inner(
                                     && mcu_idx % restart_interval == 0
                                 {
                                     br.reset_restart();
-                                    comps[ci].dc_pred = 0;
+                                    dc_pred = 0;
                                 }
-                                let bidx = by * bw + bx;
-                                let mut block = [0i32; 64];
+                                let block = &mut comps[ci].coeffs[by * bw + bx];
+                                *block = [0i16; 64];
                                 let t = dc_ht.decode(&mut br)? as u32;
                                 if t > 15 {
                                     return Err(PdfError::Syntax("jpeg: bad DC cat".into()));
                                 }
                                 let diff = br.receive_extend(t)?;
-                                comps[ci].dc_pred += diff;
-                                block[0] = comps[ci].dc_pred;
+                                dc_pred += diff;
+                                block[0] = dc_pred.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
 
                                 let mut k = 1usize;
                                 while k < 64 {
@@ -569,15 +669,27 @@ fn decode_jpeg_inner(
                                         if k >= 64 {
                                             break;
                                         }
-                                        block[ZIGZAG[k]] = br.receive_extend(s)?;
+                                        block[ZIGZAG[k]] = br.receive_extend(s)? as i16;
                                         k += 1;
                                     }
                                 }
-                                comps[ci].coeffs[bidx] = block;
                                 mcu_idx += 1;
                             }
                         }
+                        comps[ci].dc_pred = dc_pred;
                     } else {
+                        // Pre-resolve Huffman table references once per scan (avoid per-MCU Option checks)
+                        let mut scan_hts: Vec<(&HuffTable, &HuffTable)> =
+                            Vec::with_capacity(scan_comps.len());
+                        for &ci in &scan_comps {
+                            let dc_ht = dc_tables[comps[ci].dc_id]
+                                .as_ref()
+                                .ok_or_else(|| PdfError::Syntax("jpeg: missing DC DHT".into()))?;
+                            let ac_ht = ac_tables[comps[ci].ac_id]
+                                .as_ref()
+                                .ok_or_else(|| PdfError::Syntax("jpeg: missing AC DHT".into()))?;
+                            scan_hts.push((dc_ht, ac_ht));
+                        }
                         for my in 0..mcu_h {
                             for mx in 0..mcu_w {
                                 if restart_interval > 0
@@ -589,23 +701,22 @@ fn decode_jpeg_inner(
                                         comps[ci].dc_pred = 0;
                                     }
                                 }
-                                for &ci in &scan_comps {
-                                    let dc_ht = dc_tables[comps[ci].dc_id].as_ref().ok_or_else(
-                                        || PdfError::Syntax("jpeg: missing DC DHT".into()),
-                                    )?;
-                                    let ac_ht = ac_tables[comps[ci].ac_id].as_ref().ok_or_else(
-                                        || PdfError::Syntax("jpeg: missing AC DHT".into()),
-                                    )?;
-                                    let hs = comps[ci].h_samp;
-                                    let vs = comps[ci].v_samp;
-                                    let bw = comps[ci].blocks_w;
+                                for (si, &ci) in scan_comps.iter().enumerate() {
+                                    let (dc_ht, ac_ht) = scan_hts[si];
+                                    let comp = &mut comps[ci];
+                                    let hs = comp.h_samp;
+                                    let vs = comp.v_samp;
+                                    let bw = comp.blocks_w;
+                                    let mut dc_pred = comp.dc_pred;
                                     for vy in 0..vs {
+                                        let row_off = (my * vs + vy) * bw + mx * hs;
                                         for hx in 0..hs {
-                                            let bidx = (my * vs + vy) * bw + (mx * hs + hx);
-                                            if bidx >= comps[ci].coeffs.len() {
+                                            let bidx = row_off + hx;
+                                            if bidx >= comp.coeffs.len() {
                                                 continue;
                                             }
-                                            let mut block = [0i32; 64];
+                                            let block = &mut comp.coeffs[bidx];
+                                            *block = [0i16; 64];
                                             let t = dc_ht.decode(&mut br)? as u32;
                                             if t > 15 {
                                                 return Err(PdfError::Syntax(
@@ -613,8 +724,10 @@ fn decode_jpeg_inner(
                                                 ));
                                             }
                                             let diff = br.receive_extend(t)?;
-                                            comps[ci].dc_pred += diff;
-                                            block[0] = comps[ci].dc_pred;
+                                            dc_pred += diff;
+                                            block[0] =
+                                                dc_pred.clamp(i16::MIN as i32, i16::MAX as i32)
+                                                    as i16;
 
                                             let mut k = 1usize;
                                             while k < 64 {
@@ -632,13 +745,14 @@ fn decode_jpeg_inner(
                                                     if k >= 64 {
                                                         break;
                                                     }
-                                                    block[ZIGZAG[k]] = br.receive_extend(s)?;
+                                                    block[ZIGZAG[k]] =
+                                                        br.receive_extend(s)? as i16;
                                                     k += 1;
                                                 }
                                             }
-                                            comps[ci].coeffs[bidx] = block;
                                         }
                                     }
+                                    comp.dc_pred = dc_pred;
                                 }
                                 mcu_idx += 1;
                             }
@@ -703,7 +817,7 @@ fn decode_jpeg_inner(
                         let mut deq = [0i32; 64];
                         let src = &coeffs[by * bw_c + bx];
                         for i in 0..64 {
-                            deq[i] = src[i] * qt[i];
+                            deq[i] = (src[i] as i32) * qt[i];
                         }
                         match scale_shift {
                             0 => {
@@ -737,7 +851,7 @@ fn decode_jpeg_inner(
                     let mut deq = [0i32; 64];
                     let src = &comp.coeffs[by * comp.blocks_w + bx];
                     for i in 0..64 {
-                        deq[i] = src[i] * qt[i];
+                        deq[i] = (src[i] as i32) * qt[i];
                     }
                     match scale_shift {
                         0 => {
@@ -798,23 +912,63 @@ fn decode_jpeg_inner(
                 let hs0 = h_samps[0];
                 let hs1 = h_samps[1];
                 let hs2 = h_samps[2];
-                for x in 0..out_w {
-                    let sx0 = ((x * hs0) / max_h).min(pw0.saturating_sub(1));
-                    let sx1 = ((x * hs1) / max_h).min(pw1.saturating_sub(1));
-                    let sx2 = ((x * hs2) / max_h).min(pw2.saturating_sub(1));
-                    let o = x * 3;
-                    if is_ycbcr {
-                        let yy = p0[sy0 + sx0] as f32;
-                        let cb = p1[sy1 + sx1] as f32 - 128.0;
-                        let cr = p2[sy2 + sx2] as f32 - 128.0;
-                        dst_row[o] = (yy + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
+                if is_ycbcr && max_h == 1 {
+                    // Fast 4:4:4 YCbCr -> RGB (zero integer divisions, 16-bit fixed-point)
+                    let r0 = &p0[sy0..];
+                    let r1 = &p1[sy1..];
+                    let r2 = &p2[sy2..];
+                    let max0 = pw0.saturating_sub(1);
+                    let max1 = pw1.saturating_sub(1);
+                    let max2 = pw2.saturating_sub(1);
+                    for x in 0..out_w {
+                        let yy = (r0[x.min(max0)] as i32) << 16;
+                        let cb = r1[x.min(max1)] as i32 - 128;
+                        let cr = r2[x.min(max2)] as i32 - 128;
+                        let o = x * 3;
+                        dst_row[o] = ((yy + 91881 * cr + 32768) >> 16).clamp(0, 255) as u8;
                         dst_row[o + 1] =
-                            (yy - 0.344136 * cb - 0.714136 * cr).round().clamp(0.0, 255.0) as u8;
-                        dst_row[o + 2] = (yy + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
-                    } else {
-                        dst_row[o] = p0[sy0 + sx0];
-                        dst_row[o + 1] = p1[sy1 + sx1];
-                        dst_row[o + 2] = p2[sy2 + sx2];
+                            ((yy - 22553 * cb - 46802 * cr + 32768) >> 16).clamp(0, 255) as u8;
+                        dst_row[o + 2] = ((yy + 116130 * cb + 32768) >> 16).clamp(0, 255) as u8;
+                    }
+                } else if is_ycbcr && max_h == 2 && hs0 == 2 && hs1 == 1 && hs2 == 1 {
+                    // Fast 4:2:0 / 4:2:2 YCbCr -> RGB (bit-shift x >> 1, 16-bit fixed-point)
+                    let r0 = &p0[sy0..];
+                    let r1 = &p1[sy1..];
+                    let r2 = &p2[sy2..];
+                    let max0 = pw0.saturating_sub(1);
+                    let max1 = pw1.saturating_sub(1);
+                    let max2 = pw2.saturating_sub(1);
+                    for x in 0..out_w {
+                        let cx = x >> 1;
+                        let yy = (r0[x.min(max0)] as i32) << 16;
+                        let cb = r1[cx.min(max1)] as i32 - 128;
+                        let cr = r2[cx.min(max2)] as i32 - 128;
+                        let o = x * 3;
+                        dst_row[o] = ((yy + 91881 * cr + 32768) >> 16).clamp(0, 255) as u8;
+                        dst_row[o + 1] =
+                            ((yy - 22553 * cb - 46802 * cr + 32768) >> 16).clamp(0, 255) as u8;
+                        dst_row[o + 2] = ((yy + 116130 * cb + 32768) >> 16).clamp(0, 255) as u8;
+                    }
+                } else {
+                    for x in 0..out_w {
+                        let sx0 = ((x * hs0) / max_h).min(pw0.saturating_sub(1));
+                        let sx1 = ((x * hs1) / max_h).min(pw1.saturating_sub(1));
+                        let sx2 = ((x * hs2) / max_h).min(pw2.saturating_sub(1));
+                        let o = x * 3;
+                        if is_ycbcr {
+                            let yy = (p0[sy0 + sx0] as i32) << 16;
+                            let cb = p1[sy1 + sx1] as i32 - 128;
+                            let cr = p2[sy2 + sx2] as i32 - 128;
+                            dst_row[o] = ((yy + 91881 * cr + 32768) >> 16).clamp(0, 255) as u8;
+                            dst_row[o + 1] =
+                                ((yy - 22553 * cb - 46802 * cr + 32768) >> 16).clamp(0, 255) as u8;
+                            dst_row[o + 2] =
+                                ((yy + 116130 * cb + 32768) >> 16).clamp(0, 255) as u8;
+                        } else {
+                            dst_row[o] = p0[sy0 + sx0];
+                            dst_row[o + 1] = p1[sy1 + sx1];
+                            dst_row[o + 2] = p2[sy2 + sx2];
+                        }
                     }
                 }
             } else if nf == 4 {
@@ -922,9 +1076,10 @@ fn decode_progressive_scan(
                         let t = dc_ht.decode(br)? as u32;
                         let diff = br.receive_extend(t)?;
                         comps[ci].dc_pred += diff;
-                        comps[ci].coeffs[bidx][0] = comps[ci].dc_pred << al;
+                        comps[ci].coeffs[bidx][0] =
+                            (comps[ci].dc_pred << al).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
                     } else {
-                        let bit = br.read_bit()? as i32;
+                        let bit = br.read_bit()? as i16;
                         comps[ci].coeffs[bidx][0] |= bit << al;
                     }
                     mcu_idx += 1;
@@ -986,10 +1141,12 @@ fn decode_progressive_scan(
                                 let t = dc_ht.decode(br)? as u32;
                                 let diff = br.receive_extend(t)?;
                                 comps[ci].dc_pred += diff;
-                                comps[ci].coeffs[bidx][0] = comps[ci].dc_pred << al;
+                                comps[ci].coeffs[bidx][0] = (comps[ci].dc_pred << al)
+                                    .clamp(i16::MIN as i32, i16::MAX as i32)
+                                    as i16;
                             } else {
                                 // DC successive approximation refinement: 1 bit!
-                                let bit = br.read_bit()? as i32;
+                                let bit = br.read_bit()? as i16;
                                 comps[ci].coeffs[bidx][0] |= bit << al;
                             }
                         } else {
@@ -1019,7 +1176,7 @@ fn decode_progressive_scan(
 #[allow(clippy::too_many_arguments)]
 fn decode_prog_ac_block(
     br: &mut JpegBitReader<'_>,
-    block: &mut [i32; 64],
+    block: &mut [i16; 64],
     ac_ht: &HuffTable,
     ss: usize,
     se: usize,
@@ -1052,13 +1209,13 @@ fn decode_prog_ac_block(
                     break;
                 }
                 let val = br.receive_extend(s)?;
-                block[ZIGZAG[k]] = val << al;
+                block[ZIGZAG[k]] = (val << al).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
                 k += 1;
             }
         }
     } else {
         // AC successive approximation refinement
-        let p1 = 1i32 << al;
+        let p1 = (1i32 << al) as i16;
         let m1 = -p1;
         let mut k = ss;
         if *eob_run == 0 {
@@ -1066,7 +1223,7 @@ fn decode_prog_ac_block(
                 let rs = ac_ht.decode(br)?;
                 let mut r = (rs >> 4) as usize;
                 let s = (rs & 0x0f) as u32;
-                let mut val = 0i32;
+                let mut val = 0i16;
                 if s != 0 {
                     let bit = br.read_bit()?;
                     val = if bit != 0 { p1 } else { m1 };
@@ -1084,9 +1241,9 @@ fn decode_prog_ac_block(
                     if *c != 0 {
                         if br.read_bit()? != 0 {
                             if *c > 0 {
-                                *c += p1;
+                                *c = c.saturating_add(p1);
                             } else {
-                                *c += m1;
+                                *c = c.saturating_add(m1);
                             }
                         }
                     } else if r == 0 {
@@ -1105,9 +1262,9 @@ fn decode_prog_ac_block(
                 let c = &mut block[ZIGZAG[k]];
                 if *c != 0 && br.read_bit()? != 0 {
                     if *c > 0 {
-                        *c += p1;
+                        *c = c.saturating_add(p1);
                     } else {
-                        *c += m1;
+                        *c = c.saturating_add(m1);
                     }
                 }
                 k += 1;
@@ -1118,41 +1275,109 @@ fn decode_prog_ac_block(
     Ok(())
 }
 
-/// Exact separable 8×8 Inverse DCT (floating-point reference, fast and artifact-free).
+/// Fast exact separable 8×8 Inverse DCT via even/odd butterfly factorization + DC-only / zero-AC shortcuts.
+#[inline]
 fn idct_8x8(block: &[i32; 64]) -> [u8; 64] {
-    // Precomputed cosine basis C[u][x] = alpha(u) * cos((2x+1)*u*pi/16) * 0.5
-    const C: [[f32; 8]; 8] = [
-        [0.35355338, 0.35355338, 0.35355338, 0.35355338, 0.35355338, 0.35355338, 0.35355338, 0.35355338],
-        [0.49039263, 0.41573480, 0.27778512, 0.09754516, -0.09754516, -0.27778512, -0.41573480, -0.49039263],
-        [0.46193975, 0.19134171, -0.19134171, -0.46193975, -0.46193975, -0.19134171, 0.19134171, 0.46193975],
-        [0.41573480, -0.09754516, -0.49039263, -0.27778512, 0.27778512, 0.49039263, 0.09754516, -0.41573480],
-        [0.35355338, -0.35355338, -0.35355338, 0.35355338, 0.35355338, -0.35355338, -0.35355338, 0.35355338],
-        [0.27778512, -0.49039263, 0.09754516, 0.41573480, -0.41573480, -0.09754516, 0.49039263, -0.27778512],
-        [0.19134171, -0.46193975, 0.46193975, -0.19134171, -0.19134171, 0.46193975, -0.46193975, 0.19134171],
-        [0.09754516, -0.27778512, 0.41573480, -0.49039263, 0.49039263, -0.41573480, 0.27778512, -0.09754516],
-    ];
+    const C4: f32 = 0.35355338;
+    const C2: f32 = 0.46193975;
+    const C6: f32 = 0.19134171;
+    const C1: f32 = 0.49039263;
+    const C3: f32 = 0.41573480;
+    const C5: f32 = 0.27778512;
+    const C7: f32 = 0.09754516;
+
+    // Ultra-fast DC-only block shortcut (common in flat backgrounds / skies / scans)
+    let mut ac_or = 0i32;
+    for i in 1..64 {
+        ac_or |= block[i];
+    }
+    if ac_or == 0 {
+        let v = ((block[0] as f32) * 0.125 + 128.0).round().clamp(0.0, 255.0) as u8;
+        return [v; 64];
+    }
 
     let mut tmp = [0.0f32; 64];
     for row in 0..8 {
         let off = row * 8;
-        for x in 0..8 {
-            let mut sum = 0.0f32;
-            for u in 0..8 {
-                sum += (block[off + u] as f32) * C[u][x];
-            }
-            tmp[off + x] = sum;
+        let b0 = block[off];
+        let b1 = block[off + 1];
+        let b2 = block[off + 2];
+        let b3 = block[off + 3];
+        let b4 = block[off + 4];
+        let b5 = block[off + 5];
+        let b6 = block[off + 6];
+        let b7 = block[off + 7];
+        if (b1 | b2 | b3 | b4 | b5 | b6 | b7) == 0 {
+            let dc = (b0 as f32) * C4;
+            tmp[off..off + 8].fill(dc);
+            continue;
         }
+        let x0 = b0 as f32;
+        let x1 = b1 as f32;
+        let x2 = b2 as f32;
+        let x3 = b3 as f32;
+        let x4 = b4 as f32;
+        let x5 = b5 as f32;
+        let x6 = b6 as f32;
+        let x7 = b7 as f32;
+
+        let z0 = (x0 + x4) * C4;
+        let z1 = (x0 - x4) * C4;
+        let z2 = x2 * C2 + x6 * C6;
+        let z3 = x2 * C6 - x6 * C2;
+        let e0 = z0 + z2;
+        let e1 = z1 + z3;
+        let e2 = z1 - z3;
+        let e3 = z0 - z2;
+
+        let o0 = x1 * C1 + x3 * C3 + x5 * C5 + x7 * C7;
+        let o1 = x1 * C3 - x3 * C7 - x5 * C1 - x7 * C5;
+        let o2 = x1 * C5 - x3 * C1 + x5 * C7 + x7 * C3;
+        let o3 = x1 * C7 - x3 * C5 + x5 * C3 - x7 * C1;
+
+        tmp[off] = e0 + o0;
+        tmp[off + 1] = e1 + o1;
+        tmp[off + 2] = e2 + o2;
+        tmp[off + 3] = e3 + o3;
+        tmp[off + 4] = e3 - o3;
+        tmp[off + 5] = e2 - o2;
+        tmp[off + 6] = e1 - o1;
+        tmp[off + 7] = e0 - o0;
     }
 
     let mut out = [0u8; 64];
     for col in 0..8 {
-        for y in 0..8 {
-            let mut sum = 0.0f32;
-            for v in 0..8 {
-                sum += tmp[v * 8 + col] * C[v][y];
-            }
-            out[y * 8 + col] = (sum + 128.0).round().clamp(0.0, 255.0) as u8;
-        }
+        let x0 = tmp[col];
+        let x1 = tmp[8 + col];
+        let x2 = tmp[16 + col];
+        let x3 = tmp[24 + col];
+        let x4 = tmp[32 + col];
+        let x5 = tmp[40 + col];
+        let x6 = tmp[48 + col];
+        let x7 = tmp[56 + col];
+
+        let z0 = (x0 + x4) * C4;
+        let z1 = (x0 - x4) * C4;
+        let z2 = x2 * C2 + x6 * C6;
+        let z3 = x2 * C6 - x6 * C2;
+        let e0 = z0 + z2 + 128.0;
+        let e1 = z1 + z3 + 128.0;
+        let e2 = z1 - z3 + 128.0;
+        let e3 = z0 - z2 + 128.0;
+
+        let o0 = x1 * C1 + x3 * C3 + x5 * C5 + x7 * C7;
+        let o1 = x1 * C3 - x3 * C7 - x5 * C1 - x7 * C5;
+        let o2 = x1 * C5 - x3 * C1 + x5 * C7 + x7 * C3;
+        let o3 = x1 * C7 - x3 * C5 + x5 * C3 - x7 * C1;
+
+        out[col] = (e0 + o0).round().clamp(0.0, 255.0) as u8;
+        out[8 + col] = (e1 + o1).round().clamp(0.0, 255.0) as u8;
+        out[16 + col] = (e2 + o2).round().clamp(0.0, 255.0) as u8;
+        out[24 + col] = (e3 + o3).round().clamp(0.0, 255.0) as u8;
+        out[32 + col] = (e3 - o3).round().clamp(0.0, 255.0) as u8;
+        out[40 + col] = (e2 - o2).round().clamp(0.0, 255.0) as u8;
+        out[48 + col] = (e1 - o1).round().clamp(0.0, 255.0) as u8;
+        out[56 + col] = (e0 - o0).round().clamp(0.0, 255.0) as u8;
     }
     out
 }

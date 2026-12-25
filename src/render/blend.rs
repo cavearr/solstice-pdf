@@ -801,6 +801,8 @@ impl Surface {
     }
 
     /// Composite a cropped child group surface anchored at `(ox, oy)` back onto `self`.
+    /// Uses multi-core parallel band compositing for large groups (e.g. 4000px InDesign pages)
+    /// and a zero-promotion Direct RGB8 path for opaque isolated `Normal`/`Multiply` groups!
     pub fn composite_group_cropped(
         &mut self,
         child: &Surface,
@@ -812,7 +814,187 @@ impl Surface {
     ) {
         let cw = child.width;
         let ch = child.height;
+        if cw == 0 || ch == 0 {
+            return;
+        }
         let pw = self.width;
+        let q_g = group_opacity.clamp(0.0, 1.0);
+
+        // Zero-promotion Direct RGB8 fast-path (parallelized across cores!):
+        // When parent is opaque Direct RGB8 (`isolated && !knockout`) and child is isolated with
+        // Normal or Multiply blend, compose directly onto `self.rgb8` without promoting to 192 MB `f32`!
+        if self.rgb8.is_some()
+            && child.isolated
+            && self.isolated
+            && !self.knockout
+            && (mode == BlendMode::Normal || mode == BlendMode::Multiply)
+        {
+            self.ensure_bg();
+            if let Some(ref mut dst_rgb8) = self.rgb8 {
+                let child_px = child.pixels.as_slice();
+                let is_mul = mode == BlendMode::Multiply;
+                let area = cw.saturating_mul(ch);
+                let do_band = |dy0: usize, dy1: usize, dst_ptr: usize| {
+                    const INV255: f32 = 1.0 / 255.0;
+                    for dy in dy0..dy1 {
+                        let crow = dy * cw;
+                        let prow = (oy + dy) * pw + ox;
+                        for dx in 0..cw {
+                            let cp = child_px[crow + dx];
+                            if cp[3] <= 0.0 {
+                                continue;
+                            }
+                            let pidx = prow + dx;
+                            let mut a_s = cp[3].clamp(0.0, 1.0) * q_g;
+                            if let Some(sm) = smask {
+                                a_s *= sm.sample_idx(pidx);
+                            }
+                            if a_s <= 1e-6 {
+                                continue;
+                            }
+                            let off = pidx * 3;
+                            let p = unsafe {
+                                std::slice::from_raw_parts_mut((dst_ptr as *mut u8).add(off), 3)
+                            };
+                            if !is_mul {
+                                blend_rgb8_pixel(p, cp[0], cp[1], cp[2], a_s);
+                            } else {
+                                let dr = p[0] as f32 * INV255;
+                                let dg = p[1] as f32 * INV255;
+                                let db = p[2] as f32 * INV255;
+                                let inv = 1.0 - a_s;
+                                p[0] = ((dr * (inv + a_s * cp[0])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                p[1] = ((dg * (inv + a_s * cp[1])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                p[2] = ((db * (inv + a_s * cp[2])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            }
+                        }
+                    }
+                };
+                let dst_ptr = dst_rgb8.as_mut_ptr() as usize;
+                if area >= 65_536 && ch >= 16 && crate::pool::available_threads() >= 2 {
+                    let nt = crate::pool::available_threads().min(ch);
+                    let rpb = (ch + nt - 1) / nt;
+                    let nb = (ch + rpb - 1) / rpb;
+                    crate::pool::parallel_for(nb, |tid| {
+                        let dy0 = tid * rpb;
+                        let dy1 = (dy0 + rpb).min(ch);
+                        do_band(dy0, dy1, dst_ptr);
+                    });
+                } else {
+                    do_band(0, ch, dst_ptr);
+                }
+                return;
+            }
+        }
+
+        // Parallel `f32` compositing path for large non-knockout groups (both isolated and non-isolated!)
+        if !self.knockout
+            && cw.saturating_mul(ch) >= 65_536
+            && ch >= 16
+            && crate::pool::available_threads() >= 2
+        {
+            self.promote_to_f32();
+            if self.premul && mode == BlendMode::Normal {
+                self.mark_dirty_rows(oy, oy + ch);
+            } else {
+                self.dirty_y0 = 0;
+                self.dirty_y1 = self.height;
+            }
+            let premul = self.premul;
+            let dst_ptr = self.pixels.as_mut_ptr() as usize;
+            let gs_ptr = self.group_shape.as_mut().map_or(0usize, |v| v.as_mut_ptr() as usize);
+            let ga_ptr = self.group_alpha.as_mut().map_or(0usize, |v| v.as_mut_ptr() as usize);
+            let child_px = child.pixels.as_slice();
+            let child_iso = child.isolated;
+            let b0_opt = child.initial_backdrop.as_deref();
+            let cga_opt = child.group_alpha.as_deref();
+            let nt = crate::pool::available_threads().min(ch);
+            let rpb = (ch + nt - 1) / nt;
+            let nb = (ch + rpb - 1) / rpb;
+
+            crate::pool::parallel_for(nb, |tid| {
+                let dy0 = tid * rpb;
+                let dy1 = (dy0 + rpb).min(ch);
+                for dy in dy0..dy1 {
+                    let crow = dy * cw;
+                    let prow = (oy + dy) * pw + ox;
+                    for dx in 0..cw {
+                        let cidx = crow + dx;
+                        let (src_rgb, f_s) = if child_iso {
+                            let cp = child_px[cidx];
+                            if cp[3] <= 0.0 {
+                                continue;
+                            }
+                            ([cp[0], cp[1], cp[2]], cp[3].clamp(0.0, 1.0))
+                        } else {
+                            let Some(b0_buf) = b0_opt else { continue; };
+                            let Some(cga_buf) = cga_opt else { continue; };
+                            let a_g = cga_buf[cidx];
+                            if a_g <= 1e-6 {
+                                continue;
+                            }
+                            let cn = child_px[cidx];
+                            let b0 = b0_buf[cidx];
+                            let a_0 = b0[3];
+                            let factor = (a_0 / a_g) - a_0;
+                            let cg = [
+                                (cn[0] + (cn[0] - b0[0]) * factor).clamp(0.0, 1.0),
+                                (cn[1] + (cn[1] - b0[1]) * factor).clamp(0.0, 1.0),
+                                (cn[2] + (cn[2] - b0[2]) * factor).clamp(0.0, 1.0),
+                            ];
+                            (cg, a_g.clamp(0.0, 1.0))
+                        };
+                        let pidx = prow + dx;
+                        let mut q_s = q_g;
+                        if let Some(sm) = smask {
+                            q_s *= sm.sample_idx(pidx);
+                        }
+                        let a_s = f_s * q_s;
+                        if a_s <= 0.0 {
+                            continue;
+                        }
+                        let d = unsafe { &mut *(dst_ptr as *mut [f32; 4]).add(pidx) };
+                        if premul && mode == BlendMode::Normal {
+                            blend_f32_pixel(d, src_rgb, a_s, true);
+                        } else {
+                            let dst = *d;
+                            let a_b = dst[3];
+                            let a_r = a_b + a_s - a_b * a_s;
+                            if a_r > 1e-7 {
+                                let blended = if mode == BlendMode::Normal || a_b <= 1e-7 {
+                                    src_rgb
+                                } else {
+                                    blend_rgb(mode, [dst[0], dst[1], dst[2]], src_rgb)
+                                };
+                                let inv_ar = 1.0 / a_r;
+                                let k_b = (1.0 - a_s) * a_b;
+                                let k_s_plain = (1.0 - a_b) * a_s;
+                                let k_s_blend = a_b * a_s;
+                                *d = [
+                                    ((k_b * dst[0] + k_s_plain * src_rgb[0] + k_s_blend * blended[0]) * inv_ar)
+                                        .clamp(0.0, 1.0),
+                                    ((k_b * dst[1] + k_s_plain * src_rgb[1] + k_s_blend * blended[1]) * inv_ar)
+                                        .clamp(0.0, 1.0),
+                                    ((k_b * dst[2] + k_s_plain * src_rgb[2] + k_s_blend * blended[2]) * inv_ar)
+                                        .clamp(0.0, 1.0),
+                                    a_r.clamp(0.0, 1.0),
+                                ];
+                            }
+                            if gs_ptr != 0 {
+                                let gs = unsafe { &mut *(gs_ptr as *mut f32).add(pidx) };
+                                *gs = *gs + f_s - *gs * f_s;
+                            }
+                            if ga_ptr != 0 {
+                                let ga = unsafe { &mut *(ga_ptr as *mut f32).add(pidx) };
+                                *ga = *ga + a_s - *ga * a_s;
+                            }
+                        }
+                    }
+                }
+            });
+            return;
+        }
+
         if child.isolated {
             for dy in 0..ch {
                 let crow = dy * cw;

@@ -61,6 +61,62 @@ impl CMap {
         }
     }
 
+    /// Predefined Adobe-Japan1 Shift-JIS CMap (`90ms-RKSJ-H` / `90ms-RKSJ-V` / `90msp-RKSJ-*`).
+    /// Maps 1-byte ASCII (`0x20..=0x7E` -> CID `1..=95`), 1-byte halfwidth Katakana
+    /// (`0xA1..=0xDF` -> CID `326..=388`), and 2-byte Shift-JIS Kana/Fullwidth/Symbols to
+    /// standard Adobe-Japan1 CIDs (ISO 32000-1 §9.7.5.2 Table 118).
+    pub fn rksj(vertical: bool) -> Self {
+        let codespaces = vec![
+            CodeSpaceRange { len: 1, lo: 0x00, hi: 0x80 },
+            CodeSpaceRange { len: 1, lo: 0xA0, hi: 0xDF },
+            CodeSpaceRange { len: 1, lo: 0xFD, hi: 0xFF },
+            CodeSpaceRange { len: 2, lo: 0x8140, hi: 0x9FFC },
+            CodeSpaceRange { len: 2, lo: 0xE040, hi: 0xFCFC },
+        ];
+        let mut cid_ranges = vec![
+            // 1-byte ASCII printable (0x20..=0x7E -> Adobe-Japan1 CID 1..=95)
+            CidRange { len: 1, lo: 0x20, hi: 0x7E, start_cid: 1 },
+            // 1-byte halfwidth Katakana (0xA1..=0xDF -> CID 326..=388)
+            CidRange { len: 1, lo: 0xA1, hi: 0xDF, start_cid: 326 },
+            // 2-byte Shift-JIS fullwidth digits (0x824F..=0x8258 -> CID 780..=789)
+            CidRange { len: 2, lo: 0x824F, hi: 0x8258, start_cid: 780 },
+            // 2-byte Shift-JIS fullwidth uppercase Latin (0x8260..=0x8279 -> CID 790..=815)
+            CidRange { len: 2, lo: 0x8260, hi: 0x8279, start_cid: 790 },
+            // 2-byte Shift-JIS fullwidth lowercase Latin (0x8281..=0x829A -> CID 816..=841)
+            CidRange { len: 2, lo: 0x8281, hi: 0x829A, start_cid: 816 },
+            // 2-byte Shift-JIS Hiragana ぁ..ん (0x829F..=0x82F1 -> CID 842..=924)
+            CidRange { len: 2, lo: 0x829F, hi: 0x82F1, start_cid: 842 },
+            // 2-byte Shift-JIS Katakana ァ..ミ (0x8340..=0x837E -> CID 925..=987)
+            CidRange { len: 2, lo: 0x8340, hi: 0x837E, start_cid: 925 },
+            // 2-byte Shift-JIS Katakana ム..ヶ (0x8380..=0x8396 -> CID 988..=1010)
+            CidRange { len: 2, lo: 0x8380, hi: 0x8396, start_cid: 988 },
+            // Common Shift-JIS punctuation block (0x8140..=0x817E -> CID 633..=695)
+            CidRange { len: 2, lo: 0x8140, hi: 0x817E, start_cid: 633 },
+        ];
+        let mut cid_chars = HashMap::new();
+        if vertical {
+            // Vertical punctuation forms in 90ms-RKSJ-V (Adobe-Japan1)
+            cid_chars.insert((2, 0x8141), 7887); // 、
+            cid_chars.insert((2, 0x8142), 7888); // 。
+            cid_chars.insert((2, 0x815B), 7895); // ー
+            cid_chars.insert((2, 0x8169), 7901); // （
+            cid_chars.insert((2, 0x816A), 7902); // ）
+            cid_chars.insert((2, 0x8175), 7911); // 「
+            cid_chars.insert((2, 0x8176), 7912); // 」
+            cid_chars.insert((2, 0x8177), 7913); // 『
+            cid_chars.insert((2, 0x8178), 7914); // 』
+            // Keep cid_ranges ordered after cid_chars overrides (decode_cids checks cid_chars first!)
+            cid_ranges.push(CidRange { len: 1, lo: 0x00, hi: 0x1F, start_cid: 0 });
+        }
+        Self {
+            wmode: if vertical { 1 } else { 0 },
+            is_identity: false,
+            codespaces,
+            cid_chars,
+            cid_ranges,
+        }
+    }
+
     pub fn parse(data: &[u8]) -> Self {
         let mut cmap = Self {
             wmode: 0,

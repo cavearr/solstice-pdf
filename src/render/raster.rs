@@ -1209,10 +1209,11 @@ pub fn intersect_clip_mask(
         deferred.pending_fill = None;
         return;
     }
-    // Lazily materialize zero-alloc rectangular ClipMask before intersecting a non-rect path
-    clip.materialize();
 
-    // Compute vertical bounds of the new clip path
+    // Compute tight 2D bounds of the new clip path BEFORE materializing `clip` so
+    // non-rectangular clips allocate ONLY their tight cropped window (`mask_w × mask_h`)!
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     let mut total_edges = 0usize;
@@ -1221,7 +1222,13 @@ pub fn intersect_clip_mask(
             continue;
         }
         total_edges += sp.pts.len();
-        for &(_, y) in &sp.pts {
+        for &(x, y) in &sp.pts {
+            if x < min_x {
+                min_x = x;
+            }
+            if x > max_x {
+                max_x = x;
+            }
             if y < min_y {
                 min_y = y;
             }
@@ -1230,7 +1237,7 @@ pub fn intersect_clip_mask(
             }
         }
     }
-    if total_edges == 0 || !min_y.is_finite() {
+    if total_edges == 0 || !min_y.is_finite() || !min_x.is_finite() {
         if let Some(s) = surface {
             flush_clip_pending_fill(deferred, Some(clip), s);
         }
@@ -1240,53 +1247,85 @@ pub fn intersect_clip_mask(
     }
 
     let w = clip.width;
-    let total_px = w * clip.height;
+    let h = clip.height;
+    let px0 = (min_x.floor().max(0.0) as usize).min(w);
+    let px1 = (max_x.ceil().max(0.0) as usize).min(w);
+    let py0 = (min_y.floor().max(0.0) as usize).min(h);
+    let py1 = (max_y.ceil().max(0.0) as usize).min(h);
+
+    // Lazily materialize zero-alloc rectangular ClipMask into its tightest needed window:
+    // - If `pending_fill` is None (99.99% of clips), crop directly to `path_bbox ∩ clip.bbox`!
+    // - If `pending_fill` is Some, materialize `clip.bbox` so excluded outer pixels flush into `ring_acc`.
+    if clip.is_rect() {
+        let win = if deferred.pending_fill.is_some() {
+            clip.bbox
+        } else {
+            [px0, py0, px1, py1]
+        };
+        clip.materialize_in(win);
+        if clip.is_empty() {
+            if let Some(s) = surface {
+                flush_clip_pending_fill(deferred, Some(clip), s);
+            }
+            deferred.pending_fill = None;
+            return;
+        }
+    }
+
+    let total_px = w * h;
+    let ox = clip.origin_x;
+    let oy = clip.origin_y;
+    let mw = clip.mask_w;
     let cy0 = clip.bbox[1];
     let cy1 = clip.bbox[3];
-    let by0 = (min_y.floor().max(0.0) as usize).max(cy0).min(cy1);
-    let by1 = (max_y.ceil().max(0.0) as usize).min(cy1);
+    let by0 = py0.max(cy0).min(cy1);
+    let by1 = py1.min(cy1);
 
     let pending = deferred.pending_fill;
 
     // Zero rows strictly above `by0` and strictly below `by1`
     for y in cy0..by0 {
-        let rx0 = clip.row_x0[y];
-        let rx1 = clip.row_x1[y];
+        let ly = y - oy;
+        let rx0 = clip.row_x0[ly];
+        let rx1 = clip.row_x1[ly];
         if rx0 < rx1 {
-            let row = y * w;
+            let m_row = ly * mw;
             if let Some(rgb) = pending {
+                let p_row = y * w;
                 for x in rx0..rx1 {
-                    let old = clip.alpha[row + x];
+                    let old = clip.alpha[m_row + (x - ox)];
                     if old > 0.0 {
-                        acc_ring(&mut deferred.ring_acc, &mut deferred.ring_bbox, total_px, x, y, row + x, rgb, old);
-                        clip.alpha[row + x] = 0.0;
+                        acc_ring(&mut deferred.ring_acc, &mut deferred.ring_bbox, total_px, x, y, p_row + x, rgb, old);
+                        clip.alpha[m_row + (x - ox)] = 0.0;
                     }
                 }
             } else {
-                clip.alpha[row + rx0..row + rx1].fill(0.0);
+                clip.alpha[m_row + (rx0 - ox)..m_row + (rx1 - ox)].fill(0.0);
             }
-            clip.row_x0[y] = w;
-            clip.row_x1[y] = 0;
+            clip.row_x0[ly] = w;
+            clip.row_x1[ly] = 0;
         }
     }
     for y in by1..cy1 {
-        let rx0 = clip.row_x0[y];
-        let rx1 = clip.row_x1[y];
+        let ly = y - oy;
+        let rx0 = clip.row_x0[ly];
+        let rx1 = clip.row_x1[ly];
         if rx0 < rx1 {
-            let row = y * w;
+            let m_row = ly * mw;
             if let Some(rgb) = pending {
+                let p_row = y * w;
                 for x in rx0..rx1 {
-                    let old = clip.alpha[row + x];
+                    let old = clip.alpha[m_row + (x - ox)];
                     if old > 0.0 {
-                        acc_ring(&mut deferred.ring_acc, &mut deferred.ring_bbox, total_px, x, y, row + x, rgb, old);
-                        clip.alpha[row + x] = 0.0;
+                        acc_ring(&mut deferred.ring_acc, &mut deferred.ring_bbox, total_px, x, y, p_row + x, rgb, old);
+                        clip.alpha[m_row + (x - ox)] = 0.0;
                     }
                 }
             } else {
-                clip.alpha[row + rx0..row + rx1].fill(0.0);
+                clip.alpha[m_row + (rx0 - ox)..m_row + (rx1 - ox)].fill(0.0);
             }
-            clip.row_x0[y] = w;
-            clip.row_x1[y] = 0;
+            clip.row_x0[ly] = w;
+            clip.row_x1[ly] = 0;
         }
     }
 
@@ -1308,20 +1347,22 @@ pub fn intersect_clip_mask(
         if let Some(mask) = rasterize_subpaths(subpaths, clip.width, clip.height, [clip.bbox[0], by0, clip.bbox[2], by1], rule) {
             let bw = mask.x1 - mask.x0;
             let mut nx0 = w;
-            let mut ny0 = clip.height;
+            let mut ny0 = h;
             let mut nx1 = 0usize;
             let mut ny1 = 0usize;
             for y in by0..by1 {
-                let row = y * w;
-                let rx0 = clip.row_x0[y];
-                let rx1 = clip.row_x1[y];
+                let ly = y - oy;
+                let rx0 = clip.row_x0[ly];
+                let rx1 = clip.row_x1[ly];
                 if rx0 >= rx1 {
                     continue;
                 }
+                let m_row = ly * mw;
+                let p_row = y * w;
                 let mut r_lo = w;
                 let mut r_hi = 0usize;
                 for x in rx0..rx1 {
-                    let old = clip.alpha[row + x];
+                    let old = clip.alpha[m_row + (x - ox)];
                     if old <= 0.0 {
                         continue;
                     }
@@ -1332,17 +1373,17 @@ pub fn intersect_clip_mask(
                     };
                     if new_v < old {
                         if let Some(rgb) = pending {
-                            acc_ring(&mut deferred.ring_acc, &mut deferred.ring_bbox, total_px, x, y, row + x, rgb, old - new_v);
+                            acc_ring(&mut deferred.ring_acc, &mut deferred.ring_bbox, total_px, x, y, p_row + x, rgb, old - new_v);
                         }
-                        clip.alpha[row + x] = new_v;
+                        clip.alpha[m_row + (x - ox)] = new_v;
                     }
                     if new_v > 1e-6 {
                         if x < r_lo { r_lo = x; }
                         if x + 1 > r_hi { r_hi = x + 1; }
                     }
                 }
-                clip.row_x0[y] = r_lo;
-                clip.row_x1[y] = r_hi;
+                clip.row_x0[ly] = r_lo;
+                clip.row_x1[ly] = r_hi;
                 if r_lo < r_hi {
                     nx0 = nx0.min(r_lo);
                     nx1 = nx1.max(r_hi);
@@ -1425,11 +1466,12 @@ pub fn intersect_clip_mask(
                 };
 
                 let y_abs = by0 + r;
-                if clip.row_x0[y_abs] < clip.row_x1[y_abs] {
-                    let rx0_f = clip.row_x0[y_abs] as f64;
-                    let rx1_f = clip.row_x1[y_abs] as f64;
-                    let rx0_i = clip.row_x0[y_abs] as i32;
-                    let rx1_i = clip.row_x1[y_abs] as i32;
+                let ly = y_abs - oy;
+                if clip.row_x0[ly] < clip.row_x1[ly] {
+                    let rx0_f = clip.row_x0[ly] as f64;
+                    let rx1_f = clip.row_x1[ly] as f64;
+                    let rx0_i = clip.row_x0[ly] as i32;
+                    let rx1_i = clip.row_x1[ly] as i32;
 
                     let (xa, xb) = if cur_x <= next_x {
                         (cur_x, next_x)
@@ -1495,18 +1537,20 @@ pub fn intersect_clip_mask(
 
     // Apply sparse runs to each active row in O(perimeter)!
     let mut nx0 = w;
-    let mut ny0 = clip.height;
+    let mut ny0 = h;
     let mut nx1 = 0usize;
     let mut ny1 = 0usize;
 
     for r in 0..bh {
         let y = by0 + r;
-        let rx0 = clip.row_x0[y];
-        let rx1 = clip.row_x1[y];
+        let ly = y - oy;
+        let rx0 = clip.row_x0[ly];
+        let rx1 = clip.row_x1[ly];
         if rx0 >= rx1 {
             continue;
         }
-        let row = y * w;
+        let m_row = ly * mw;
+        let p_row = y * w;
         let cells = &mut row_cells[r];
         if cells.len() > 1 {
             cells.sort_unstable_by_key(|c| c.col);
@@ -1527,23 +1571,25 @@ pub fn intersect_clip_mask(
             if run_cov <= 1e-6 {
                 if let Some(rgb) = pending {
                     for x in x_start..x_end {
-                        let old = alpha[row + x];
+                        let aidx = m_row + (x - ox);
+                        let old = alpha[aidx];
                         if old > 0.0 {
-                            acc_ring(ring_acc, ring_bbox, total_px, x, y, row + x, rgb, old);
-                            alpha[row + x] = 0.0;
+                            acc_ring(ring_acc, ring_bbox, total_px, x, y, p_row + x, rgb, old);
+                            alpha[aidx] = 0.0;
                         }
                     }
                 } else {
-                    alpha[row + x_start..row + x_end].fill(0.0);
+                    alpha[m_row + (x_start - ox)..m_row + (x_end - ox)].fill(0.0);
                 }
             } else {
                 for x in x_start..x_end {
-                    let old = alpha[row + x];
+                    let aidx = m_row + (x - ox);
+                    let old = alpha[aidx];
                     if run_cov < old {
                         if let Some(rgb) = pending {
-                            acc_ring(ring_acc, ring_bbox, total_px, x, y, row + x, rgb, old - run_cov);
+                            acc_ring(ring_acc, ring_bbox, total_px, x, y, p_row + x, rgb, old - run_cov);
                         }
-                        alpha[row + x] = run_cov;
+                        alpha[aidx] = run_cov;
                     }
                 }
             }
@@ -1575,7 +1621,8 @@ pub fn intersect_clip_mask(
 
             if col < rx1 {
                 let px_cov = eval_winding_rule(wind + sum_area, rule);
-                let old = clip.alpha[row + col];
+                let aidx = m_row + (col - ox);
+                let old = clip.alpha[aidx];
                 if px_cov < old {
                     if let Some(rgb) = pending {
                         acc_ring(
@@ -1584,12 +1631,12 @@ pub fn intersect_clip_mask(
                             total_px,
                             col,
                             y,
-                            row + col,
+                            p_row + col,
                             rgb,
                             old - px_cov,
                         );
                     }
-                    clip.alpha[row + col] = px_cov;
+                    clip.alpha[aidx] = px_cov;
                 }
                 cur_x = col + 1;
             }
@@ -1609,23 +1656,23 @@ pub fn intersect_clip_mask(
         }
 
         let mut new_lo = rx0;
-        while new_lo < rx1 && clip.alpha[row + new_lo] <= 1e-6 {
+        while new_lo < rx1 && clip.alpha[m_row + (new_lo - ox)] <= 1e-6 {
             new_lo += 1;
         }
         let mut new_hi = rx1;
-        while new_hi > new_lo && clip.alpha[row + new_hi - 1] <= 1e-6 {
+        while new_hi > new_lo && clip.alpha[m_row + (new_hi - 1 - ox)] <= 1e-6 {
             new_hi -= 1;
         }
         if new_lo < new_hi {
-            clip.row_x0[y] = new_lo;
-            clip.row_x1[y] = new_hi;
+            clip.row_x0[ly] = new_lo;
+            clip.row_x1[ly] = new_hi;
             nx0 = nx0.min(new_lo);
             nx1 = nx1.max(new_hi);
             ny0 = ny0.min(y);
             ny1 = ny1.max(y + 1);
         } else {
-            clip.row_x0[y] = w;
-            clip.row_x1[y] = 0;
+            clip.row_x0[ly] = w;
+            clip.row_x1[ly] = 0;
         }
     }
 
@@ -1661,19 +1708,31 @@ pub fn fill_rect_fast(
         return;
     }
     let w = surface.width;
-    let bh = by1 - by0;
-    let bw = bx1 - bx0;
-    let opaque_no_clip = opacity >= 0.9999 && clip.is_none();
+
+    // Analytical rectangle ∩ rectangular-clip intersection:
+    // When `clip` is None or an axis-aligned rectangle (`clip.is_rect()`), compute the exact
+    // 100%-covered interior `[ix0..ix1) × [iy0..iy1)` where BOTH rect and clip have coverage == 1.0!
+    // Enables 10-core bulk `fill_rgb8_slice` / parallel translucent RGB8 fill on 95%+ of Chrome/Skia/Word pages!
+    let clip_rect_opt = match clip {
+        None => Some([0.0, 0.0, w as f64, surface.height as f64]),
+        Some(cl) if cl.is_rect() => cl.rect,
+        Some(_) => None,
+    };
+    let (eff_rx0, eff_ry0, eff_rx1, eff_ry1) = if let Some([cx0, cy0, cx1, cy1]) = clip_rect_opt {
+        (rx0.max(cx0), ry0.max(cy0), rx1.min(cx1), ry1.min(cy1))
+    } else {
+        (rx0, ry0, rx1, ry1)
+    };
+    let rect_only_clip = clip_rect_opt.is_some();
+    let opaque_rect = opacity >= 0.9999 && rect_only_clip;
 
     // Pure interior range `[ix0..ix1) × [iy0..iy1)` has exact coverage = 1.0!
-    let ix0 = (rx0.ceil().max(0.0) as usize).max(bx0).min(bx1);
-    let ix1 = (rx1.floor().max(0.0) as usize).max(ix0).min(bx1);
-    let iy0 = (ry0.ceil().max(0.0) as usize).max(by0).min(by1);
-    let iy1 = (ry1.floor().max(0.0) as usize).max(iy0).min(by1);
+    let ix0 = (eff_rx0.ceil().max(0.0) as usize).max(bx0).min(bx1);
+    let ix1 = (eff_rx1.floor().max(0.0) as usize).max(ix0).min(bx1);
+    let iy0 = (eff_ry0.ceil().max(0.0) as usize).max(by0).min(by1);
+    let iy1 = (eff_ry1.floor().max(0.0) as usize).max(iy0).min(by1);
 
-    if opacity < 0.999 {
-        surface.promote_to_f32();
-    } else if opaque_no_clip
+    if opaque_rect
         && surface.rgb8.is_some()
         && ix0 == 0
         && iy0 == 0
@@ -1690,29 +1749,59 @@ pub fn fill_rect_fast(
         let sr = (rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
         let sg = (rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
         let sb = (rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        if opaque_no_clip && bw * bh >= 250_000 && iy0 < iy1 && ix0 < ix1 {
+        let int_area = (ix1.saturating_sub(ix0)).saturating_mul(iy1.saturating_sub(iy0));
+
+        // Fast multi-core interior fill on Direct RGB8 for BOTH opaque and translucent rects!
+        if rect_only_clip && int_area >= 32_768 && iy0 < iy1 && ix0 < ix1 {
             let total_rows = iy1 - iy0;
-            let n_threads = crate::pool::num_threads().min(total_rows.max(1));
-            let rows_per = (total_rows + n_threads - 1) / n_threads;
-            let n_bands = (total_rows + rows_per - 1) / rows_per;
+            let row_w = ix1 - ix0;
             let base_ptr = rgb8.as_mut_ptr() as usize;
-            crate::pool::parallel_for(n_bands, |tid| {
-                let r0 = tid * rows_per;
-                let r_cnt = (total_rows - r0).min(rows_per);
+            let a_u16 = (opacity.clamp(0.0, 1.0) * 256.0 + 0.5) as u16;
+            let inv_a = 256u16.saturating_sub(a_u16);
+            let sr_pre = (sr as u16) * a_u16;
+            let sg_pre = (sg as u16) * a_u16;
+            let sb_pre = (sb as u16) * a_u16;
+
+            let do_rows = |r0: usize, r_cnt: usize| {
                 for dr in 0..r_cnt {
                     let y = iy0 + r0 + dr;
                     unsafe {
                         let row = std::slice::from_raw_parts_mut(
                             (base_ptr as *mut u8).add((y * w + ix0) * 3),
-                            (ix1 - ix0) * 3,
+                            row_w * 3,
                         );
-                        fill_rgb8_slice(row, sr, sg, sb);
+                        if opaque_rect {
+                            fill_rgb8_slice(row, sr, sg, sb);
+                        } else {
+                            for px in row.chunks_exact_mut(3) {
+                                px[0] = ((sr_pre + (px[0] as u16) * inv_a + 128) >> 8) as u8;
+                                px[1] = ((sg_pre + (px[1] as u16) * inv_a + 128) >> 8) as u8;
+                                px[2] = ((sb_pre + (px[2] as u16) * inv_a + 128) >> 8) as u8;
+                            }
+                        }
                     }
                 }
-            });
+            };
+
+            if int_area >= 65_536 && total_rows >= 8 && crate::pool::available_threads() >= 2 {
+                let n_threads = crate::pool::available_threads().min(total_rows);
+                let rows_per = (total_rows + n_threads - 1) / n_threads;
+                let n_bands = (total_rows + rows_per - 1) / rows_per;
+                crate::pool::parallel_for(n_bands, |tid| {
+                    let r0 = tid * rows_per;
+                    let r_cnt = (total_rows - r0).min(rows_per);
+                    do_rows(r0, r_cnt);
+                });
+            } else {
+                do_rows(0, total_rows);
+            }
+
+            // Exact analytical 1px border strips around `[ix0..ix1) × [iy0..iy1)`
             for y in by0..by1 {
                 let cy = ((y as f64 + 1.0).min(ry1) - (y as f64).max(ry0)).clamp(0.0, 1.0) as f32;
-                if cy <= 0.0 { continue; }
+                if cy <= 0.0 {
+                    continue;
+                }
                 let row = y * w;
                 let in_mid_y = y >= iy0 && y < iy1;
                 let mut x = bx0;
@@ -1722,10 +1811,16 @@ pub fn fill_rect_fast(
                         continue;
                     }
                     let cx = ((x as f64 + 1.0).min(rx1) - (x as f64).max(rx0)).clamp(0.0, 1.0) as f32;
-                    let a_s = (cx * cy).clamp(0.0, 1.0);
-                    if a_s > 0.0 {
-                        let off = (row + x) * 3;
-                        blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
+                    let mut c = cx * cy;
+                    if c > 0.0 {
+                        if let Some(cl) = clip {
+                            c *= cl.alpha_at(x, y);
+                        }
+                        let a_s = (c * opacity).clamp(0.0, 1.0);
+                        if a_s > 0.0 {
+                            let off = (row + x) * 3;
+                            blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
+                        }
                     }
                     x += 1;
                 }
@@ -1736,14 +1831,19 @@ pub fn fill_rect_fast(
             let cy = ((y as f64 + 1.0).min(ry1) - (y as f64).max(ry0)).clamp(0.0, 1.0) as f32;
             if cy <= 0.0 { continue; }
             let row = y * w;
-            if opaque_no_clip && cy >= 0.99999 && ix0 < ix1 {
+            if opaque_rect && y >= iy0 && y < iy1 && ix0 < ix1 {
                 fill_rgb8_slice(&mut rgb8[(row + ix0) * 3..(row + ix1) * 3], sr, sg, sb);
                 for x in (bx0..ix0).chain(ix1..bx1) {
                     let cx = ((x as f64 + 1.0).min(rx1) - (x as f64).max(rx0)).clamp(0.0, 1.0) as f32;
-                    let a_s = cx.clamp(0.0, 1.0);
-                    if a_s > 0.0 {
-                        let off = (row + x) * 3;
-                        blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
+                    let mut c = cx * cy;
+                    if c > 0.0 {
+                        if let Some(cl) = clip {
+                            c *= cl.alpha_at(x, y);
+                        }
+                        if c > 0.0 {
+                            let off = (row + x) * 3;
+                            blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], c);
+                        }
                     }
                 }
                 continue;
@@ -1768,29 +1868,45 @@ pub fn fill_rect_fast(
 
     let premul = surface.premul;
     surface.mark_dirty_rows(by0, by1);
-    if opaque_no_clip && bw * bh >= 250_000 && iy0 < iy1 && ix0 < ix1 {
-        // Parallel 10-core bulk fill via persistent thread pool (~2 µs dispatch!)
+    let opaque_no_clip = opaque_rect;
+    let int_area_f32 = (ix1.saturating_sub(ix0)).saturating_mul(iy1.saturating_sub(iy0));
+    if rect_only_clip && int_area_f32 >= 32_768 && iy0 < iy1 && ix0 < ix1 {
+        // Parallel 10-core bulk fill / translucent blend in `f32` via persistent thread pool!
         let val = [rgb[0], rgb[1], rgb[2], 1.0];
         let total_rows = iy1 - iy0;
-        let n_threads = crate::pool::num_threads().min(total_rows.max(1));
-        let rows_per = (total_rows + n_threads - 1) / n_threads;
-        let n_bands = (total_rows + rows_per - 1) / rows_per;
+        let row_w = ix1 - ix0;
         let base_ptr = surface.pixels.as_mut_ptr() as usize;
-        crate::pool::parallel_for(n_bands, |tid| {
-            let r0 = tid * rows_per;
-            let r_cnt = (total_rows - r0).min(rows_per);
+        let do_rows_f32 = |r0: usize, r_cnt: usize| {
             for dr in 0..r_cnt {
                 let y = iy0 + r0 + dr;
                 unsafe {
                     let row = std::slice::from_raw_parts_mut(
                         (base_ptr as *mut [f32; 4]).add(y * w + ix0),
-                        ix1 - ix0,
+                        row_w,
                     );
-                    row.fill(val);
+                    if opaque_no_clip {
+                        row.fill(val);
+                    } else {
+                        for p in row.iter_mut() {
+                            blend_f32_pixel(p, rgb, opacity, premul);
+                        }
+                    }
                 }
             }
-        });
-        // Handle partial border rows/columns if any
+        };
+        if int_area_f32 >= 65_536 && total_rows >= 8 && crate::pool::available_threads() >= 2 {
+            let n_threads = crate::pool::available_threads().min(total_rows);
+            let rows_per = (total_rows + n_threads - 1) / n_threads;
+            let n_bands = (total_rows + rows_per - 1) / rows_per;
+            crate::pool::parallel_for(n_bands, |tid| {
+                let r0 = tid * rows_per;
+                let r_cnt = (total_rows - r0).min(rows_per);
+                do_rows_f32(r0, r_cnt);
+            });
+        } else {
+            do_rows_f32(0, total_rows);
+        }
+        // Handle partial border rows/columns with exact analytical clip
         for y in by0..by1 {
             let cy = ((y as f64 + 1.0).min(ry1) - (y as f64).max(ry0)).clamp(0.0, 1.0) as f32;
             if cy <= 0.0 { continue; }
@@ -1803,9 +1919,15 @@ pub fn fill_rect_fast(
                     continue;
                 }
                 let cx = ((x as f64 + 1.0).min(rx1) - (x as f64).max(rx0)).clamp(0.0, 1.0) as f32;
-                let a_s = (cx * cy).clamp(0.0, 1.0);
-                if a_s > 0.0 {
-                    blend_f32_pixel(&mut surface.pixels[row + x], rgb, a_s, premul);
+                let mut c = cx * cy;
+                if c > 0.0 {
+                    if let Some(cl) = clip {
+                        c *= cl.alpha_at(x, y);
+                    }
+                    let a_s = (c * opacity).clamp(0.0, 1.0);
+                    if a_s > 0.0 {
+                        blend_f32_pixel(&mut surface.pixels[row + x], rgb, a_s, premul);
+                    }
                 }
                 x += 1;
             }

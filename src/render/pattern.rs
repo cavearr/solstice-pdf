@@ -242,34 +242,36 @@ pub fn paint_pattern(
                     let Some(tile_cov) = rasterize_subpaths(&bbox_subs, w, h, mask_bb, FillRule::NonZero) else {
                         continue;
                     };
-                    let mut clip_alpha = vec![0.0f32; w * h];
-                    let mut row_x0 = vec![w; h];
-                    let mut row_x1 = vec![0usize; h];
                     let tbw = tile_cov.x1 - tile_cov.x0;
-                    for py in tile_cov.y0..tile_cov.y1 {
-                        let srow = py * w;
-                        let mrow = (py - tile_cov.y0) * tbw;
+                    let tbh = tile_cov.y1 - tile_cov.y0;
+                    let mut row_x0 = vec![w; tbh];
+                    let mut row_x1 = vec![0usize; tbh];
+                    for ly in 0..tbh {
+                        let mrow = ly * tbw;
                         let mut r0 = w;
                         let mut r1 = 0usize;
-                        for px in tile_cov.x0..tile_cov.x1 {
-                            let v = tile_cov.cov[mrow + (px - tile_cov.x0)];
-                            if v > 0.0 {
-                                clip_alpha[srow + px] = v;
+                        for lx in 0..tbw {
+                            if tile_cov.cov[mrow + lx] > 0.0 {
+                                let px = tile_cov.x0 + lx;
                                 if px < r0 { r0 = px; }
                                 if px + 1 > r1 { r1 = px + 1; }
                             }
                         }
-                        row_x0[py] = r0;
-                        row_x1[py] = r1;
+                        row_x0[ly] = r0;
+                        row_x1[ly] = r1;
                     }
                     let tile_clip = std::sync::Arc::new(crate::render::state::ClipMask {
                         width: w,
                         height: h,
+                        origin_x: tile_cov.x0,
+                        origin_y: tile_cov.y0,
+                        mask_w: tbw,
+                        mask_h: tbh,
                         bbox: [tile_cov.x0, tile_cov.y0, tile_cov.x1, tile_cov.y1],
                         rect: None,
                         row_x0,
                         row_x1,
-                        alpha: clip_alpha,
+                        alpha: tile_cov.cov,
                     });
                     let mut st_tile = GraphicsState::new(tile_ctm);
                     st_tile.clip = Some(tile_clip);

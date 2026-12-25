@@ -70,21 +70,28 @@ impl Matrix {
 }
 
 /// Active pixel clipping mask with tight bounding box, zero-alloc analytical rectangle
-/// fast-path (`rect.is_some() && alpha.is_empty()`), and per-row active spans for
-/// O(perimeter) ring-only clip updates (`cebolla`).
+/// fast-path (`rect.is_some() && alpha.is_empty()`), tight-origin cropped bitmap storage
+/// (`origin_x, origin_y, mask_w, mask_h`), and per-row active spans for O(perimeter) ring-only
+/// clip updates (`cebolla`).
 #[derive(Clone)]
 pub struct ClipMask {
     pub width: usize,
     pub height: usize,
-    /// Bounding box `[x0, y0, x1, y1)` where `alpha > 0`.
+    /// Storage window origin and dimensions for `alpha` (`mask_w * mask_h`) and `row_x0`/`row_x1` (`mask_h`).
+    pub origin_x: usize,
+    pub origin_y: usize,
+    pub mask_w: usize,
+    pub mask_h: usize,
+    /// Bounding box `[x0, y0, x1, y1)` in page coordinates where `alpha > 0`.
     pub bbox: [usize; 4],
     /// Exact analytical axis-aligned rectangle clip `[min_x, min_y, max_x, max_y]` in device px.
     /// When `alpha.is_empty()`, this clip is purely this rectangle (0 heap bytes!).
     pub rect: Option<[f64; 4]>,
-    /// Per-row tight active column range `[row_x0[y]..row_x1[y])` where `alpha > 0`.
+    /// Per-row tight active column range `[row_x0[y - origin_y]..row_x1[y - origin_y])` in page X coords.
     /// Empty while `alpha.is_empty()`.
     pub row_x0: Vec<usize>,
     pub row_x1: Vec<usize>,
+    /// Cropped coverage buffer indexed by `(y - origin_y) * mask_w + (x - origin_x)`.
     pub alpha: Vec<f32>,
 }
 
@@ -93,6 +100,10 @@ impl ClipMask {
         Self {
             width,
             height,
+            origin_x: 0,
+            origin_y: 0,
+            mask_w: 0,
+            mask_h: 0,
             bbox: [0, 0, width, height],
             rect: Some([0.0, 0.0, width as f64, height as f64]),
             row_x0: Vec::new(),
@@ -110,6 +121,10 @@ impl ClipMask {
             return Self {
                 width,
                 height,
+                origin_x: 0,
+                origin_y: 0,
+                mask_w: 0,
+                mask_h: 0,
                 bbox: [0, 0, 0, 0],
                 rect: Some([0.0, 0.0, 0.0, 0.0]),
                 row_x0: Vec::new(),
@@ -124,6 +139,10 @@ impl ClipMask {
         Self {
             width,
             height,
+            origin_x: 0,
+            origin_y: 0,
+            mask_w: 0,
+            mask_h: 0,
             bbox: [bx0, by0, bx1, by1],
             rect: Some([rx0, ry0, rx1, ry1]),
             row_x0: Vec::new(),
@@ -174,30 +193,51 @@ impl ClipMask {
         true
     }
 
-    /// Convert a zero-alloc rectangular clip into a dense pixel bitmap (called lazily only
-    /// when a non-rectangular clip path is intersected onto it).
-    pub fn materialize(&mut self) {
+    /// Convert a zero-alloc rectangular clip into a tight-origin cropped pixel bitmap limited to
+    /// `window` (intersected with `self.bbox`). Allocates ONLY `(wx1 - wx0) * (wy1 - wy0)` floats!
+    pub fn materialize_in(&mut self, window: [usize; 4]) {
         if !self.alpha.is_empty() || self.is_empty() {
             return;
         }
         let w = self.width;
         let h = self.height;
+        let bx0 = self.bbox[0].max(window[0]).min(w);
+        let by0 = self.bbox[1].max(window[1]).min(h);
+        let bx1 = self.bbox[2].min(window[2]).min(w);
+        let by1 = self.bbox[3].min(window[3]).min(h);
+        if bx0 >= bx1 || by0 >= by1 {
+            self.rect = Some([0.0, 0.0, 0.0, 0.0]);
+            self.bbox = [0, 0, 0, 0];
+            self.origin_x = 0;
+            self.origin_y = 0;
+            self.mask_w = 0;
+            self.mask_h = 0;
+            return;
+        }
         let [rx0, ry0, rx1, ry1] = self
             .rect
             .take()
             .unwrap_or([0.0, 0.0, w as f64, h as f64]);
-        let full_cov = rx0 <= 1e-6 && ry0 <= 1e-6 && rx1 >= w as f64 - 1e-6 && ry1 >= h as f64 - 1e-6;
-        if full_cov {
-            self.alpha = vec![1.0f32; w * h];
-            self.row_x0 = vec![0; h];
-            self.row_x1 = vec![w; h];
-            self.bbox = [0, 0, w, h];
+        let mw = bx1 - bx0;
+        let mh = by1 - by0;
+        self.origin_x = bx0;
+        self.origin_y = by0;
+        self.mask_w = mw;
+        self.mask_h = mh;
+        let fully_inside = rx0 <= bx0 as f64 + 1e-6
+            && ry0 <= by0 as f64 + 1e-6
+            && rx1 >= bx1 as f64 - 1e-6
+            && ry1 >= by1 as f64 - 1e-6;
+        if fully_inside {
+            self.alpha = vec![1.0f32; mw * mh];
+            self.row_x0 = vec![bx0; mh];
+            self.row_x1 = vec![bx1; mh];
+            self.bbox = [bx0, by0, bx1, by1];
             return;
         }
-        self.alpha = vec![0.0f32; w * h];
-        self.row_x0 = vec![w; h];
-        self.row_x1 = vec![0; h];
-        let [bx0, by0, bx1, by1] = self.bbox;
+        self.alpha = vec![0.0f32; mw * mh];
+        self.row_x0 = vec![w; mh];
+        self.row_x1 = vec![0; mh];
         let mut nx0 = w;
         let mut ny0 = h;
         let mut nx1 = 0usize;
@@ -207,20 +247,25 @@ impl ClipMask {
             if cy <= 1e-6 {
                 continue;
             }
-            let row = py * w;
+            let ly = py - by0;
+            let row = ly * mw;
             let mut r_lo = w;
             let mut r_hi = 0usize;
             for px in bx0..bx1 {
                 let cx = (rx1.min((px + 1) as f64) - rx0.max(px as f64)).clamp(0.0, 1.0);
                 let cov = (cx * cy) as f32;
                 if cov > 1e-6 {
-                    self.alpha[row + px] = cov;
-                    if px < r_lo { r_lo = px; }
-                    if px + 1 > r_hi { r_hi = px + 1; }
+                    self.alpha[row + (px - bx0)] = cov;
+                    if px < r_lo {
+                        r_lo = px;
+                    }
+                    if px + 1 > r_hi {
+                        r_hi = px + 1;
+                    }
                 }
             }
-            self.row_x0[py] = r_lo;
-            self.row_x1[py] = r_hi;
+            self.row_x0[ly] = r_lo;
+            self.row_x1[ly] = r_hi;
             if r_lo < r_hi {
                 nx0 = nx0.min(r_lo);
                 nx1 = nx1.max(r_hi);
@@ -245,20 +290,32 @@ impl ClipMask {
             }
             return 0.0;
         }
-        self.alpha[py * self.width + px]
+        if px < self.origin_x || py < self.origin_y {
+            return 0.0;
+        }
+        let lx = px - self.origin_x;
+        let ly = py - self.origin_y;
+        if lx >= self.mask_w || ly >= self.mask_h {
+            return 0.0;
+        }
+        self.alpha[ly * self.mask_w + lx]
     }
 
     #[inline(always)]
     pub fn alpha_at_idx(&self, idx: usize) -> f32 {
-        if self.alpha.is_empty() {
-            if self.width == 0 {
-                return 0.0;
-            }
-            let py = idx / self.width;
-            let px = idx - py * self.width;
-            return self.alpha_at(px, py);
+        if self.width == 0 {
+            return 0.0;
         }
-        self.alpha[idx]
+        if !self.alpha.is_empty()
+            && self.origin_x == 0
+            && self.origin_y == 0
+            && self.mask_w == self.width
+        {
+            return self.alpha.get(idx).copied().unwrap_or(0.0);
+        }
+        let py = idx / self.width;
+        let px = idx - py * self.width;
+        self.alpha_at(px, py)
     }
 
     #[inline]

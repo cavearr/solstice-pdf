@@ -1759,9 +1759,9 @@ fn decode_subband_i32(sb: &SubbandGeom, cb_style: u8) -> Vec<i32> {
     let num_bps = (sb.guard_bits as u32 + sb.step_exp as u32).saturating_sub(1);
 
     let ncb_total = sb.ncbx * sb.ncby;
-    if ncb_total >= 4 {
+    if ncb_total >= 2 && crate::pool::available_threads() >= 2 {
         let out_ptr = out.as_mut_ptr() as usize;
-        let n_threads = crate::pool::num_threads().min(ncb_total);
+        let n_threads = crate::pool::available_threads().min(ncb_total);
         let per = (ncb_total + n_threads - 1) / n_threads;
         let n_jobs = (ncb_total + per - 1) / per;
         crate::pool::parallel_for(n_jobs, |tid| {
@@ -1852,9 +1852,9 @@ fn decode_subband_f64(sb: &SubbandGeom, cb_style: u8, bpc: u8) -> Vec<f64> {
         * (1.0 + sb.step_mant as f64 / 2048.0);
 
     let ncb_total = sb.ncbx * sb.ncby;
-    if ncb_total >= 4 {
+    if ncb_total >= 2 && crate::pool::available_threads() >= 2 {
         let out_ptr = out.as_mut_ptr() as usize;
-        let n_threads = crate::pool::num_threads().min(ncb_total);
+        let n_threads = crate::pool::available_threads().min(ncb_total);
         let per = (ncb_total + n_threads - 1) / n_threads;
         let n_jobs = (ncb_total + per - 1) / per;
         crate::pool::parallel_for(n_jobs, |tid| {
@@ -2526,7 +2526,7 @@ pub fn decode_jpx_image(
     let mut discard = 0usize;
     if let Some(hint) = max_side_hint {
         let max_nl = main_cod.num_decomp;
-        let target = hint.max(256);
+        let target = hint.max(128);
         while discard < max_nl && (full_w >> (discard + 1)).max(full_h >> (discard + 1)) >= target {
             discard += 1;
         }
@@ -2538,9 +2538,14 @@ pub fn decode_jpx_image(
     }
 
     let ncomp = siz.comps.len();
-    let mut planes: Vec<Vec<f64>> = (0..ncomp).map(|_| vec![0.0f64; out_w * out_h]).collect();
     let ntx = siz.num_tiles_x();
     let nty = siz.num_tiles_y();
+    let single_tile = ntx == 1 && nty == 1;
+    let mut planes: Vec<Vec<f64>> = if single_tile {
+        Vec::new()
+    } else {
+        (0..ncomp).map(|_| vec![0.0f64; out_w * out_h]).collect()
+    };
     let ox_base = ceil_div_pow2(siz.xosiz, discard);
     let oy_base = ceil_div_pow2(siz.yosiz, discard);
 
@@ -2580,12 +2585,40 @@ pub fn decode_jpx_image(
 
             parse_tile_packets(&t.data, &cod_per_comp, &mut comps_res, &siz, tx0, ty0, tx1, ty1);
 
-            let mut tile_planes: Vec<(usize, usize, Vec<f64>)> = Vec::with_capacity(ncomp);
-            for c in 0..ncomp {
-                let tr = cod_per_comp[c].num_decomp.saturating_sub(discard);
-                let p = reconstruct_component(&comps_res[c], &cod_per_comp[c], siz.comps[c].bpc, tr);
-                tile_planes.push(p);
-            }
+            let mut tile_planes: Vec<(usize, usize, Vec<f64>)> = if ncomp >= 2
+                && (out_w as u64) * (out_h as u64) <= 600_000
+                && crate::pool::available_threads() >= 2
+            {
+                let mut slots: Vec<(usize, usize, Vec<f64>)> = (0..ncomp)
+                    .map(|_| (0usize, 0usize, Vec::new()))
+                    .collect();
+                let slots_ptr = slots.as_mut_ptr() as usize;
+                let comps_res_ref = &comps_res;
+                let cod_ref = &cod_per_comp;
+                let siz_ref = &siz;
+                crate::pool::parallel_for(ncomp, |c| {
+                    let tr = cod_ref[c].num_decomp.saturating_sub(discard);
+                    let p = reconstruct_component(
+                        &comps_res_ref[c],
+                        &cod_ref[c],
+                        siz_ref.comps[c].bpc,
+                        tr,
+                    );
+                    unsafe {
+                        *(slots_ptr as *mut (usize, usize, Vec<f64>)).add(c) = p;
+                    }
+                });
+                slots
+            } else {
+                let mut tp = Vec::with_capacity(ncomp);
+                for c in 0..ncomp {
+                    let tr = cod_per_comp[c].num_decomp.saturating_sub(discard);
+                    let p =
+                        reconstruct_component(&comps_res[c], &cod_per_comp[c], siz.comps[c].bpc, tr);
+                    tp.push(p);
+                }
+                tp
+            };
 
             // Inverse Multi-Component Transform (RCT / ICT) on first 3 components if `mct == 1`
             if base_cod.mct == 1 && ncomp >= 3 {
@@ -2632,27 +2665,81 @@ pub fn decode_jpx_image(
             let dst_tx1 = ceil_div_pow2(tx1, discard).saturating_sub(ox_base).min(out_w as u32) as usize;
             let dst_ty1 = ceil_div_pow2(ty1, discard).saturating_sub(oy_base).min(out_h as u32) as usize;
 
-            for c in 0..ncomp {
-                let (cw, ch, ref vals) = tile_planes[c];
-                if cw == 0 || ch == 0 || vals.is_empty() {
-                    continue;
+            if single_tile {
+                // Zero-copy single-tile fast-path: reuse tile_planes buffers in-place when dimensions match!
+                planes = Vec::with_capacity(ncomp);
+                let mut take_planes = tile_planes;
+                for c in 0..ncomp {
+                    let (cw, ch, mut vals) = std::mem::take(&mut take_planes[c]);
+                    let ci = siz.comps[c];
+                    let max_val = ((1u64 << ci.bpc.min(16)) - 1) as f64;
+                    let shift = if ci.signed { 0.0 } else { (1u64 << (ci.bpc.min(16) - 1)) as f64 };
+                    if cw == out_w && ch == out_h && dst_tx0 == 0 && dst_ty0 == 0 && vals.len() == out_w * out_h {
+                        if vals.len() >= 131_072 && crate::pool::available_threads() >= 2 {
+                            let nt = crate::pool::available_threads();
+                            let chunk = (vals.len() + nt - 1) / nt;
+                            crate::pool::parallel_chunks_mut(&mut vals, chunk, |_, sl| {
+                                for v in sl.iter_mut() {
+                                    *v = (*v + shift).round().clamp(0.0, max_val);
+                                }
+                            });
+                        } else {
+                            for v in vals.iter_mut() {
+                                *v = (*v + shift).round().clamp(0.0, max_val);
+                            }
+                        }
+                        planes.push(vals);
+                    } else {
+                        let mut p = vec![0.0f64; out_w * out_h];
+                        let tw = dst_tx1.saturating_sub(dst_tx0);
+                        let th = dst_ty1.saturating_sub(dst_ty0);
+                        if cw > 0 && ch > 0 && !vals.is_empty() && tw > 0 && th > 0 {
+                            for dy in 0..th {
+                                let sy = ((dy * ch) / th).min(ch - 1);
+                                let dst_row = (dst_ty0 + dy) * out_w + dst_tx0;
+                                let src_row = sy * cw;
+                                for dx in 0..tw {
+                                    let sx = ((dx * cw) / tw).min(cw - 1);
+                                    p[dst_row + dx] = (vals[src_row + sx] + shift).round().clamp(0.0, max_val);
+                                }
+                            }
+                        }
+                        planes.push(p);
+                    }
                 }
-                let ci = siz.comps[c];
-                let max_val = ((1u64 << ci.bpc.min(16)) - 1) as f64;
-                let shift = if ci.signed { 0.0 } else { (1u64 << (ci.bpc.min(16) - 1)) as f64 };
-                let tw = dst_tx1.saturating_sub(dst_tx0);
-                let th = dst_ty1.saturating_sub(dst_ty0);
-                if tw == 0 || th == 0 {
-                    continue;
-                }
-                for dy in 0..th {
-                    let sy = ((dy * ch) / th).min(ch - 1);
-                    let dst_row = (dst_ty0 + dy) * out_w + dst_tx0;
-                    let src_row = sy * cw;
-                    for dx in 0..tw {
-                        let sx = ((dx * cw) / tw).min(cw - 1);
-                        let v = (vals[src_row + sx] + shift).round().clamp(0.0, max_val);
-                        planes[c][dst_row + dx] = v;
+            } else {
+                for c in 0..ncomp {
+                    let (cw, ch, ref vals) = tile_planes[c];
+                    if cw == 0 || ch == 0 || vals.is_empty() {
+                        continue;
+                    }
+                    let ci = siz.comps[c];
+                    let max_val = ((1u64 << ci.bpc.min(16)) - 1) as f64;
+                    let shift = if ci.signed { 0.0 } else { (1u64 << (ci.bpc.min(16) - 1)) as f64 };
+                    let tw = dst_tx1.saturating_sub(dst_tx0);
+                    let th = dst_ty1.saturating_sub(dst_ty0);
+                    if tw == 0 || th == 0 {
+                        continue;
+                    }
+                    if cw == tw && ch == th {
+                        for dy in 0..th {
+                            let dst_row = (dst_ty0 + dy) * out_w + dst_tx0;
+                            let src_row = dy * cw;
+                            for dx in 0..tw {
+                                planes[c][dst_row + dx] = (vals[src_row + dx] + shift).round().clamp(0.0, max_val);
+                            }
+                        }
+                    } else {
+                        for dy in 0..th {
+                            let sy = ((dy * ch) / th).min(ch - 1);
+                            let dst_row = (dst_ty0 + dy) * out_w + dst_tx0;
+                            let src_row = sy * cw;
+                            for dx in 0..tw {
+                                let sx = ((dx * cw) / tw).min(cw - 1);
+                                let v = (vals[src_row + sx] + shift).round().clamp(0.0, max_val);
+                                planes[c][dst_row + dx] = v;
+                            }
+                        }
                     }
                 }
             }

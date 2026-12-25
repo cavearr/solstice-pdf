@@ -229,7 +229,9 @@ impl PdfFont {
                         {
                             is_unicode_cjk_cmap = true;
                         }
-                        if s.ends_with("-V") {
+                        if s.contains("RKSJ") {
+                            CMap::rksj(s.ends_with("-V"))
+                        } else if s.ends_with("-V") {
                             CMap::identity_v()
                         } else {
                             CMap::identity_h()
