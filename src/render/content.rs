@@ -183,11 +183,18 @@ impl<'a> Interpreter<'a> {
             ]),
         };
 
-        let reused_rgb8 = std::mem::take(&mut cache.rgb8_buf);
+        let use_transparent_page = page_may_use_non_normal_blend(doc, &page.resources, 0);
+        let surface = if use_transparent_page {
+            let reused_f32 = std::mem::take(&mut cache.surface_buf);
+            Surface::new_transparent_f32_reused(wpx, hpx, reused_f32)
+        } else {
+            let reused_rgb8 = std::mem::take(&mut cache.rgb8_buf);
+            Surface::new_opaque_white_rgb8_reused(wpx, hpx, reused_rgb8)
+        };
         let mut interp = Self {
             doc,
             cache,
-            surface: Surface::new_opaque_white_rgb8_reused(wpx, hpx, reused_rgb8),
+            surface,
             base_ctm,
             state: GraphicsState::new(base_ctm),
             stack: Vec::with_capacity(32),
@@ -280,6 +287,29 @@ impl<'a> Interpreter<'a> {
                     &mut wave_st,
                     &page.resources,
                 )?;
+            }
+        } else if !streams.is_empty() {
+            // Reuse already-resolved `/Contents` streams (avoids redundant page-dict & stream lookup in `scroll`!)
+            let mut rem_budget = 1536 * 1024 * 1024usize;
+            let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(streams.len());
+            for st in &streams {
+                match doc.decode_stream_chunks(st, rem_budget) {
+                    Ok(mut cks) => {
+                        let got: usize = cks.iter().map(|c| c.len()).sum();
+                        rem_budget = rem_budget.saturating_sub(got);
+                        if let Some(last) = cks.last_mut() {
+                            last.push(b'\n');
+                        }
+                        chunks.extend(cks);
+                    }
+                    Err(e @ crate::error::PdfError::Limit(_)) => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            if chunks.len() == 1 {
+                interp.execute_stream(&chunks[0], &page.resources)?;
+            } else if chunks.len() >= 2 {
+                interp.execute_stream_chunks(&mut chunks, &page.resources)?;
             }
         } else {
             let mut chunks = doc.read_page_content_chunks(page, 1536 * 1024 * 1024)?;
@@ -1284,6 +1314,38 @@ impl<'a> Interpreter<'a> {
                         break;
                     }
                     _ => {}
+                }
+            }
+
+            // If a huge segment starts with a short impure prefix (e.g. page setup / underlay figures +
+            // clipping before millions of pure objects), split off ONLY the short impure head so the
+            // remaining multi-megabyte body executes in parallel across all cores!
+            if !is_pure_path_head(segs[idx])
+                && is_spec_head_impure(segs[idx])
+                && segs[idx].len() > 256 * 1024
+            {
+                let s = segs[idx];
+                let mut probe = 4096usize.min(s.len());
+                let mut split_at = None;
+                while probe < s.len().min(128 * 1024) {
+                    let lim = (probe + 16 * 1024).min(s.len());
+                    if let Some(c) = find_safe_paint_cut(s, probe, lim) {
+                        if c < s.len() - 64 * 1024 && !is_spec_head_impure(&s[c..]) {
+                            split_at = Some(c);
+                            break;
+                        }
+                        probe = (c + 2048).max(probe * 2);
+                    } else {
+                        probe *= 2;
+                    }
+                }
+                if let Some(c) = split_at {
+                    let head = &s[..c];
+                    let tail = &s[c..];
+                    segs.splice(idx..=idx, [head, tail]);
+                    self.execute_stream_serial(segs[idx], resources)?;
+                    idx += 1;
+                    continue;
                 }
             }
 
@@ -4959,6 +5021,11 @@ impl<'a> Interpreter<'a> {
             .and_then(|o| self.doc.resolve(o).ok())
             .filter(|g| g.dict_get(b"S").and_then(|o| o.as_name()) == Some(b"Transparency"));
 
+        // Empty non-group Form XObject is a strict no-op (makes `bbox_repetida` 100k calls O(1)!)
+        if st.data_len == 0 && group_info.is_none() {
+            return;
+        }
+
         // Resolution-aware Isolated Form XObject cache (`fractal` 48.8M rosettes, `infinito` 3125 rosettes!).
         // Only caches Forms with `/Group << /S /Transparency /I true >>` AND always renders at resolution
         // >= screen size (never upscales!), so sharpness is 100% preserved!
@@ -5263,68 +5330,44 @@ impl<'a> Interpreter<'a> {
     }
 
     fn render_form_body(&mut self, st: &PdfStream, parent_res: &PdfObj) -> Result<()> {
-        if let Some(m_raw) = dict_get(&st.dict, b"Matrix") {
-            if let Ok(m_obj) = self.doc.resolve(m_raw) {
-                if let Some(arr) = m_obj.as_array() {
-                    if arr.len() >= 6 {
-                        let m = Matrix([
-                            self.doc.resolve_f64(&arr[0]).unwrap_or(1.0),
-                            self.doc.resolve_f64(&arr[1]).unwrap_or(0.0),
-                            self.doc.resolve_f64(&arr[2]).unwrap_or(0.0),
-                            self.doc.resolve_f64(&arr[3]).unwrap_or(1.0),
-                            self.doc.resolve_f64(&arr[4]).unwrap_or(0.0),
-                            self.doc.resolve_f64(&arr[5]).unwrap_or(0.0),
-                        ]);
-                        self.state.ctm = self.state.ctm.concat(m);
-                    }
-                }
-            }
+        if let Some(m) = read_form_matrix_opt(self.doc, st) {
+            self.state.ctm = self.state.ctm.concat(m);
         }
-        // Clip to /BBox (skip exact no-op full-canvas axis-aligned /BBox to avoid allocating a 46 MB ClipMask!)
-        if let Some(bb_raw) = dict_get(&st.dict, b"BBox") {
-            if let Ok(bb_obj) = self.doc.resolve(bb_raw) {
-                if let Some(arr) = bb_obj.as_array() {
-                    if arr.len() >= 4 {
-                        let x0 = self.doc.resolve_f64(&arr[0]).unwrap_or(0.0);
-                        let y0 = self.doc.resolve_f64(&arr[1]).unwrap_or(0.0);
-                        let x1 = self.doc.resolve_f64(&arr[2]).unwrap_or(0.0);
-                        let y1 = self.doc.resolve_f64(&arr[3]).unwrap_or(0.0);
-                        let is_noop_bbox = if self.state.ctm.0[1].abs() < 1e-6
-                            && self.state.ctm.0[2].abs() < 1e-6
-                        {
-                            let (ax, ay) = self.state.ctm.transform(x0, y0);
-                            let (bx, by) = self.state.ctm.transform(x1, y1);
-                            let (min_x, max_x) = if ax < bx { (ax, bx) } else { (bx, ax) };
-                            let (min_y, max_y) = if ay < by { (ay, by) } else { (by, ay) };
-                            let cb = self.clip_bbox();
-                            min_x <= cb[0] as f64 + 1e-4
-                                && min_y <= cb[1] as f64 + 1e-4
-                                && max_x >= cb[2] as f64 - 1e-4
-                                && max_y >= cb[3] as f64 - 1e-4
-                        } else {
-                            false
-                        };
-                        if !is_noop_bbox {
-                            if !self.fill_batch.is_empty() {
-                                self.flush_fill_batch();
-                            }
-                            let mut p = Path::new();
-                            p.rect(x0, y0, x1 - x0, y1 - y0);
-                            let subs = flatten_path(&p, self.state.ctm, 0.15);
-                            let clip_arc = self.state.clip.get_or_insert_with(|| {
-                                Arc::new(ClipMask::full(self.surface.width, self.surface.height))
-                            });
-                            intersect_clip_mask(
-                                Arc::make_mut(clip_arc),
-                                &subs,
-                                FillRule::NonZero,
-                                &mut self.deferred_clip,
-                                &mut self.clip_scratch,
-                                Some(&mut self.surface),
-                            );
-                        }
-                    }
+        // Clip to /BBox (zero-clone via `get_object` for indirect `/BBox`, immune to `bbox_repetida`!)
+        if let Some([x0, y0, x1, y1]) = read_form_bbox(self.doc, st) {
+            let is_noop_bbox = if self.state.ctm.0[1].abs() < 1e-6
+                && self.state.ctm.0[2].abs() < 1e-6
+            {
+                let (ax, ay) = self.state.ctm.transform(x0, y0);
+                let (bx, by) = self.state.ctm.transform(x1, y1);
+                let (min_x, max_x) = if ax < bx { (ax, bx) } else { (bx, ax) };
+                let (min_y, max_y) = if ay < by { (ay, by) } else { (by, ay) };
+                let cb = self.clip_bbox();
+                min_x <= cb[0] as f64 + 1e-4
+                    && min_y <= cb[1] as f64 + 1e-4
+                    && max_x >= cb[2] as f64 - 1e-4
+                    && max_y >= cb[3] as f64 - 1e-4
+            } else {
+                false
+            };
+            if !is_noop_bbox {
+                if !self.fill_batch.is_empty() {
+                    self.flush_fill_batch();
                 }
+                let mut p = Path::new();
+                p.rect(x0, y0, x1 - x0, y1 - y0);
+                let subs = flatten_path(&p, self.state.ctm, 0.15);
+                let clip_arc = self.state.clip.get_or_insert_with(|| {
+                    Arc::new(ClipMask::full(self.surface.width, self.surface.height))
+                });
+                intersect_clip_mask(
+                    Arc::make_mut(clip_arc),
+                    &subs,
+                    FillRule::NonZero,
+                    &mut self.deferred_clip,
+                    &mut self.clip_scratch,
+                    Some(&mut self.surface),
+                );
             }
         }
 
@@ -7534,36 +7577,172 @@ fn read_inline_image<'a>(lex: &mut Lexer<'a>) -> ContentToken<'a> {
     }
 }
 
+/// Zero-clone `/BBox` reader (uses `get_object` `Arc` for indirect arrays -> O(1) on `bbox_repetida`!).
 fn read_form_bbox(doc: &Document, st: &PdfStream) -> Option<[f64; 4]> {
     let bb_raw = dict_get(&st.dict, b"BBox")?;
-    let bb_obj = doc.resolve(bb_raw).ok()?;
-    let arr = bb_obj.as_array()?;
+    let arc_holder;
+    let bb_ref: &PdfObj = if let Some((n, _)) = bb_raw.as_ref() {
+        arc_holder = doc.get_object(n).ok()?;
+        &arc_holder
+    } else {
+        bb_raw
+    };
+    let arr = bb_ref.as_array()?;
     if arr.len() < 4 {
         return None;
     }
-    let x0 = arr[0].as_f64()?;
-    let y0 = arr[1].as_f64()?;
-    let x1 = arr[2].as_f64()?;
-    let y1 = arr[3].as_f64()?;
+    let x0 = doc.resolve_f64(&arr[0])?;
+    let y0 = doc.resolve_f64(&arr[1])?;
+    let x1 = doc.resolve_f64(&arr[2])?;
+    let y1 = doc.resolve_f64(&arr[3])?;
     Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
 }
 
+fn read_form_matrix_opt(doc: &Document, st: &PdfStream) -> Option<Matrix> {
+    let m_raw = dict_get(&st.dict, b"Matrix")?;
+    let arc_holder;
+    let m_ref: &PdfObj = if let Some((n, _)) = m_raw.as_ref() {
+        arc_holder = doc.get_object(n).ok()?;
+        &arc_holder
+    } else {
+        m_raw
+    };
+    let arr = m_ref.as_array()?;
+    if arr.len() < 6 {
+        return None;
+    }
+    Some(Matrix([
+        doc.resolve_f64(&arr[0]).unwrap_or(1.0),
+        doc.resolve_f64(&arr[1]).unwrap_or(0.0),
+        doc.resolve_f64(&arr[2]).unwrap_or(0.0),
+        doc.resolve_f64(&arr[3]).unwrap_or(1.0),
+        doc.resolve_f64(&arr[4]).unwrap_or(0.0),
+        doc.resolve_f64(&arr[5]).unwrap_or(0.0),
+    ]))
+}
+
 fn read_form_matrix(doc: &Document, st: &PdfStream) -> Matrix {
-    dict_get(&st.dict, b"Matrix")
-        .and_then(|o| doc.resolve(o).ok())
-        .and_then(|o| o.as_array().map(|a| a.to_vec()))
-        .filter(|a| a.len() >= 6)
-        .map(|a| {
-            Matrix([
-                a[0].as_f64().unwrap_or(1.0),
-                a[1].as_f64().unwrap_or(0.0),
-                a[2].as_f64().unwrap_or(0.0),
-                a[3].as_f64().unwrap_or(1.0),
-                a[4].as_f64().unwrap_or(0.0),
-                a[5].as_f64().unwrap_or(0.0),
-            ])
-        })
-        .unwrap_or(Matrix::IDENTITY)
+    read_form_matrix_opt(doc, st).unwrap_or(Matrix::IDENTITY)
+}
+
+/// Fast O(1)-bounded check whether a page's `/Resources` (or a non-isolated top-level Form XObject)
+/// declares any non-Normal `/BM` blend mode. When true, the page group starts transparent (`alpha=0`)
+/// per ISO 32000-1 §11.4.7 so unpainted paper white never participates in blending (`fusion_papel`).
+fn page_may_use_non_normal_blend(doc: &Document, res: &PdfObj, depth: usize) -> bool {
+    if depth > 2 {
+        return false;
+    }
+    let res_arc;
+    let res_ref: &PdfObj = if let Some((n, _)) = res.as_ref() {
+        match doc.get_object(n) {
+            Ok(a) => {
+                res_arc = a;
+                &res_arc
+            }
+            Err(_) => return false,
+        }
+    } else {
+        res
+    };
+    if let Some(eg_raw) = res_ref.dict_get(b"ExtGState") {
+        let eg_arc;
+        let eg_ref: Option<&PdfObj> = if let Some((n, _)) = eg_raw.as_ref() {
+            match doc.get_object(n) {
+                Ok(a) => {
+                    eg_arc = a;
+                    Some(&eg_arc)
+                }
+                Err(_) => None,
+            }
+        } else {
+            Some(eg_raw)
+        };
+        if let Some(entries) = eg_ref.and_then(|o| o.as_dict()) {
+            for (_, v) in entries.iter().take(64) {
+                let gs_arc;
+                let gs_ref: Option<&PdfObj> = if let Some((n, _)) = v.as_ref() {
+                    match doc.get_object(n) {
+                        Ok(a) => {
+                            gs_arc = a;
+                            Some(&gs_arc)
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    Some(v)
+                };
+                if let Some(bm_raw) = gs_ref.and_then(|g| g.dict_get(b"BM")) {
+                    if let Ok(bm_obj) = doc.resolve(bm_raw) {
+                        let mode = match &bm_obj {
+                            PdfObj::Name(n) => BlendMode::from_name(n),
+                            PdfObj::Array(a) => a
+                                .iter()
+                                .filter_map(|it| doc.resolve(it).ok())
+                                .filter_map(|it| it.as_name().and_then(BlendMode::from_name_opt))
+                                .next()
+                                .unwrap_or(BlendMode::Normal),
+                            _ => BlendMode::Normal,
+                        };
+                        if mode != BlendMode::Normal {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if depth < 2 {
+        if let Some(xo_raw) = res_ref.dict_get(b"XObject") {
+            let xo_arc;
+            let xo_ref: Option<&PdfObj> = if let Some((n, _)) = xo_raw.as_ref() {
+                match doc.get_object(n) {
+                    Ok(a) => {
+                        xo_arc = a;
+                        Some(&xo_arc)
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                Some(xo_raw)
+            };
+            if let Some(entries) = xo_ref.and_then(|o| o.as_dict()) {
+                for (_, v) in entries.iter().take(16) {
+                    let f_arc;
+                    let f_ref: Option<&PdfObj> = if let Some((n, _)) = v.as_ref() {
+                        match doc.get_object(n) {
+                            Ok(a) => {
+                                f_arc = a;
+                                Some(&f_arc)
+                            }
+                            Err(_) => None,
+                        }
+                    } else {
+                        Some(v)
+                    };
+                    if let Some(st) = f_ref.and_then(|o| o.as_stream()) {
+                        if dict_get(&st.dict, b"Subtype").and_then(|o| o.as_name()) != Some(b"Form")
+                        {
+                            continue;
+                        }
+                        // Skip isolated transparency groups: their inner /BM cannot blend against page paper
+                        let is_isolated = dict_get(&st.dict, b"Group")
+                            .and_then(|o| doc.resolve(o).ok())
+                            .and_then(|g| g.dict_get(b"I").and_then(|b| b.as_bool()))
+                            .unwrap_or(false);
+                        if is_isolated {
+                            continue;
+                        }
+                        if let Some(fres) = dict_get(&st.dict, b"Resources") {
+                            if page_may_use_non_normal_blend(doc, fres, depth + 1) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7634,7 +7813,12 @@ fn blit_cached_form(
     let sh_i = sh as isize;
 
     dst.ensure_bg();
-    if mode != BlendMode::Normal || smask.is_some() || !dst.isolated || dst.knockout {
+    if opacity < 0.999
+        || mode != BlendMode::Normal
+        || smask.is_some()
+        || !dst.isolated
+        || dst.knockout
+    {
         dst.promote_to_f32();
     }
 

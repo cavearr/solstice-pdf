@@ -330,6 +330,37 @@ impl Surface {
         }
     }
 
+    /// Create a transparent isolated `f32` page group surface (ISO 32000-1 §11.4.7) that starts
+    /// with alpha = 0 so paper white never participates in non-Normal blend modes (`fusion_papel`),
+    /// and composites over white paper in `to_pixmap()`.
+    pub fn new_transparent_f32_reused(
+        width: usize,
+        height: usize,
+        mut pixels: Vec<[f32; 4]>,
+    ) -> Self {
+        let n = width.saturating_mul(height);
+        pixels.clear();
+        pixels.reserve(n);
+        unsafe {
+            pixels.set_len(n);
+        }
+        Self {
+            width,
+            height,
+            pixels,
+            rgb8: None,
+            initial_backdrop: None,
+            group_shape: None,
+            group_alpha: None,
+            isolated: true,
+            knockout: false,
+            pending_bg: Some([0.0, 0.0, 0.0, 0.0]),
+            premul: false,
+            dirty_y0: 0,
+            dirty_y1: height,
+        }
+    }
+
     #[inline(always)]
     pub fn mark_dirty_rows(&mut self, y0: usize, y1: usize) {
         if y0 < self.dirty_y0 {

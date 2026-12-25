@@ -877,7 +877,11 @@ pub fn fill_surface_solid(
         && surface.group_alpha.is_none();
 
     if fast_normal {
-        surface.ensure_bg();
+        if opacity < 0.999 {
+            surface.promote_to_f32();
+        } else {
+            surface.ensure_bg();
+        }
         let bh = mask.y1 - mask.y0;
         if let Some(ref mut rgb8) = surface.rgb8 {
             if bw * bh >= 250_000 {
@@ -1658,7 +1662,6 @@ pub fn fill_rect_fast(
     if bx0 >= bx1 || by0 >= by1 {
         return;
     }
-    surface.ensure_bg();
     let w = surface.width;
     let bh = by1 - by0;
     let bw = bx1 - bx0;
@@ -1669,6 +1672,21 @@ pub fn fill_rect_fast(
     let ix1 = (rx1.floor().max(0.0) as usize).max(ix0).min(bx1);
     let iy0 = (ry0.ceil().max(0.0) as usize).max(by0).min(by1);
     let iy1 = (ry1.floor().max(0.0) as usize).max(iy0).min(by1);
+
+    if opacity < 0.999 {
+        surface.promote_to_f32();
+    } else if opaque_no_clip
+        && surface.rgb8.is_some()
+        && ix0 == 0
+        && iy0 == 0
+        && ix1 == w
+        && iy1 == surface.height
+    {
+        // Full-canvas opaque fill overwrites every single pixel: skip redundant white background fill!
+        surface.pending_bg = None;
+    } else {
+        surface.ensure_bg();
+    }
 
     if let Some(ref mut rgb8) = surface.rgb8 {
         let sr = (rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -3009,6 +3027,9 @@ pub fn fill_subpaths_micro_direct(
     let by1 = (max_y.ceil().max(0.0) as usize).min(clip_bbox[3]);
     if bx0 >= bx1 || by0 >= by1 {
         return true;
+    }
+    if opacity < 0.999 {
+        surface.promote_to_f32();
     }
     let bw = bx1 - bx0;
     let bh = by1 - by0;

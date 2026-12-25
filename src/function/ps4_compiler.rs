@@ -424,6 +424,15 @@ fn apply_un(stack: &mut Vec<Expr>, op: UnOp) -> Option<()> {
     let res = match (op, a) {
         (UnOp::Neg, Expr::Const(x)) => Expr::Const(-x),
         (UnOp::Abs, Expr::Const(x)) => Expr::Const(x.abs()),
+        (UnOp::Abs, Expr::Unary(UnOp::Neg, inner)) => Expr::Unary(UnOp::Abs, inner),
+        // `abs(a - b)` == `abs(b - a)`: canonicalize operand order (undoes `sub neg abs` vs `exch sub abs`!)
+        (UnOp::Abs, Expr::Binary(BinOp::Sub, x, y)) => {
+            if expr_rank(&y) < expr_rank(&x) {
+                Expr::Unary(UnOp::Abs, Box::new(Expr::Binary(BinOp::Sub, y, x)))
+            } else {
+                Expr::Unary(UnOp::Abs, Box::new(Expr::Binary(BinOp::Sub, x, y)))
+            }
+        }
         (UnOp::Neg, Expr::Unary(UnOp::Neg, inner)) => *inner,
         // `-(a - b)` -> `b - a` (undoes `exch sub` -> `sub neg`!)
         (UnOp::Neg, Expr::Binary(BinOp::Sub, x, y)) => Expr::Binary(BinOp::Sub, y, x),
@@ -700,8 +709,20 @@ struct MetalShadeParams {
 
 impl CompiledPs4 {
     /// Estimate whether GPU dispatch is worthwhile (large enough loop / op count to easily beat
-    /// ~15 ms Metal shader compile time).
+    /// ~15 ms Metal shader compile time). Pure algebraic deep `Repeat` shaders (e.g. chaotic fractals)
+    /// prefer the 64-lane SIMD exact IEEE-754 `f64` CPU VM; deep loops with transcendental ops
+    /// (`sin`/`cos`/`ln`/`exp` inside a deep loop, e.g. `firmamento`) use Metal GPU SFUs!
     pub fn should_use_gpu(&self, num_pixels: usize) -> bool {
+        let has_deep_repeat = self
+            .stmts
+            .iter()
+            .any(|st| matches!(st, Stmt::Repeat { count, .. } if *count >= 100));
+        let has_transcendental_repeat = self.stmts.iter().any(|st| {
+            matches!(st, Stmt::Repeat { count, body } if *count >= 100 && stmts_have_transcendental(body))
+        });
+        if has_deep_repeat && !has_transcendental_repeat {
+            return false;
+        }
         let mut work_per_px = 0u64;
         for s in &self.stmts {
             work_per_px += stmt_cost(s);
@@ -1200,7 +1221,10 @@ impl CompiledPs4 {
         Some(s)
     }
 
-    /// Multithreaded CPU evaluation fallback (exact `f64` across all CPU cores!).
+    /// Multithreaded CPU evaluation in exact IEEE-754 `f64` across all CPU cores!
+    /// Lowers straight-line / conditional / `Repeat` IR into an L1-resident 64-lane SIMD-batched
+    /// flat `f64` register VM with stream compaction, hoisted constant pool, CSE, and sound
+    /// bit-exact Brent cycle detection.
     pub fn eval_grid_cpu(
         &self,
         inv_mat: Matrix,
@@ -1212,6 +1236,84 @@ impl CompiledPs4 {
         let n_threads = crate::pool::available_threads().min(bh.max(1));
         let mut out = vec![[0.0f32; 4]; bw * bh];
         let rows_per = (bh + n_threads - 1) / n_threads;
+
+        if let Some(flat_prog) = compile_flat_f64(&self.stmts, self.num_regs, &self.out_regs) {
+            let prog_ref = &flat_prog;
+            let num_live = self.num_regs.min(64);
+            let num_slots = prog_ref.num_slots;
+            let dom_x0 = self.domain[0].0;
+            let dom_x1 = self.domain[0].1;
+            let dom_y0 = self.domain[1].0;
+            let dom_y1 = self.domain[1].1;
+            crate::pool::parallel_chunks_mut(&mut out, rows_per * bw, |tid, chunk| {
+                let row_start = tid * rows_per;
+                let row_count = chunk.len() / bw;
+                let mut regs = vec![[0.0f64; FLAT_W]; num_slots];
+                let mut scratch = vec![[0.0f64; FLAT_W]; num_slots];
+                // Initialize hoisted constant pool ONCE per thread (both main and loop buffers)!
+                for (ci, &cv) in prog_ref.consts.iter().enumerate() {
+                    let slot = prog_ref.const_base as usize + ci;
+                    regs[slot] = [cv; FLAT_W];
+                    scratch[slot] = [cv; FLAT_W];
+                }
+                for dy_i in 0..row_count {
+                    let py = (y0 + row_start + dy_i) as f64 + 0.5;
+                    let row_off = dy_i * bw;
+                    let mut dx_i = 0usize;
+                    while dx_i < bw {
+                        let lanes = (bw - dx_i).min(FLAT_W);
+                        let mut init_mask = 0u64;
+                        for l in 0..lanes {
+                            let px = (x0 + dx_i + l) as f64 + 0.5;
+                            let (dx, dy) = inv_mat.transform(px, py);
+                            if dx >= dom_x0 && dx <= dom_x1 && dy >= dom_y0 && dy <= dom_y1 {
+                                regs[0][l] = dx;
+                                regs[1][l] = dy;
+                                init_mask |= 1u64 << l;
+                            } else {
+                                regs[0][l] = 0.0;
+                                regs[1][l] = 0.0;
+                            }
+                        }
+                        if init_mask != 0 {
+                            for l in lanes..FLAT_W {
+                                regs[0][l] = 0.0;
+                                regs[1][l] = 0.0;
+                            }
+                            for r in 2..num_live {
+                                regs[r] = [0.0f64; FLAT_W];
+                            }
+                            exec_flat_stmts_64(
+                                &prog_ref.stmts,
+                                &prog_ref.ops,
+                                &mut regs,
+                                &mut scratch,
+                                num_live,
+                                init_mask,
+                            );
+                            for l in 0..lanes {
+                                if (init_mask & (1u64 << l)) == 0 {
+                                    continue;
+                                }
+                                let mut res = [0.0f32, 0.0, 0.0, 1.0];
+                                for (i, &or) in self.out_regs.iter().enumerate().take(3) {
+                                    let (lo, hi) = self.range.get(i).copied().unwrap_or((0.0, 1.0));
+                                    let v = regs[or as usize][l];
+                                    res[i] = if v.is_finite() {
+                                        v.clamp(lo, hi) as f32
+                                    } else {
+                                        0.0
+                                    };
+                                }
+                                chunk[row_off + dx_i + l] = res;
+                            }
+                        }
+                        dx_i += FLAT_W;
+                    }
+                }
+            });
+            return out;
+        }
 
         crate::pool::parallel_chunks_mut(&mut out, rows_per * bw, |tid, chunk| {
             let row_start = tid * rows_per;
@@ -1252,6 +1354,1515 @@ impl CompiledPs4 {
             }
         });
         out
+    }
+}
+
+const FLAT_W: usize = 64;
+
+/// Compact 4-byte arithmetic opcode for L1-resident 64-lane SIMD-batched exact `f64` execution.
+/// Constants are hoisted into dedicated read-only registers once per thread!
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlatOp {
+    Add { dst: u8, a: u8, b: u8 },
+    Sub { dst: u8, a: u8, b: u8 },
+    Mul { dst: u8, a: u8, b: u8 },
+    Sq { dst: u8, a: u8 },
+    Div { dst: u8, a: u8, b: u8 },
+    Exp { dst: u8, a: u8, b: u8 },
+    AtanDeg { dst: u8, a: u8, b: u8 },
+    Abs { dst: u8, a: u8 },
+    Neg { dst: u8, a: u8 },
+    Sqrt { dst: u8, a: u8 },
+    SinDeg { dst: u8, a: u8 },
+    CosDeg { dst: u8, a: u8 },
+    Ln { dst: u8, a: u8 },
+    Log10 { dst: u8, a: u8 },
+    Floor { dst: u8, a: u8 },
+    Ceil { dst: u8, a: u8 },
+    Round { dst: u8, a: u8 },
+    Trunc { dst: u8, a: u8 },
+    Lt { dst: u8, a: u8, b: u8 },
+    Le { dst: u8, a: u8, b: u8 },
+    Eq { dst: u8, a: u8, b: u8 },
+    Ne { dst: u8, a: u8, b: u8 },
+    And { dst: u8, a: u8, b: u8 },
+    Or { dst: u8, a: u8, b: u8 },
+    Not { dst: u8, a: u8 },
+}
+
+/// Sound bit-exact Brent cycle detection metadata for pure deterministic `Repeat` loops.
+struct BrentSpec {
+    state_regs: [u8; 4],
+    n_state: usize,
+    counters: Vec<(u8, f64)>,
+}
+
+struct GuardSpec {
+    cond_start: usize,
+    cond_end: usize,
+    cond_src_reg: u8,
+    cond_dst_reg: Option<u8>,
+    then_body: Vec<FlatStmt>,
+}
+
+enum FlatStmt {
+    Assign {
+        op_start: usize,
+        op_end: usize,
+        writes: Vec<(u8, u8)>, // (dst_live_reg, src_reg)
+    },
+    If {
+        cond_start: usize,
+        cond_end: usize,
+        cond_reg: u8,
+        then_body: Vec<FlatStmt>,
+        else_body: Vec<FlatStmt>,
+    },
+    RepeatGuarded {
+        count: u32,
+        cond_start: usize,
+        cond_end: usize,
+        cond_src_reg: u8,
+        cond_dst_reg: Option<u8>,
+        /// Fast path when `then_body` is a single `Assign`: shares CSE temps from `cond_ops`!
+        body_assign: Option<(usize, usize, Vec<(u8, u8)>)>,
+        then_body: Vec<FlatStmt>,
+        brent: Option<BrentSpec>,
+    },
+    RepeatMultiIf {
+        count: u32,
+        guards: Vec<GuardSpec>,
+        brent: Option<BrentSpec>,
+    },
+    RepeatPlain {
+        count: u32,
+        body: Vec<FlatStmt>,
+    },
+}
+
+struct FlatProg {
+    ops: Vec<FlatOp>,
+    stmts: Vec<FlatStmt>,
+    consts: Vec<f64>,
+    const_base: u8,
+    num_slots: usize,
+}
+
+fn expr_reads_reg(e: &Expr, target: u16) -> bool {
+    match e {
+        Expr::Reg(r) => *r == target,
+        Expr::Const(_) => false,
+        Expr::Unary(_, a) => expr_reads_reg(a, target),
+        Expr::Binary(_, a, b) => expr_reads_reg(a, target) || expr_reads_reg(b, target),
+    }
+}
+
+fn expr_has_transcendental(e: &Expr) -> bool {
+    match e {
+        Expr::Const(_) | Expr::Reg(_) => false,
+        Expr::Unary(UnOp::Sin | UnOp::Cos | UnOp::Ln | UnOp::Log, _) => true,
+        Expr::Unary(_, a) => expr_has_transcendental(a),
+        Expr::Binary(BinOp::Exp | BinOp::Atan, _, _) => true,
+        Expr::Binary(_, a, b) => expr_has_transcendental(a) || expr_has_transcendental(b),
+    }
+}
+
+fn stmts_have_transcendental(stmts: &[Stmt]) -> bool {
+    for st in stmts {
+        match st {
+            Stmt::Assign(a) => {
+                if a.iter().any(|(_, e)| expr_has_transcendental(e)) {
+                    return true;
+                }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                if expr_has_transcendental(cond)
+                    || stmts_have_transcendental(then_body)
+                    || stmts_have_transcendental(else_body)
+                {
+                    return true;
+                }
+            }
+            Stmt::Repeat { body, .. } => {
+                if stmts_have_transcendental(body) {
+                    return true;
+                }
+            }
+            Stmt::TableLoop { .. } => {}
+        }
+    }
+    false
+}
+
+fn stmts_read_reg(stmts: &[Stmt], target: u16) -> bool {
+    for st in stmts {
+        match st {
+            Stmt::Assign(a) => {
+                if a.iter().any(|(_, e)| expr_reads_reg(e, target)) {
+                    return true;
+                }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                if expr_reads_reg(cond, target)
+                    || stmts_read_reg(then_body, target)
+                    || stmts_read_reg(else_body, target)
+                {
+                    return true;
+                }
+            }
+            Stmt::Repeat { body, .. } => {
+                if stmts_read_reg(body, target) {
+                    return true;
+                }
+            }
+            Stmt::TableLoop { .. } => return true,
+        }
+    }
+    false
+}
+
+fn collect_consts_expr(e: &Expr, consts: &mut Vec<f64>) {
+    match e {
+        Expr::Const(v) => {
+            let bits = v.to_bits();
+            if !consts.iter().any(|c| c.to_bits() == bits) {
+                consts.push(*v);
+            }
+        }
+        Expr::Reg(_) => {}
+        Expr::Unary(_, a) => collect_consts_expr(a, consts),
+        Expr::Binary(_, a, b) => {
+            collect_consts_expr(a, consts);
+            collect_consts_expr(b, consts);
+        }
+    }
+}
+
+fn collect_consts_stmts(stmts: &[Stmt], consts: &mut Vec<f64>) -> bool {
+    for st in stmts {
+        match st {
+            Stmt::Assign(a) => {
+                for (_, e) in a {
+                    collect_consts_expr(e, consts);
+                }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                collect_consts_expr(cond, consts);
+                if !collect_consts_stmts(then_body, consts) || !collect_consts_stmts(else_body, consts)
+                {
+                    return false;
+                }
+            }
+            Stmt::Repeat { body, .. } => {
+                if !collect_consts_stmts(body, consts) {
+                    return false;
+                }
+            }
+            Stmt::TableLoop { .. } => return false,
+        }
+    }
+    true
+}
+
+fn compile_flat_f64(stmts: &[Stmt], num_regs: usize, out_regs: &[u16]) -> Option<FlatProg> {
+    if num_regs > 32 {
+        return None;
+    }
+    let mut consts = Vec::new();
+    if !collect_consts_stmts(stmts, &mut consts) {
+        return None;
+    }
+    if num_regs + consts.len() + 12 > 64 {
+        return None;
+    }
+    let const_base = num_regs as u8;
+    let tmp_base = (num_regs + consts.len()) as u8;
+    let mut max_slot = tmp_base as usize;
+    let mut ops = Vec::with_capacity(stmts.len() * 8);
+    let flat_stmts = lower_flat_stmts(
+        stmts,
+        out_regs,
+        &consts,
+        const_base,
+        tmp_base,
+        &mut max_slot,
+        &mut ops,
+    )?;
+    Some(FlatProg {
+        ops,
+        stmts: flat_stmts,
+        consts,
+        const_base,
+        num_slots: max_slot.max(num_regs).min(64),
+    })
+}
+
+/// Canonical CSE key for intra-block / cond+body temp reuse (e.g. `r3*r3` and `r4*r4` computed once!).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CseKey {
+    Un(u8, u8),
+    Bin(u8, u8, u8),
+}
+
+fn lower_flat_expr(
+    e: &Expr,
+    consts: &[f64],
+    const_base: u8,
+    next_tmp: &mut u8,
+    max_slot: &mut usize,
+    cse: &mut Vec<(CseKey, u8)>,
+    ops: &mut Vec<FlatOp>,
+) -> Option<u8> {
+    match e {
+        Expr::Reg(r) if (*r as usize) < 64 => Some(*r as u8),
+        Expr::Reg(_) => None,
+        Expr::Const(v) => {
+            let bits = v.to_bits();
+            let pos = consts.iter().position(|c| c.to_bits() == bits)?;
+            Some(const_base + pos as u8)
+        }
+        Expr::Unary(op, a) => {
+            let ra = lower_flat_expr(a, consts, const_base, next_tmp, max_slot, cse, ops)?;
+            let tag = *op as u8;
+            let key = CseKey::Un(tag, ra);
+            if let Some(&(_, r)) = cse.iter().find(|(k, _)| *k == key) {
+                return Some(r);
+            }
+            if *next_tmp >= 64 {
+                return None;
+            }
+            let d = *next_tmp;
+            *next_tmp += 1;
+            *max_slot = (*max_slot).max(*next_tmp as usize);
+            let inst = match op {
+                UnOp::Abs => FlatOp::Abs { dst: d, a: ra },
+                UnOp::Neg => FlatOp::Neg { dst: d, a: ra },
+                UnOp::Sqrt => FlatOp::Sqrt { dst: d, a: ra },
+                UnOp::Sin => FlatOp::SinDeg { dst: d, a: ra },
+                UnOp::Cos => FlatOp::CosDeg { dst: d, a: ra },
+                UnOp::Ln => FlatOp::Ln { dst: d, a: ra },
+                UnOp::Log => FlatOp::Log10 { dst: d, a: ra },
+                UnOp::Floor => FlatOp::Floor { dst: d, a: ra },
+                UnOp::Ceil => FlatOp::Ceil { dst: d, a: ra },
+                UnOp::Round => FlatOp::Round { dst: d, a: ra },
+                UnOp::Trunc => FlatOp::Trunc { dst: d, a: ra },
+                UnOp::Not => FlatOp::Not { dst: d, a: ra },
+            };
+            ops.push(inst);
+            cse.push((key, d));
+            Some(d)
+        }
+        Expr::Binary(op, a, b) => {
+            let ra = lower_flat_expr(a, consts, const_base, next_tmp, max_slot, cse, ops)?;
+            let rb = lower_flat_expr(b, consts, const_base, next_tmp, max_slot, cse, ops)?;
+            let (tag, ka, kb) = match op {
+                BinOp::Mul if ra == rb => (200u8, ra, ra),
+                BinOp::Add | BinOp::Mul | BinOp::Eq | BinOp::Ne | BinOp::And | BinOp::Or => {
+                    if rb < ra {
+                        (*op as u8, rb, ra)
+                    } else {
+                        (*op as u8, ra, rb)
+                    }
+                }
+                BinOp::Gt => (BinOp::Lt as u8, rb, ra),
+                BinOp::Ge => (BinOp::Le as u8, rb, ra),
+                _ => (*op as u8, ra, rb),
+            };
+            let key = CseKey::Bin(tag, ka, kb);
+            if let Some(&(_, r)) = cse.iter().find(|(k, _)| *k == key) {
+                return Some(r);
+            }
+            if *next_tmp >= 64 {
+                return None;
+            }
+            let d = *next_tmp;
+            *next_tmp += 1;
+            *max_slot = (*max_slot).max(*next_tmp as usize);
+            let inst = match op {
+                BinOp::Add => FlatOp::Add { dst: d, a: ra, b: rb },
+                BinOp::Sub => FlatOp::Sub { dst: d, a: ra, b: rb },
+                BinOp::Mul if ra == rb => FlatOp::Sq { dst: d, a: ra },
+                BinOp::Mul => FlatOp::Mul { dst: d, a: ra, b: rb },
+                BinOp::Div => FlatOp::Div { dst: d, a: ra, b: rb },
+                BinOp::Exp => FlatOp::Exp { dst: d, a: ra, b: rb },
+                BinOp::Atan => FlatOp::AtanDeg { dst: d, a: ra, b: rb },
+                BinOp::Lt => FlatOp::Lt { dst: d, a: ra, b: rb },
+                BinOp::Le => FlatOp::Le { dst: d, a: ra, b: rb },
+                BinOp::Gt => FlatOp::Lt { dst: d, a: rb, b: ra },
+                BinOp::Ge => FlatOp::Le { dst: d, a: rb, b: ra },
+                BinOp::Eq => FlatOp::Eq { dst: d, a: ra, b: rb },
+                BinOp::Ne => FlatOp::Ne { dst: d, a: ra, b: rb },
+                BinOp::And => FlatOp::And { dst: d, a: ra, b: rb },
+                BinOp::Or => FlatOp::Or { dst: d, a: ra, b: rb },
+                _ => return None,
+            };
+            ops.push(inst);
+            cse.push((key, d));
+            Some(d)
+        }
+    }
+}
+
+/// Parse a `Repeat` body into a list of pure guarded `If` steps: each guard is either
+/// `If { cond, then_body, else: [] }` or `[Assign([(r, expr)]), If { cond: Reg(r), then_body, else: [] }]`
+/// (handles both `oraculo` 1-guard and `firmamento` 2-guard trap loops!).
+fn parse_guarded_repeat_body<'a>(
+    body: &'a [Stmt],
+) -> Option<Vec<(&'a Expr, Option<u16>, &'a [Stmt])>> {
+    let mut guards = Vec::new();
+    let mut i = 0usize;
+    while i < body.len() {
+        match &body[i] {
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } if else_body.is_empty() => {
+                guards.push((cond, None, then_body.as_slice()));
+                i += 1;
+            }
+            Stmt::Assign(a) if a.len() == 1 && i + 1 < body.len() => {
+                if let Stmt::If {
+                    cond: Expr::Reg(r),
+                    then_body,
+                    else_body,
+                } = &body[i + 1]
+                {
+                    if a[0].0 == *r && else_body.is_empty() && !expr_reads_reg(&a[0].1, *r) {
+                        guards.push((&a[0].1, Some(*r), then_body.as_slice()));
+                        i += 2;
+                        continue;
+                    }
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    if guards.is_empty() {
+        None
+    } else {
+        Some(guards)
+    }
+}
+
+/// Detect whether a guarded `Repeat` loop satisfies the exact preconditions for sound bit-exact
+/// Brent cycle detection (state registers dead after loop, counters purely additive & unread in loop).
+fn analyze_brent(
+    count: u32,
+    cond_expr: &Expr,
+    then_body: &[Stmt],
+    after_stmts: &[Stmt],
+    out_regs: &[u16],
+) -> Option<BrentSpec> {
+    if count < 64 || then_body.len() != 1 {
+        return None;
+    }
+    let Stmt::Assign(assigns) = &then_body[0] else {
+        return None;
+    };
+    let mut cand_counters: Vec<(u16, f64)> = Vec::new();
+    let mut state_regs: Vec<u16> = Vec::new();
+    for (r, expr) in assigns {
+        let delta = match expr {
+            Expr::Binary(BinOp::Add, a, b) => match (&**a, &**b) {
+                (Expr::Reg(rr), Expr::Const(c)) if *rr == *r && c.is_finite() => Some(*c),
+                (Expr::Const(c), Expr::Reg(rr)) if *rr == *r && c.is_finite() => Some(*c),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(d) = delta {
+            cand_counters.push((*r, d));
+        } else {
+            state_regs.push(*r);
+        }
+    }
+    let mut counters: Vec<(u8, f64)> = Vec::new();
+    for (cr, d) in cand_counters {
+        let read_in_cond = expr_reads_reg(cond_expr, cr);
+        let read_in_other = assigns
+            .iter()
+            .any(|(rr, e)| *rr != cr && expr_reads_reg(e, cr));
+        if read_in_cond || read_in_other {
+            state_regs.push(cr);
+        } else {
+            counters.push((cr as u8, d));
+        }
+    }
+    if state_regs.is_empty() || state_regs.len() > 4 {
+        return None;
+    }
+    for &sr in &state_regs {
+        if stmts_read_reg(after_stmts, sr) || out_regs.contains(&sr) {
+            return None;
+        }
+    }
+    let mut arr = [0u8; 4];
+    for (i, &sr) in state_regs.iter().enumerate() {
+        arr[i] = sr as u8;
+    }
+    Some(BrentSpec {
+        state_regs: arr,
+        n_state: state_regs.len(),
+        counters,
+    })
+}
+
+/// Detect whether a multi-guard `Repeat` loop (like `firmamento`'s iteration + trap) satisfies
+/// sound bit-exact Brent cycle detection (state registers dead after loop, additive counters unread).
+fn analyze_brent_multi(
+    count: u32,
+    guards: &[(&Expr, Option<u16>, &[Stmt])],
+    after_stmts: &[Stmt],
+    out_regs: &[u16],
+) -> Option<BrentSpec> {
+    if count < 64 || guards.is_empty() {
+        return None;
+    }
+    let mut cand_counters: Vec<(u16, f64)> = Vec::new();
+    let mut state_regs: Vec<u16> = Vec::new();
+    let mut write_counts = [0u8; 64];
+
+    for (_, _, tb) in guards {
+        if tb.len() != 1 {
+            return None;
+        }
+        let Stmt::Assign(assigns) = &tb[0] else {
+            return None;
+        };
+        for (r, expr) in assigns {
+            if *r as usize >= 64 {
+                return None;
+            }
+            write_counts[*r as usize] = write_counts[*r as usize].saturating_add(1);
+            let delta = match expr {
+                Expr::Binary(BinOp::Add, a, b) => match (&**a, &**b) {
+                    (Expr::Reg(rr), Expr::Const(c)) if *rr == *r && c.is_finite() => Some(*c),
+                    (Expr::Const(c), Expr::Reg(rr)) if *rr == *r && c.is_finite() => Some(*c),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(d) = delta {
+                if !cand_counters.iter().any(|(cr, _)| *cr == *r) {
+                    cand_counters.push((*r, d));
+                }
+            } else if !state_regs.contains(r) {
+                state_regs.push(*r);
+            }
+        }
+    }
+
+    let mut counters: Vec<(u8, f64)> = Vec::new();
+    for (cr, d) in cand_counters {
+        let multi_written = write_counts[cr as usize] > 1 || state_regs.contains(&cr);
+        let read_in_cond = guards.iter().any(|(ce, _, _)| expr_reads_reg(ce, cr));
+        let read_in_other = guards.iter().any(|(_, _, tb)| {
+            if let Stmt::Assign(assigns) = &tb[0] {
+                assigns
+                    .iter()
+                    .any(|(rr, e)| *rr != cr && expr_reads_reg(e, cr))
+            } else {
+                true
+            }
+        });
+        if multi_written || read_in_cond || read_in_other {
+            if !state_regs.contains(&cr) {
+                state_regs.push(cr);
+            }
+        } else {
+            counters.push((cr as u8, d));
+        }
+    }
+    if state_regs.is_empty() || state_regs.len() > 4 || counters.len() > 2 {
+        return None;
+    }
+    for &sr in &state_regs {
+        if stmts_read_reg(after_stmts, sr) || out_regs.contains(&sr) {
+            return None;
+        }
+    }
+    let mut arr = [0u8; 4];
+    for (i, &sr) in state_regs.iter().enumerate() {
+        arr[i] = sr as u8;
+    }
+    Some(BrentSpec {
+        state_regs: arr,
+        n_state: state_regs.len(),
+        counters,
+    })
+}
+
+fn lower_flat_stmts(
+    stmts: &[Stmt],
+    out_regs: &[u16],
+    consts: &[f64],
+    const_base: u8,
+    tmp_base: u8,
+    max_slot: &mut usize,
+    ops: &mut Vec<FlatOp>,
+) -> Option<Vec<FlatStmt>> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for (idx, st) in stmts.iter().enumerate() {
+        match st {
+            Stmt::Assign(assigns) => {
+                let op_start = ops.len();
+                let mut nt = tmp_base;
+                let mut cse = Vec::new();
+                let mut writes = Vec::with_capacity(assigns.len());
+                for (r, e) in assigns {
+                    if *r as usize >= 64 {
+                        return None;
+                    }
+                    let src =
+                        lower_flat_expr(e, consts, const_base, &mut nt, max_slot, &mut cse, ops)?;
+                    writes.push((*r as u8, src));
+                }
+                let op_end = ops.len();
+                out.push(FlatStmt::Assign {
+                    op_start,
+                    op_end,
+                    writes,
+                });
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let cond_start = ops.len();
+                let mut nt = tmp_base;
+                let mut cse = Vec::new();
+                let cond_reg =
+                    lower_flat_expr(cond, consts, const_base, &mut nt, max_slot, &mut cse, ops)?;
+                let cond_end = ops.len();
+                let tb = lower_flat_stmts(
+                    then_body, out_regs, consts, const_base, tmp_base, max_slot, ops,
+                )?;
+                let eb = lower_flat_stmts(
+                    else_body, out_regs, consts, const_base, tmp_base, max_slot, ops,
+                )?;
+                out.push(FlatStmt::If {
+                    cond_start,
+                    cond_end,
+                    cond_reg,
+                    then_body: tb,
+                    else_body: eb,
+                });
+            }
+            Stmt::Repeat { count, body } => {
+                if *count == 0 {
+                    continue;
+                }
+                let after = &stmts[idx + 1..];
+                if let Some(guards) = parse_guarded_repeat_body(body) {
+                    if guards.len() == 1 {
+                        let (cond_expr, cond_dst, then_body) = guards[0];
+                        let cond_start = ops.len();
+                        let mut nt = tmp_base;
+                        let mut cse = Vec::new();
+                        let cond_src_reg = lower_flat_expr(
+                            cond_expr, consts, const_base, &mut nt, max_slot, &mut cse, ops,
+                        )?;
+                        let cond_end = ops.len();
+                        let brent = analyze_brent(*count, cond_expr, then_body, after, out_regs);
+                        // Fast path: if `then_body` is a single `Assign` and doesn't read `cond_dst`,
+                        // keep `cse` alive from `cond_ops` so `r3*r3` and `r4*r4` are computed ONLY ONCE!
+                        let body_assign = if then_body.len() == 1 {
+                            if let Stmt::Assign(assigns) = &then_body[0] {
+                                let reads_cond_dst = cond_dst.map_or(false, |cd| {
+                                    assigns.iter().any(|(_, e)| expr_reads_reg(e, cd))
+                                });
+                                if !reads_cond_dst {
+                                    let saved_ops = ops.len();
+                                    let mut nt2 = nt;
+                                    let mut cse2 = cse;
+                                    let mut max2 = *max_slot;
+                                    let mut writes = Vec::with_capacity(assigns.len());
+                                    let mut ok = true;
+                                    for (r, e) in assigns {
+                                        if *r as usize >= 64 {
+                                            ok = false;
+                                            break;
+                                        }
+                                        if let Some(src) = lower_flat_expr(
+                                            e, consts, const_base, &mut nt2, &mut max2, &mut cse2,
+                                            ops,
+                                        ) {
+                                            writes.push((*r as u8, src));
+                                        } else {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if ok {
+                                        *max_slot = max2;
+                                        Some((saved_ops, ops.len(), writes))
+                                    } else {
+                                        ops.truncate(saved_ops);
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let tb = if body_assign.is_some() {
+                            Vec::new()
+                        } else {
+                            lower_flat_stmts(
+                                then_body, out_regs, consts, const_base, tmp_base, max_slot, ops,
+                            )?
+                        };
+                        out.push(FlatStmt::RepeatGuarded {
+                            count: *count,
+                            cond_start,
+                            cond_end,
+                            cond_src_reg,
+                            cond_dst_reg: cond_dst.map(|r| r as u8),
+                            body_assign,
+                            then_body: tb,
+                            brent,
+                        });
+                    } else {
+                        let brent = analyze_brent_multi(*count, &guards, after, out_regs);
+                        let mut gspecs = Vec::with_capacity(guards.len());
+                        for (cond_expr, cond_dst, then_body) in guards {
+                            let cs = ops.len();
+                            let mut nt = tmp_base;
+                            let mut cse = Vec::new();
+                            let cr = lower_flat_expr(
+                                cond_expr, consts, const_base, &mut nt, max_slot, &mut cse, ops,
+                            )?;
+                            let ce = ops.len();
+                            let tb = lower_flat_stmts(
+                                then_body, out_regs, consts, const_base, tmp_base, max_slot, ops,
+                            )?;
+                            gspecs.push(GuardSpec {
+                                cond_start: cs,
+                                cond_end: ce,
+                                cond_src_reg: cr,
+                                cond_dst_reg: cond_dst.map(|r| r as u8),
+                                then_body: tb,
+                            });
+                        }
+                        out.push(FlatStmt::RepeatMultiIf {
+                            count: *count,
+                            guards: gspecs,
+                            brent,
+                        });
+                    }
+                } else {
+                    let fb = lower_flat_stmts(
+                        body, out_regs, consts, const_base, tmp_base, max_slot, ops,
+                    )?;
+                    out.push(FlatStmt::RepeatPlain {
+                        count: *count,
+                        body: fb,
+                    });
+                }
+            }
+            Stmt::TableLoop { .. } => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Zero-copy, auto-vectorized exact IEEE-754 `f64` kernel over `0..n` active lanes (`n <= FLAT_W`).
+#[inline(always)]
+fn eval_flat_ops_n(ops: &[FlatOp], regs: &mut [[f64; FLAT_W]], n: usize) {
+    const DEG2RAD: f64 = std::f64::consts::PI / 180.0;
+    const RAD2DEG: f64 = 180.0 / std::f64::consts::PI;
+    let base = regs.as_mut_ptr();
+    for &op in ops {
+        unsafe {
+            match op {
+                FlatOp::Add { dst, a, b } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pb = (*base.add(b as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = *pa.add(l) + *pb.add(l);
+                    }
+                }
+                FlatOp::Sub { dst, a, b } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pb = (*base.add(b as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = *pa.add(l) - *pb.add(l);
+                    }
+                }
+                FlatOp::Mul { dst, a, b } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pb = (*base.add(b as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = *pa.add(l) * *pb.add(l);
+                    }
+                }
+                FlatOp::Sq { dst, a } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        let x = *pa.add(l);
+                        *pd.add(l) = x * x;
+                    }
+                }
+                FlatOp::Div { dst, a, b } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pb = (*base.add(b as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        let bv = *pb.add(l);
+                        *pd.add(l) = if bv != 0.0 { *pa.add(l) / bv } else { 0.0 };
+                    }
+                }
+                FlatOp::Exp { dst, a, b } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pb = (*base.add(b as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = (*pa.add(l)).powf(*pb.add(l));
+                    }
+                }
+                FlatOp::AtanDeg { dst, a, b } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pb = (*base.add(b as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        let mut ang = (*pa.add(l)).atan2(*pb.add(l)) * RAD2DEG;
+                        if ang < 0.0 {
+                            ang += 360.0;
+                        }
+                        *pd.add(l) = ang;
+                    }
+                }
+                FlatOp::Abs { dst, a } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = (*pa.add(l)).abs();
+                    }
+                }
+                FlatOp::Neg { dst, a } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = -*pa.add(l);
+                    }
+                }
+                FlatOp::Sqrt { dst, a } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = (*pa.add(l)).max(0.0).sqrt();
+                    }
+                }
+                FlatOp::SinDeg { dst, a } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = (*pa.add(l) * DEG2RAD).sin();
+                    }
+                }
+                FlatOp::CosDeg { dst, a } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = (*pa.add(l) * DEG2RAD).cos();
+                    }
+                }
+                FlatOp::Ln { dst, a } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = (*pa.add(l)).ln();
+                    }
+                }
+                FlatOp::Log10 { dst, a } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = (*pa.add(l)).log10();
+                    }
+                }
+                FlatOp::Floor { dst, a } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = (*pa.add(l)).floor();
+                    }
+                }
+                FlatOp::Ceil { dst, a } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = (*pa.add(l)).ceil();
+                    }
+                }
+                FlatOp::Round { dst, a } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = (*pa.add(l) + 0.5).floor();
+                    }
+                }
+                FlatOp::Trunc { dst, a } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = (*pa.add(l)).trunc();
+                    }
+                }
+                FlatOp::Lt { dst, a, b } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pb = (*base.add(b as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = if *pa.add(l) < *pb.add(l) { 1.0 } else { 0.0 };
+                    }
+                }
+                FlatOp::Le { dst, a, b } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pb = (*base.add(b as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = if *pa.add(l) <= *pb.add(l) { 1.0 } else { 0.0 };
+                    }
+                }
+                FlatOp::Eq { dst, a, b } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pb = (*base.add(b as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = if *pa.add(l) == *pb.add(l) { 1.0 } else { 0.0 };
+                    }
+                }
+                FlatOp::Ne { dst, a, b } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pb = (*base.add(b as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = if *pa.add(l) != *pb.add(l) { 1.0 } else { 0.0 };
+                    }
+                }
+                FlatOp::And { dst, a, b } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pb = (*base.add(b as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = if *pa.add(l) != 0.0 && *pb.add(l) != 0.0 {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                FlatOp::Or { dst, a, b } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pb = (*base.add(b as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = if *pa.add(l) != 0.0 || *pb.add(l) != 0.0 {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                FlatOp::Not { dst, a } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = if *pa.add(l) == 0.0 { 1.0 } else { 0.0 };
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn commit_writes_masked(writes: &[(u8, u8)], regs: &mut [[f64; FLAT_W]], mask: u64) {
+    if mask == u64::MAX {
+        for &(dst, src) in writes {
+            if dst != src {
+                regs[dst as usize] = regs[src as usize];
+            }
+        }
+    } else {
+        for &(dst, src) in writes {
+            if dst != src {
+                let vs = regs[src as usize];
+                let vd = &mut regs[dst as usize];
+                let mut m = mask;
+                while m != 0 {
+                    let l = m.trailing_zeros() as usize;
+                    vd[l] = vs[l];
+                    m &= m - 1;
+                }
+            }
+        }
+    }
+}
+
+/// Commit writes for `mask` AND return bitmask of lanes whose live register bit-pattern changed!
+#[inline(always)]
+fn commit_writes_changed(writes: &[(u8, u8)], regs: &mut [[f64; FLAT_W]], mask: u64) -> u64 {
+    let mut changed = 0u64;
+    for &(dst, src) in writes {
+        if dst != src {
+            let vs = regs[src as usize];
+            let vd = &mut regs[dst as usize];
+            let mut m = mask;
+            while m != 0 {
+                let l = m.trailing_zeros() as usize;
+                let nv = vs[l];
+                if vd[l].to_bits() != nv.to_bits() {
+                    vd[l] = nv;
+                    changed |= 1u64 << l;
+                }
+                m &= m - 1;
+            }
+        }
+    }
+    changed
+}
+
+fn exec_flat_stmts_changed(
+    stmts: &[FlatStmt],
+    ops: &[FlatOp],
+    regs: &mut [[f64; FLAT_W]],
+    n_active: usize,
+    mask: u64,
+) -> u64 {
+    if mask == 0 {
+        return 0;
+    }
+    let mut changed = 0u64;
+    for st in stmts {
+        match st {
+            FlatStmt::Assign {
+                op_start,
+                op_end,
+                writes,
+            } => {
+                eval_flat_ops_n(&ops[*op_start..*op_end], regs, n_active);
+                changed |= commit_writes_changed(writes, regs, mask);
+            }
+            FlatStmt::If {
+                cond_start,
+                cond_end,
+                cond_reg,
+                then_body,
+                else_body,
+            } => {
+                eval_flat_ops_n(&ops[*cond_start..*cond_end], regs, n_active);
+                let vc = regs[*cond_reg as usize];
+                let mut then_mask = 0u64;
+                let mut m = mask;
+                while m != 0 {
+                    let l = m.trailing_zeros() as usize;
+                    if vc[l] != 0.0 {
+                        then_mask |= 1u64 << l;
+                    }
+                    m &= m - 1;
+                }
+                let else_mask = mask & !then_mask;
+                if then_mask != 0 && !then_body.is_empty() {
+                    changed |= exec_flat_stmts_changed(then_body, ops, regs, n_active, then_mask);
+                }
+                if else_mask != 0 && !else_body.is_empty() {
+                    changed |= exec_flat_stmts_changed(else_body, ops, regs, n_active, else_mask);
+                }
+            }
+            _ => {
+                // Nested repeat inside multi-if: conservatively treat all masked lanes as changed
+                changed |= mask;
+            }
+        }
+    }
+    changed
+}
+
+fn exec_flat_stmts_64(
+    stmts: &[FlatStmt],
+    ops: &[FlatOp],
+    regs: &mut [[f64; FLAT_W]],
+    scratch: &mut [[f64; FLAT_W]],
+    num_live: usize,
+    mask: u64,
+) {
+    if mask == 0 {
+        return;
+    }
+    for st in stmts {
+        match st {
+            FlatStmt::Assign {
+                op_start,
+                op_end,
+                writes,
+            } => {
+                eval_flat_ops_n(&ops[*op_start..*op_end], regs, FLAT_W);
+                commit_writes_masked(writes, regs, mask);
+            }
+            FlatStmt::If {
+                cond_start,
+                cond_end,
+                cond_reg,
+                then_body,
+                else_body,
+            } => {
+                eval_flat_ops_n(&ops[*cond_start..*cond_end], regs, FLAT_W);
+                let vc = regs[*cond_reg as usize];
+                let mut then_mask = 0u64;
+                let mut m = mask;
+                while m != 0 {
+                    let l = m.trailing_zeros() as usize;
+                    if vc[l] != 0.0 {
+                        then_mask |= 1u64 << l;
+                    }
+                    m &= m - 1;
+                }
+                let else_mask = mask & !then_mask;
+                if then_mask != 0 && !then_body.is_empty() {
+                    exec_flat_stmts_64(then_body, ops, regs, scratch, num_live, then_mask);
+                }
+                if else_mask != 0 && !else_body.is_empty() {
+                    exec_flat_stmts_64(else_body, ops, regs, scratch, num_live, else_mask);
+                }
+            }
+            FlatStmt::RepeatGuarded {
+                count,
+                cond_start,
+                cond_end,
+                cond_src_reg,
+                cond_dst_reg,
+                body_assign,
+                then_body,
+                brent,
+            } => {
+                // Stream-compact active lanes `0..alive` into L1-resident `scratch`!
+                let mut orig_idx = [0u8; FLAT_W];
+                let mut alive = 0usize;
+                let mut m = mask;
+                while m != 0 {
+                    let l = m.trailing_zeros() as usize;
+                    orig_idx[alive] = l as u8;
+                    for r in 0..num_live {
+                        scratch[r][alive] = regs[r][l];
+                    }
+                    alive += 1;
+                    m &= m - 1;
+                }
+                if alive == 0 {
+                    continue;
+                }
+                let cond_ops = &ops[*cond_start..*cond_end];
+                let mut snap = [[0u64; FLAT_W]; 4];
+                let mut power = 16u32;
+                let mut next_snap = 15u32;
+
+                for iter in 0..*count {
+                    eval_flat_ops_n(cond_ops, scratch, alive);
+                    let vc = scratch[*cond_src_reg as usize];
+                    let mut all_pass = true;
+                    for l in 0..alive {
+                        if vc[l] == 0.0 {
+                            all_pass = false;
+                            break;
+                        }
+                    }
+                    if !all_pass {
+                        let mut dst = 0usize;
+                        for l in 0..alive {
+                            if vc[l] == 0.0 {
+                                let oi = orig_idx[l] as usize;
+                                for r in 0..num_live {
+                                    regs[r][oi] = scratch[r][l];
+                                }
+                                if let Some(cd) = *cond_dst_reg {
+                                    regs[cd as usize][oi] = 0.0;
+                                }
+                            } else {
+                                if dst != l {
+                                    orig_idx[dst] = orig_idx[l];
+                                    for r in 0..num_live {
+                                        scratch[r][dst] = scratch[r][l];
+                                    }
+                                    // Also compact any CSE temps generated by `cond_ops`!
+                                    if body_assign.is_some() {
+                                        for op in cond_ops {
+                                            let td = flat_op_dst(*op) as usize;
+                                            scratch[td][dst] = scratch[td][l];
+                                        }
+                                    }
+                                    if brent.is_some() && iter > 15 {
+                                        for si in 0..4 {
+                                            snap[si][dst] = snap[si][l];
+                                        }
+                                    }
+                                }
+                                dst += 1;
+                            }
+                        }
+                        alive = dst;
+                        if alive == 0 {
+                            break;
+                        }
+                    }
+                    if let Some(cd) = *cond_dst_reg {
+                        let cd_u = cd as usize;
+                        for l in 0..alive {
+                            scratch[cd_u][l] = 1.0;
+                        }
+                    }
+                    if let Some((bs, be, ref writes)) = body_assign {
+                        eval_flat_ops_n(&ops[*bs..*be], scratch, alive);
+                        for &(dst_r, src_r) in writes {
+                            if dst_r != src_r {
+                                let pd = scratch[dst_r as usize].as_mut_ptr();
+                                let ps = scratch[src_r as usize].as_ptr();
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(ps, pd, alive);
+                                }
+                            }
+                        }
+                    } else {
+                        let amask = if alive == 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << alive) - 1
+                        };
+                        let _ = exec_flat_stmts_changed(then_body, ops, scratch, alive, amask);
+                    }
+
+                    if let Some(ref b) = brent {
+                        if iter > 15 {
+                            let mut any_hit = false;
+                            for l in 0..alive {
+                                let mut same = true;
+                                for si in 0..b.n_state {
+                                    if scratch[b.state_regs[si] as usize][l].to_bits()
+                                        != snap[si][l]
+                                    {
+                                        same = false;
+                                        break;
+                                    }
+                                }
+                                if same {
+                                    any_hit = true;
+                                    break;
+                                }
+                            }
+                            if any_hit {
+                                let rem = (*count - 1 - iter) as f64;
+                                let mut dst = 0usize;
+                                for l in 0..alive {
+                                    let mut same = true;
+                                    for si in 0..b.n_state {
+                                        if scratch[b.state_regs[si] as usize][l].to_bits()
+                                            != snap[si][l]
+                                        {
+                                            same = false;
+                                            break;
+                                        }
+                                    }
+                                    if same {
+                                        let oi = orig_idx[l] as usize;
+                                        for r in 0..num_live {
+                                            regs[r][oi] = scratch[r][l];
+                                        }
+                                        for &(cr, delta) in &b.counters {
+                                            regs[cr as usize][oi] += rem * delta;
+                                        }
+                                    } else {
+                                        if dst != l {
+                                            orig_idx[dst] = orig_idx[l];
+                                            for r in 0..num_live {
+                                                scratch[r][dst] = scratch[r][l];
+                                            }
+                                            for si in 0..b.n_state {
+                                                snap[si][dst] = snap[si][l];
+                                            }
+                                        }
+                                        dst += 1;
+                                    }
+                                }
+                                alive = dst;
+                                if alive == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        if iter == next_snap {
+                            for si in 0..b.n_state {
+                                let vr = &scratch[b.state_regs[si] as usize];
+                                for l in 0..alive {
+                                    snap[si][l] = vr[l].to_bits();
+                                }
+                            }
+                            power = power.saturating_mul(2);
+                            next_snap = iter.saturating_add(power);
+                        }
+                    }
+                }
+                // Scatter any lanes that survived all `count` iterations back to `regs`
+                for l in 0..alive {
+                    let oi = orig_idx[l] as usize;
+                    for r in 0..num_live {
+                        regs[r][oi] = scratch[r][l];
+                    }
+                }
+            }
+            FlatStmt::RepeatMultiIf {
+                count,
+                guards,
+                brent,
+            } => {
+                // Stream-compacted multi-guard loop with exact bit-identical fixed-point & Brent cycle eviction!
+                let mut orig_idx = [0u8; FLAT_W];
+                let mut alive = 0usize;
+                let mut m = mask;
+                while m != 0 {
+                    let l = m.trailing_zeros() as usize;
+                    orig_idx[alive] = l as u8;
+                    for r in 0..num_live {
+                        scratch[r][alive] = regs[r][l];
+                    }
+                    alive += 1;
+                    m &= m - 1;
+                }
+                if alive == 0 {
+                    continue;
+                }
+                let mut snap = [[0u64; FLAT_W]; 4];
+                let mut snap_cnt = [[0.0f64; FLAT_W]; 2];
+                let mut last_snap_iter = 0u32;
+                let mut power = 16u32;
+                let mut next_snap = 15u32;
+
+                for iter in 0..*count {
+                    let amask = if alive == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << alive) - 1
+                    };
+                    let mut iter_changed = 0u64;
+                    for g in guards {
+                        eval_flat_ops_n(&ops[g.cond_start..g.cond_end], scratch, alive);
+                        let vc = scratch[g.cond_src_reg as usize];
+                        if let Some(cd) = g.cond_dst_reg {
+                            let cd_u = cd as usize;
+                            for l in 0..alive {
+                                scratch[cd_u][l] = vc[l];
+                            }
+                        }
+                        let mut sub_mask = 0u64;
+                        for l in 0..alive {
+                            if vc[l] != 0.0 {
+                                sub_mask |= 1u64 << l;
+                            }
+                        }
+                        if sub_mask != 0 {
+                            iter_changed |= exec_flat_stmts_changed(
+                                &g.then_body,
+                                ops,
+                                scratch,
+                                alive,
+                                sub_mask,
+                            );
+                        }
+                    }
+                    if iter_changed != amask {
+                        let mut dst = 0usize;
+                        for l in 0..alive {
+                            if (iter_changed & (1u64 << l)) == 0 {
+                                let oi = orig_idx[l] as usize;
+                                for r in 0..num_live {
+                                    regs[r][oi] = scratch[r][l];
+                                }
+                            } else {
+                                if dst != l {
+                                    orig_idx[dst] = orig_idx[l];
+                                    for r in 0..num_live {
+                                        scratch[r][dst] = scratch[r][l];
+                                    }
+                                    if brent.is_some() && iter > 15 {
+                                        for si in 0..4 {
+                                            snap[si][dst] = snap[si][l];
+                                        }
+                                        for ci in 0..2 {
+                                            snap_cnt[ci][dst] = snap_cnt[ci][l];
+                                        }
+                                    }
+                                }
+                                dst += 1;
+                            }
+                        }
+                        alive = dst;
+                        if alive == 0 {
+                            break;
+                        }
+                    }
+
+                    if let Some(ref b) = brent {
+                        if iter > 15 {
+                            let period = (iter - last_snap_iter) as f64;
+                            let mut any_hit = false;
+                            for l in 0..alive {
+                                let mut same = true;
+                                for si in 0..b.n_state {
+                                    if scratch[b.state_regs[si] as usize][l].to_bits()
+                                        != snap[si][l]
+                                    {
+                                        same = false;
+                                        break;
+                                    }
+                                }
+                                if same {
+                                    any_hit = true;
+                                    break;
+                                }
+                            }
+                            if any_hit {
+                                let rem = (*count - 1 - iter) as f64;
+                                let mut dst = 0usize;
+                                for l in 0..alive {
+                                    let mut same = true;
+                                    for si in 0..b.n_state {
+                                        if scratch[b.state_regs[si] as usize][l].to_bits()
+                                            != snap[si][l]
+                                        {
+                                            same = false;
+                                            break;
+                                        }
+                                    }
+                                    if same {
+                                        // Verify every counter either incremented every step of the cycle or stayed fixed
+                                        let mut uniform = true;
+                                        for (ci, &(cr, delta)) in b.counters.iter().enumerate() {
+                                            let dc = scratch[cr as usize][l] - snap_cnt[ci][l];
+                                            if dc != 0.0 && dc != period * delta {
+                                                uniform = false;
+                                                break;
+                                            }
+                                        }
+                                        if uniform {
+                                            let oi = orig_idx[l] as usize;
+                                            for r in 0..num_live {
+                                                regs[r][oi] = scratch[r][l];
+                                            }
+                                            for (ci, &(cr, delta)) in b.counters.iter().enumerate() {
+                                                let dc = scratch[cr as usize][l] - snap_cnt[ci][l];
+                                                if dc != 0.0 {
+                                                    regs[cr as usize][oi] += rem * delta;
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                    if dst != l {
+                                        orig_idx[dst] = orig_idx[l];
+                                        for r in 0..num_live {
+                                            scratch[r][dst] = scratch[r][l];
+                                        }
+                                        for si in 0..b.n_state {
+                                            snap[si][dst] = snap[si][l];
+                                        }
+                                        for ci in 0..b.counters.len() {
+                                            snap_cnt[ci][dst] = snap_cnt[ci][l];
+                                        }
+                                    }
+                                    dst += 1;
+                                }
+                                alive = dst;
+                                if alive == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        if iter == next_snap {
+                            last_snap_iter = iter;
+                            for si in 0..b.n_state {
+                                let vr = &scratch[b.state_regs[si] as usize];
+                                for l in 0..alive {
+                                    snap[si][l] = vr[l].to_bits();
+                                }
+                            }
+                            for (ci, &(cr, _)) in b.counters.iter().enumerate() {
+                                let vc = &scratch[cr as usize];
+                                for l in 0..alive {
+                                    snap_cnt[ci][l] = vc[l];
+                                }
+                            }
+                            power = power.saturating_mul(2);
+                            next_snap = iter.saturating_add(power);
+                        }
+                    }
+                }
+                for l in 0..alive {
+                    let oi = orig_idx[l] as usize;
+                    for r in 0..num_live {
+                        regs[r][oi] = scratch[r][l];
+                    }
+                }
+            }
+            FlatStmt::RepeatPlain { count, body } => {
+                for _ in 0..*count {
+                    exec_flat_stmts_64(body, ops, regs, scratch, num_live, mask);
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn flat_op_dst(op: FlatOp) -> u8 {
+    match op {
+        FlatOp::Add { dst, .. }
+        | FlatOp::Sub { dst, .. }
+        | FlatOp::Mul { dst, .. }
+        | FlatOp::Sq { dst, .. }
+        | FlatOp::Div { dst, .. }
+        | FlatOp::Exp { dst, .. }
+        | FlatOp::AtanDeg { dst, .. }
+        | FlatOp::Abs { dst, .. }
+        | FlatOp::Neg { dst, .. }
+        | FlatOp::Sqrt { dst, .. }
+        | FlatOp::SinDeg { dst, .. }
+        | FlatOp::CosDeg { dst, .. }
+        | FlatOp::Ln { dst, .. }
+        | FlatOp::Log10 { dst, .. }
+        | FlatOp::Floor { dst, .. }
+        | FlatOp::Ceil { dst, .. }
+        | FlatOp::Round { dst, .. }
+        | FlatOp::Trunc { dst, .. }
+        | FlatOp::Lt { dst, .. }
+        | FlatOp::Le { dst, .. }
+        | FlatOp::Eq { dst, .. }
+        | FlatOp::Ne { dst, .. }
+        | FlatOp::And { dst, .. }
+        | FlatOp::Or { dst, .. }
+        | FlatOp::Not { dst, .. } => dst,
     }
 }
 

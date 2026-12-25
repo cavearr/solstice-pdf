@@ -351,7 +351,7 @@ fn paint_type1(
                                 continue;
                             }
                             let g = grid[dy_i * bw + dx_i];
-                            if g[3] <= 0.5 {
+                            if g[3] <= 1e-4 {
                                 if let Some(bg) = bg_rgb {
                                     surface.composite_pixel(srow + px, bg, cov, opacity, mode, smask);
                                 }
@@ -372,7 +372,21 @@ fn paint_type1(
                                 let vals = [g[0] as f64, g[1] as f64, g[2] as f64];
                                 cs.to_rgb(&vals[..range.len().min(3)])
                             };
-                            surface.composite_pixel(srow + px, rgb, cov, opacity, mode, smask);
+                            let frac = g[3].clamp(0.0, 1.0);
+                            if frac < 0.999 {
+                                if let Some(bg) = bg_rgb {
+                                    let mix = [
+                                        rgb[0] * frac + bg[0] * (1.0 - frac),
+                                        rgb[1] * frac + bg[1] * (1.0 - frac),
+                                        rgb[2] * frac + bg[2] * (1.0 - frac),
+                                    ];
+                                    surface.composite_pixel(srow + px, mix, cov, opacity, mode, smask);
+                                } else {
+                                    surface.composite_pixel(srow + px, rgb, cov * frac, opacity, mode, smask);
+                                }
+                            } else {
+                                surface.composite_pixel(srow + px, rgb, cov, opacity, mode, smask);
+                            }
                         }
                     }
                     return Ok(());

@@ -402,7 +402,7 @@ pub fn dash_subpaths_into(
         return (false, 1.0);
     }
     let on_sum: f64 = pat.iter().step_by(2).sum();
-    if period < 0.05 {
+    if period < 0.25 {
         let duty = if line_cap == 1 || line_cap == 2 {
             // Round/projecting square caps extend each dash by `line_width_px / 2` on both ends,
             // closing gaps shorter than `line_width_px` into a solid stroke (ISO 32000 §8.4.3.3/§8.4.3.6).
