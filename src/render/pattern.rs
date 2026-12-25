@@ -313,8 +313,10 @@ pub fn paint_pattern(
 
 #[derive(Clone, Copy)]
 enum LayerPaint {
-    Solid([f32; 3]),
-    Nested(usize),
+    /// Straight RGBA `[r, g, b, a]` (supports cell-level `/ExtGState /ca` & `/CA` transparency).
+    Solid([f32; 4]),
+    /// Nested child pattern with enclosing cell opacity `alpha`.
+    Nested { child: usize, alpha: f32 },
 }
 
 #[derive(Clone)]
@@ -358,6 +360,7 @@ struct PatternLayer {
 struct RawLayer {
     geom: LayerGeom,
     paint_solid: [f32; 3],
+    paint_alpha: f32,
     paint_child_obj: Option<u32>,
 }
 
@@ -479,11 +482,11 @@ fn compute_prefiltered_cell_color(
                     .get(&cid_obj)
                     .and_then(|&cidx| resolved_means[cidx])
                     .unwrap_or([0.0, 0.0, 0.0, 0.0]);
-                let a = p[3].clamp(0.0, 1.0);
-                if a <= 1e-6 {
+                let a = (p[3].clamp(0.0, 1.0) * layer.paint_alpha).clamp(0.0, 1.0);
+                if a <= 1e-6 || p[3] <= 1e-6 {
                     continue;
                 }
-                let inv_a = 1.0 / a;
+                let inv_a = 1.0 / p[3].clamp(1e-6, 1.0);
                 (
                     [
                         (p[0] * inv_a).clamp(0.0, 1.0),
@@ -493,7 +496,7 @@ fn compute_prefiltered_cell_color(
                     a,
                 )
             }
-            None => (layer.paint_solid, 1.0),
+            None => (layer.paint_solid, layer.paint_alpha),
         };
 
         match &layer.geom {
@@ -596,63 +599,98 @@ fn compute_prefiltered_cell_color(
 }
 
 /// Evaluate a single sample point `(u, v)` in root pattern space by descending the pattern pyramid
-/// iteratively until hitting a solid fill, transparent gap, or reaching the subpixel prefiltered mip level.
-/// Returns premultiplied `[r*a, g*a, b*a, a]` and `fine = true` if traversal reached sub-4px nested cells.
+/// top-to-bottom with exact Porter-Duff Source-Over compositing through translucent layers and
+/// transparent gaps of nested sub-patterns (ISO 32000-1 §8.7.3).
+/// Returns premultiplied `[r*a, g*a, b*a, a]` and `fine = true` if traversal reached sub-4px cells.
 #[inline]
 fn eval_pattern_point(
     nodes: &[PatternNode],
     root_idx: usize,
     root_scale: f64,
-    mut u: f64,
-    mut v: f64,
+    u: f64,
+    v: f64,
 ) -> ([f32; 4], bool) {
-    let mut cur_idx = root_idx;
-    let mut scale = root_scale;
-    let mut fine = false;
+    eval_pattern_point_rec(nodes, root_idx, root_scale, u, v, 0)
+}
 
-    for _depth in 0..96 {
-        let node = &nodes[cur_idx];
-        let min_cell_px = scale * node.min_step;
-        if min_cell_px < 4.0 {
-            fine = true;
+fn eval_pattern_point_rec(
+    nodes: &[PatternNode],
+    cur_idx: usize,
+    scale: f64,
+    u: f64,
+    v: f64,
+    depth: usize,
+) -> ([f32; 4], bool) {
+    let node = &nodes[cur_idx];
+    if depth >= 96 {
+        return (node.prefiltered_rgba, true);
+    }
+    let min_cell_px = scale * node.min_step;
+    let mut fine = min_cell_px < 4.0;
+    if min_cell_px <= 0.25 {
+        return (node.prefiltered_rgba, true);
+    }
+
+    // Branchless hardware-accelerated modulo (`FRINTM`) anchored at `bbox[0], bbox[1]`
+    let tx = (u - node.bbox[0]) * node.inv_xstep;
+    let ty = (v - node.bbox[1]) * node.inv_ystep;
+    let lx = node.bbox[0] + (tx - tx.floor()) * node.xstep;
+    let ly = node.bbox[1] + (ty - ty.floor()) * node.ystep;
+
+    if lx > node.bbox[2] || ly > node.bbox[3] {
+        return ([0.0, 0.0, 0.0, 0.0], fine);
+    }
+
+    let mut out = [0.0f32; 4];
+    for layer in &node.layers_top_first {
+        if !layer.geom.contains(lx, ly) {
+            continue;
         }
-        if min_cell_px <= 0.25 {
-            return (node.prefiltered_rgba, true);
-        }
-
-        // Branchless hardware-accelerated modulo (`FRINTM`) anchored at `bbox[0], bbox[1]`
-        let tx = (u - node.bbox[0]) * node.inv_xstep;
-        let ty = (v - node.bbox[1]) * node.inv_ystep;
-        let lx = node.bbox[0] + (tx - tx.floor()) * node.xstep;
-        let ly = node.bbox[1] + (ty - ty.floor()) * node.ystep;
-
-        if lx > node.bbox[2] || ly > node.bbox[3] {
-            return ([0.0, 0.0, 0.0, 0.0], fine);
-        }
-
-        let mut hit_paint = None;
-        for layer in &node.layers_top_first {
-            if layer.geom.contains(lx, ly) {
-                hit_paint = Some(layer.paint);
-                break;
+        let src = match layer.paint {
+            LayerPaint::Solid(rgba) => {
+                let a = rgba[3];
+                if a >= 0.9995 && out[3] <= 1e-6 {
+                    return ([rgba[0], rgba[1], rgba[2], 1.0], fine);
+                }
+                [rgba[0] * a, rgba[1] * a, rgba[2] * a, a]
             }
-        }
-
-        match hit_paint {
-            Some(LayerPaint::Solid(rgb)) => return ([rgb[0], rgb[1], rgb[2], 1.0], fine),
-            Some(LayerPaint::Nested(child_idx)) => {
-                let child = &nodes[child_idx];
-                let (cu, cv) = child.inv_matrix.transform(lx, ly);
-                u = cu;
-                v = cv;
-                scale *= child.matrix_scale;
-                cur_idx = child_idx;
+            LayerPaint::Nested { child, alpha } => {
+                let ch = &nodes[child];
+                let (cu, cv) = ch.inv_matrix.transform(lx, ly);
+                let (cp, cf) = eval_pattern_point_rec(
+                    nodes,
+                    child,
+                    scale * ch.matrix_scale,
+                    cu,
+                    cv,
+                    depth + 1,
+                );
+                if cf {
+                    fine = true;
+                }
+                if alpha >= 0.9995 {
+                    cp
+                } else {
+                    [cp[0] * alpha, cp[1] * alpha, cp[2] * alpha, cp[3] * alpha]
+                }
             }
-            None => return ([0.0, 0.0, 0.0, 0.0], fine),
+        };
+        if src[3] <= 1e-6 {
+            continue;
+        }
+        // Top-to-bottom under-compositing: `out = out + (1 - out.a) * src` (premultiplied)
+        let rem = 1.0 - out[3];
+        out[0] += rem * src[0];
+        out[1] += rem * src[1];
+        out[2] += rem * src[2];
+        out[3] += rem * src[3];
+        if out[3] >= 0.9995 {
+            out[3] = 1.0;
+            break;
         }
     }
 
-    (nodes[cur_idx].prefiltered_rgba, true)
+    (out, fine)
 }
 
 fn render_pattern_pyramid(
@@ -700,8 +738,16 @@ fn render_pattern_pyramid(
             .map(|rl| PatternLayer {
                 geom: rl.geom,
                 paint: match rl.paint_child_obj {
-                    Some(cid) => LayerPaint::Nested(obj_to_idx[&cid]),
-                    None => LayerPaint::Solid(rl.paint_solid),
+                    Some(cid) => LayerPaint::Nested {
+                        child: obj_to_idx[&cid],
+                        alpha: rl.paint_alpha,
+                    },
+                    None => LayerPaint::Solid([
+                        rl.paint_solid[0],
+                        rl.paint_solid[1],
+                        rl.paint_solid[2],
+                        rl.paint_alpha,
+                    ]),
                 },
             })
             .collect();
@@ -770,14 +816,20 @@ fn render_pattern_pyramid(
                 }
             }
             match hit {
-                Some((_, LayerPaint::Nested(cid))) => match common_child {
-                    None => common_child = Some(cid),
-                    Some(prev) if prev == cid => {}
-                    _ => {
-                        all_same_nested = false;
-                        break;
+                Some((li, LayerPaint::Nested { child: cid, alpha }))
+                    if alpha >= 0.999
+                        && (li + 1 == node.layers_top_first.len()
+                            || nodes[cid].prefiltered_rgba[3] >= 0.999) =>
+                {
+                    match common_child {
+                        None => common_child = Some(cid),
+                        Some(prev) if prev == cid => {}
+                        _ => {
+                            all_same_nested = false;
+                            break;
+                        }
                     }
-                },
+                }
                 _ => {
                     all_same_nested = false;
                     break;
@@ -819,7 +871,7 @@ fn render_pattern_pyramid(
 
         let mut blocked_by_upper = false;
         for layer in &node.layers_top_first {
-            if matches!(layer.paint, LayerPaint::Nested(id) if id == cid) {
+            if matches!(layer.paint, LayerPaint::Nested { child: id, .. } if id == cid) {
                 break;
             }
             match &layer.geom {
@@ -1185,6 +1237,8 @@ fn parse_pattern_cell(
         stroke_cs: ColorSpace,
         fill_rgb: [f32; 3],
         stroke_rgb: [f32; 3],
+        fill_alpha: f32,
+        stroke_alpha: f32,
         fill_pat: Option<u32>,
         stroke_pat: Option<u32>,
         line_width: f64,
@@ -1199,6 +1253,8 @@ fn parse_pattern_cell(
         stroke_cs: ColorSpace::DeviceGray,
         fill_rgb: [0.0; 3],
         stroke_rgb: [0.0; 3],
+        fill_alpha: 1.0,
+        stroke_alpha: 1.0,
         fill_pat: None,
         stroke_pat: None,
         line_width: 1.0,
@@ -1228,6 +1284,7 @@ fn parse_pattern_cell(
                 layers.push(RawLayer {
                     geom: LayerGeom::Rect(r),
                     paint_solid: st.fill_rgb,
+                    paint_alpha: st.fill_alpha,
                     paint_child_obj: st.fill_pat,
                 });
                 return;
@@ -1241,6 +1298,7 @@ fn parse_pattern_cell(
                     rule,
                 },
                 paint_solid: st.fill_rgb,
+                paint_alpha: st.fill_alpha,
                 paint_child_obj: st.fill_pat,
             });
         }
@@ -1264,6 +1322,7 @@ fn parse_pattern_cell(
                     rule: FillRule::NonZero,
                 },
                 paint_solid: st.stroke_rgb,
+                paint_alpha: st.stroke_alpha,
                 paint_child_obj: st.stroke_pat,
             });
         }
@@ -1373,15 +1432,80 @@ fn parse_pattern_cell(
                     }
                     b"cs" if !args.is_empty() => {
                         if let Ok(cs) = ColorSpace::from_obj(doc, &args[0], Some(pat_res)) {
+                            let init = cs.initial_color();
+                            if !init.is_empty() {
+                                st.fill_rgb = cs.to_rgb(&init);
+                            }
                             st.fill_cs = cs;
+                            st.fill_pat = None;
                         }
                     }
                     b"CS" if !args.is_empty() => {
                         if let Ok(cs) = ColorSpace::from_obj(doc, &args[0], Some(pat_res)) {
+                            let init = cs.initial_color();
+                            if !init.is_empty() {
+                                st.stroke_rgb = cs.to_rgb(&init);
+                            }
                             st.stroke_cs = cs;
+                            st.stroke_pat = None;
                         }
                     }
-                    b"ri" | b"gs" | b"i" | b"BMC" | b"BDC" | b"EMC" | b"MP" | b"DP" => {}
+                    b"gs" if !args.is_empty() => {
+                        if let Some(gs_name) = args[0].as_name() {
+                            if let Some(gs_dict) = pat_res
+                                .dict_get(b"ExtGState")
+                                .and_then(|o| doc.resolve(o).ok())
+                                .and_then(|d| d.dict_get(gs_name).cloned())
+                                .and_then(|o| doc.resolve(&o).ok())
+                            {
+                                if let Some(ca) = gs_dict.dict_get(b"ca").and_then(|o| o.as_f64()) {
+                                    st.fill_alpha = (ca as f32).clamp(0.0, 1.0);
+                                }
+                                if let Some(ca) = gs_dict.dict_get(b"CA").and_then(|o| o.as_f64()) {
+                                    st.stroke_alpha = (ca as f32).clamp(0.0, 1.0);
+                                }
+                                if let Some(lw) = gs_dict.dict_get(b"LW").and_then(|o| o.as_f64()) {
+                                    st.line_width = lw.max(0.0);
+                                }
+                                if let Some(lc) = gs_dict.dict_get(b"LC").and_then(|o| o.as_i64()) {
+                                    st.line_cap = lc.clamp(0, 2) as u8;
+                                }
+                                if let Some(lj) = gs_dict.dict_get(b"LJ").and_then(|o| o.as_i64()) {
+                                    st.line_join = lj.clamp(0, 2) as u8;
+                                }
+                                if let Some(ml) = gs_dict.dict_get(b"ML").and_then(|o| o.as_f64()) {
+                                    st.miter_limit = ml.max(1.0);
+                                }
+                                if let Some(bm_obj) = gs_dict.dict_get(b"BM") {
+                                    if let Ok(bm_res) = doc.resolve(bm_obj) {
+                                        let m = match &bm_res {
+                                            PdfObj::Name(n) => BlendMode::from_name(n),
+                                            PdfObj::Array(a) => a
+                                                .iter()
+                                                .filter_map(|it| doc.resolve(it).ok())
+                                                .filter_map(|it| {
+                                                    it.as_name().and_then(BlendMode::from_name_opt)
+                                                })
+                                                .next()
+                                                .unwrap_or(BlendMode::Normal),
+                                            _ => BlendMode::Normal,
+                                        };
+                                        if m != BlendMode::Normal {
+                                            return None;
+                                        }
+                                    }
+                                }
+                                if let Some(sm_raw) = gs_dict.dict_get(b"SMask") {
+                                    if let Ok(sm_obj) = doc.resolve(sm_raw) {
+                                        if sm_obj.as_name() != Some(b"None") && !sm_obj.is_null() {
+                                            return None;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    b"ri" | b"i" | b"BMC" | b"BDC" | b"EMC" | b"MP" | b"DP" => {}
                     b"sc" | b"scn" => {
                         if let Some(name) = args.last().and_then(|o| o.as_name()) {
                             let cid = *sub_pats.get(name)?;

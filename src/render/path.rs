@@ -933,6 +933,24 @@ pub fn stroke_to_polygons(
                 let t1 = tangents[next_s];
                 let cross = t0.0 * t1.1 - t0.1 * t1.0;
                 if cross.abs() < 1e-12 {
+                    // 180° reversal (e.g. 2-point closed subpath `a m b l h`) with round join (`1 j`):
+                    // emit a CCW semicircle from `-n0` through `+t0` to `+n0` (area > 0, matching quads!).
+                    let dot = t0.0 * t1.0 + t0.1 * t1.1;
+                    if dot < -0.5 && line_join == 1 {
+                        let steps =
+                            ((hw * 0.8).ceil() as usize).clamp(if hw < 0.5 { 3 } else { 6 }, 24);
+                        let a0 = (-n0.1).atan2(-n0.0);
+                        let mut jp = Vec::with_capacity(steps + 2);
+                        jp.push(p);
+                        for k in 0..=steps {
+                            let a = a0 + std::f64::consts::PI * (k as f64 / steps as f64);
+                            jp.push((p.0 + a.cos() * hw, p.1 + a.sin() * hw));
+                        }
+                        polys.push(Subpath {
+                            pts: jp,
+                            closed: true,
+                        });
+                    }
                     continue;
                 }
                 // Orient join fan CCW (positive signed area, matching segment quads!) from `u0` to `u1`.
@@ -1008,6 +1026,9 @@ pub fn stroke_to_polygons(
                 line_cap,
             );
 
+            // Reverse from CW (-1) to CCW (+1) so open polylines, closed quads, closed joins,
+            // and round-cap disks all share positive winding and union cleanly under NonZero!
+            poly.reverse();
             polys.push(Subpath {
                 pts: poly,
                 closed: true,

@@ -101,10 +101,13 @@ impl ClipMask {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TextState {
     pub font_name: Vec<u8>,
     pub font_size: f64,
+    /// Resolved font object from the scope where `Tf` (or ExtGState `/Font`) was executed,
+    /// enabling Form XObjects with empty `/Resources` to inherit the caller's font (ISO 32000 §8.10).
+    pub resolved_font: Option<Arc<crate::font::PdfFont>>,
     pub char_space: f64,
     pub word_space: f64,
     pub h_scale: f64,
@@ -120,6 +123,7 @@ impl Default for TextState {
         Self {
             font_name: Vec::new(),
             font_size: 12.0,
+            resolved_font: None,
             char_space: 0.0,
             word_space: 0.0,
             h_scale: 100.0,

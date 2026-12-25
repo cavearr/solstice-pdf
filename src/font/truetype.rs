@@ -21,9 +21,11 @@ pub struct TrueTypeFont {
     glyf_off: usize,
     glyf_len: usize,
     hmtx_off: usize,
-    /// Unicode codepoint -> GID (from cmap 3,1 / 3,10 / 0,3 / 0,4 / 1,0).
+    /// Unicode codepoint -> GID (from cmap 3,1 / 3,10 / 0,3 / 0,4 / 3,0).
     unicode_cmap: HashMap<u32, u16>,
-    /// Single-byte MacRoman / platform 1,0 cmap if present.
+    /// True only when a genuine Unicode cmap (platform 3,1 / 3,10 / 0,*) exists (not symbol 3,0).
+    has_real_unicode_cmap: bool,
+    /// Single-byte MacRoman / platform 1,0 (and symbol 3,0) cmap if present.
     mac_cmap: HashMap<u8, u16>,
     /// Glyph name -> GID from `post` Format 2.0 table (used when TrueType omits `cmap`).
     post_names: HashMap<String, u16>,
@@ -141,10 +143,12 @@ impl TrueTypeFont {
 
         let mut unicode_cmap = HashMap::new();
         let mut mac_cmap = HashMap::new();
+        let mut has_real_unicode_cmap = false;
         if let Some(&(cmap_off, cmap_len)) = tables.get(b"cmap") {
             let end = cmap_off.saturating_add(cmap_len).min(data.len());
             if cmap_off < end {
-                parse_cmap(&data[cmap_off..end], &mut unicode_cmap, &mut mac_cmap);
+                has_real_unicode_cmap =
+                    parse_cmap(&data[cmap_off..end], &mut unicode_cmap, &mut mac_cmap);
             }
         }
 
@@ -167,6 +171,7 @@ impl TrueTypeFont {
             glyf_len,
             hmtx_off,
             unicode_cmap,
+            has_real_unicode_cmap,
             mac_cmap,
             post_names,
             cff_range,
@@ -182,7 +187,7 @@ impl TrueTypeFont {
     }
 
     pub fn has_unicode_cmap(&self) -> bool {
-        !self.unicode_cmap.is_empty()
+        self.has_real_unicode_cmap && !self.unicode_cmap.is_empty()
     }
 
     pub fn gid_for_mac(&self, code: u8) -> Option<u16> {
@@ -568,9 +573,9 @@ fn read_face_style(data: &[u8], sfnt_off: usize) -> Option<(String, bool, bool)>
     Some((ps_name, is_bold, is_italic))
 }
 
-fn parse_cmap(cmap: &[u8], unicode: &mut HashMap<u32, u16>, mac: &mut HashMap<u8, u16>) {
+fn parse_cmap(cmap: &[u8], unicode: &mut HashMap<u32, u16>, mac: &mut HashMap<u8, u16>) -> bool {
     if cmap.len() < 4 {
-        return;
+        return false;
     }
     let nsub = read_u16(cmap, 2) as usize;
     let mut best_uni: Option<(u8, usize)> = None;
@@ -636,6 +641,7 @@ fn parse_cmap(cmap: &[u8], unicode: &mut HashMap<u32, u16>, mac: &mut HashMap<u8
             }
         }
     }
+    best_uni.is_some()
 }
 
 fn parse_cmap_subtable(sub: &[u8], out: &mut HashMap<u32, u16>) {

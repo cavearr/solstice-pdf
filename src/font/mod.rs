@@ -462,51 +462,75 @@ impl PdfFont {
             };
             let (path, adv) = match &self.program {
                 FontProgram::TrueType(tt) => {
-                    let cp = gname
-                        .and_then(glyph_name_to_unicode)
-                        .or_else(|| {
-                            self.to_unicode.as_ref().and_then(|tu| tu.map_code(code as u32))
-                        })
-                        .unwrap_or(code as u32);
-                    let gid = if !tt.has_unicode_cmap() {
-                        gname
-                            .and_then(|n| tt.gid_for_name(n))
-                            .or_else(|| gname.and_then(|n| parse_gid_glyph_name(n, tt.num_glyphs)))
-                            .or_else(|| tt.gid_for_mac(code))
+                    if self.is_system_fallback && gname == Some(".notdef") {
+                        // Standard-14 / non-embedded Type1 fallback: `.notdef` has an empty outline
+                        // (no TrueType tofu box), preserving space advance for code 32 (ISO 32000 §9.6.6).
+                        let adv = pdf_w
                             .or_else(|| {
-                                if (code as usize) < tt.num_glyphs {
-                                    Some(code as u16)
+                                if code == 32 {
+                                    tt.gid_for_unicode(0x20)
+                                        .and_then(|g| tt.advance_width_1000(g))
                                 } else {
-                                    None
+                                    tt.advance_width_1000(0)
                                 }
                             })
-                            .unwrap_or(0)
+                            .unwrap_or(250.0);
+                        (Path::new(), adv)
                     } else {
-                        gname
-                            .and_then(|n| tt.gid_for_name(n))
-                            .or_else(|| {
-                                gname.and_then(|n| {
-                                    if glyph_name_to_unicode(n).is_none() {
-                                        parse_gid_glyph_name(n, tt.num_glyphs)
+                        let agl_cp = gname.and_then(glyph_name_to_unicode);
+                        let gid = if !tt.has_unicode_cmap() {
+                            gname
+                                .and_then(|n| tt.gid_for_name(n))
+                                .or_else(|| tt.gid_for_mac(code))
+                                .or_else(|| gname.and_then(|n| parse_gid_glyph_name(n, tt.num_glyphs)))
+                                .or_else(|| {
+                                    if (code as usize) < tt.num_glyphs {
+                                        Some(code as u16)
                                     } else {
                                         None
                                     }
                                 })
-                            })
-                            .or_else(|| tt.gid_for_unicode(cp))
-                            .or_else(|| tt.gid_for_mac(code))
-                            .or_else(|| {
-                                if (code as usize) < tt.num_glyphs {
-                                    Some(code as u16)
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(0)
-                    };
-                    let path = tt.glyph_outline_1000(gid);
-                    let adv = pdf_w.or_else(|| tt.advance_width_1000(gid)).unwrap_or(500.0);
-                    (path, adv)
+                                .unwrap_or(0)
+                        } else {
+                            // ISO 32000-1 §9.6.6.4: for non-symbolic TrueType fonts with a (3,1) Unicode cmap,
+                            // AGL glyph name -> Unicode cmap takes strict priority over the `post` table!
+                            agl_cp
+                                .and_then(|u| tt.gid_for_unicode(u))
+                                .or_else(|| gname.and_then(|n| tt.gid_for_name(n)))
+                                .or_else(|| {
+                                    gname.and_then(|n| {
+                                        if agl_cp.is_none() {
+                                            parse_gid_glyph_name(n, tt.num_glyphs)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                })
+                                .or_else(|| {
+                                    if agl_cp.is_none() && (gname.is_some() || self.is_system_fallback) {
+                                        self.to_unicode
+                                            .as_ref()
+                                            .and_then(|tu| tu.map_code(code as u32))
+                                            .and_then(|u| tt.gid_for_unicode(u))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .or_else(|| tt.gid_for_unicode(code as u32))
+                                .or_else(|| tt.gid_for_mac(code))
+                                .or_else(|| {
+                                    if (code as usize) < tt.num_glyphs {
+                                        Some(code as u16)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0)
+                        };
+                        let path = tt.glyph_outline_1000(gid);
+                        let adv = pdf_w.or_else(|| tt.advance_width_1000(gid)).unwrap_or(500.0);
+                        (path, adv)
+                    }
                 }
                 FontProgram::Cff(cff) => {
                     let gid = if !self.has_pdf_encoding {
@@ -660,58 +684,83 @@ impl PdfFont {
                     });
                 }
                 FontProgram::TrueType(tt) => {
-                    let cp = gname
-                        .and_then(glyph_name_to_unicode)
-                        .or_else(|| {
-                            self.to_unicode.as_ref().and_then(|tu| tu.map_code(code as u32))
-                        })
-                        .unwrap_or(code as u32);
-                    let gid = if !tt.has_unicode_cmap() {
-                        gname
-                            .and_then(|n| tt.gid_for_name(n))
-                            .or_else(|| gname.and_then(|n| parse_gid_glyph_name(n, tt.num_glyphs)))
-                            .or_else(|| tt.gid_for_mac(code))
+                    if self.is_system_fallback && gname == Some(".notdef") {
+                        let adv = pdf_w
                             .or_else(|| {
-                                if (code as usize) < tt.num_glyphs {
-                                    Some(code as u16)
+                                if code == 32 {
+                                    tt.gid_for_unicode(0x20)
+                                        .and_then(|g| tt.advance_width_1000(g))
                                 } else {
-                                    None
+                                    tt.advance_width_1000(0)
                                 }
                             })
-                            .unwrap_or(0)
+                            .unwrap_or(250.0);
+                        out.push(GlyphRender {
+                            path: Some(Path::new()),
+                            type3_stream: None,
+                            advance: (adv, 0.0),
+                            origin_offset: (0.0, 0.0),
+                        });
                     } else {
-                        gname
-                            .and_then(|n| tt.gid_for_name(n))
-                            .or_else(|| {
-                                gname.and_then(|n| {
-                                    if glyph_name_to_unicode(n).is_none() {
-                                        parse_gid_glyph_name(n, tt.num_glyphs)
+                        let agl_cp = gname.and_then(glyph_name_to_unicode);
+                        let gid = if !tt.has_unicode_cmap() {
+                            gname
+                                .and_then(|n| tt.gid_for_name(n))
+                                .or_else(|| tt.gid_for_mac(code))
+                                .or_else(|| gname.and_then(|n| parse_gid_glyph_name(n, tt.num_glyphs)))
+                                .or_else(|| {
+                                    if (code as usize) < tt.num_glyphs {
+                                        Some(code as u16)
                                     } else {
                                         None
                                     }
                                 })
-                            })
-                            .or_else(|| tt.gid_for_unicode(cp))
-                            .or_else(|| tt.gid_for_mac(code))
-                            .or_else(|| {
-                                if (code as usize) < tt.num_glyphs {
-                                    Some(code as u16)
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(0)
-                    };
-                    let path = tt.glyph_outline_1000(gid);
-                    let adv = pdf_w
-                        .or_else(|| tt.advance_width_1000(gid))
-                        .unwrap_or(500.0);
-                    out.push(GlyphRender {
-                        path: Some(path),
-                        type3_stream: None,
-                        advance: (adv, 0.0),
-                        origin_offset: (0.0, 0.0),
-                    });
+                                .unwrap_or(0)
+                        } else {
+                            agl_cp
+                                .and_then(|u| tt.gid_for_unicode(u))
+                                .or_else(|| gname.and_then(|n| tt.gid_for_name(n)))
+                                .or_else(|| {
+                                    gname.and_then(|n| {
+                                        if agl_cp.is_none() {
+                                            parse_gid_glyph_name(n, tt.num_glyphs)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                })
+                                .or_else(|| {
+                                    if agl_cp.is_none() && (gname.is_some() || self.is_system_fallback) {
+                                        self.to_unicode
+                                            .as_ref()
+                                            .and_then(|tu| tu.map_code(code as u32))
+                                            .and_then(|u| tt.gid_for_unicode(u))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .or_else(|| tt.gid_for_unicode(code as u32))
+                                .or_else(|| tt.gid_for_mac(code))
+                                .or_else(|| {
+                                    if (code as usize) < tt.num_glyphs {
+                                        Some(code as u16)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0)
+                        };
+                        let path = tt.glyph_outline_1000(gid);
+                        let adv = pdf_w
+                            .or_else(|| tt.advance_width_1000(gid))
+                            .unwrap_or(500.0);
+                        out.push(GlyphRender {
+                            path: Some(path),
+                            type3_stream: None,
+                            advance: (adv, 0.0),
+                            origin_offset: (0.0, 0.0),
+                        });
+                    }
                 }
                 FontProgram::Cff(cff) => {
                     let gid = if !self.has_pdf_encoding {

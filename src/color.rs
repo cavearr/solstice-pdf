@@ -54,6 +54,26 @@ impl ColorSpace {
         }
     }
 
+    /// ISO 32000-1 §8.6.3 Table 74: initial color value set when `cs`/`CS` selects this color space.
+    pub fn initial_color(&self) -> Vec<f64> {
+        match self {
+            ColorSpace::DeviceGray | ColorSpace::CalGray { .. } | ColorSpace::Indexed { .. } => {
+                vec![0.0]
+            }
+            ColorSpace::DeviceRGB | ColorSpace::CalRGB { .. } => vec![0.0, 0.0, 0.0],
+            ColorSpace::Lab { range, .. } => vec![
+                0.0,
+                0.0f64.clamp(range[0], range[1]),
+                0.0f64.clamp(range[2], range[3]),
+            ],
+            ColorSpace::DeviceCMYK => vec![0.0, 0.0, 0.0, 1.0],
+            ColorSpace::Separation { .. } => vec![1.0],
+            ColorSpace::DeviceN { n, .. } => vec![1.0; *n],
+            ColorSpace::Pattern(Some(base)) => base.initial_color(),
+            ColorSpace::Pattern(None) => Vec::new(),
+        }
+    }
+
     pub fn from_obj(doc: &Document, obj: &PdfObj, resources: Option<&PdfObj>) -> Result<Self> {
         let mut visiting = Vec::new();
         Self::from_obj_depth(doc, obj, resources, 0, &mut visiting)

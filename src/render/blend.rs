@@ -25,26 +25,32 @@ pub enum BlendMode {
 }
 
 impl BlendMode {
-    pub fn from_name(name: &[u8]) -> Self {
+    /// Resolve a standard PDF blend mode name (ISO 32000-1 §11.3.5 Table 136).
+    /// Returns `None` for unrecognized names so `/BM` arrays can scan for the first supported mode.
+    pub fn from_name_opt(name: &[u8]) -> Option<Self> {
         match name {
-            b"Normal" | b"Compatible" => BlendMode::Normal,
-            b"Multiply" => BlendMode::Multiply,
-            b"Screen" => BlendMode::Screen,
-            b"Overlay" => BlendMode::Overlay,
-            b"Darken" => BlendMode::Darken,
-            b"Lighten" => BlendMode::Lighten,
-            b"ColorDodge" => BlendMode::ColorDodge,
-            b"ColorBurn" => BlendMode::ColorBurn,
-            b"HardLight" => BlendMode::HardLight,
-            b"SoftLight" => BlendMode::SoftLight,
-            b"Difference" => BlendMode::Difference,
-            b"Exclusion" => BlendMode::Exclusion,
-            b"Hue" => BlendMode::Hue,
-            b"Saturation" => BlendMode::Saturation,
-            b"Color" => BlendMode::Color,
-            b"Luminosity" => BlendMode::Luminosity,
-            _ => BlendMode::Normal,
+            b"Normal" | b"Compatible" => Some(BlendMode::Normal),
+            b"Multiply" => Some(BlendMode::Multiply),
+            b"Screen" => Some(BlendMode::Screen),
+            b"Overlay" => Some(BlendMode::Overlay),
+            b"Darken" => Some(BlendMode::Darken),
+            b"Lighten" => Some(BlendMode::Lighten),
+            b"ColorDodge" => Some(BlendMode::ColorDodge),
+            b"ColorBurn" => Some(BlendMode::ColorBurn),
+            b"HardLight" => Some(BlendMode::HardLight),
+            b"SoftLight" => Some(BlendMode::SoftLight),
+            b"Difference" => Some(BlendMode::Difference),
+            b"Exclusion" => Some(BlendMode::Exclusion),
+            b"Hue" => Some(BlendMode::Hue),
+            b"Saturation" => Some(BlendMode::Saturation),
+            b"Color" => Some(BlendMode::Color),
+            b"Luminosity" => Some(BlendMode::Luminosity),
+            _ => None,
         }
+    }
+
+    pub fn from_name(name: &[u8]) -> Self {
+        Self::from_name_opt(name).unwrap_or(BlendMode::Normal)
     }
 }
 

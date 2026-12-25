@@ -105,7 +105,7 @@ impl PdfFunction {
 
     pub fn from_obj(doc: &Document, obj: &PdfObj) -> Result<Self> {
         let mut visiting = Vec::new();
-        let mut budget = 1024usize;
+        let mut budget = 8192usize;
         Self::from_obj_depth(doc, obj, 0, &mut visiting, &mut budget)
     }
 
