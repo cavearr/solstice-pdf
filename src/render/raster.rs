@@ -1085,11 +1085,11 @@ pub fn flush_clip_pending_fill(
 
     let (x0, y0, x1, y1) = match (has_clip_pending, has_ring) {
         (true, true) => {
-            let cb = clip.unwrap().bbox;
+            let cb = clip.map_or([0, 0, 0, 0], |c| c.bbox);
             (cb[0].min(rb[0]), cb[1].min(rb[1]), cb[2].max(rb[2]), cb[3].max(rb[3]))
         }
         (true, false) => {
-            let cb = clip.unwrap().bbox;
+            let cb = clip.map_or([0, 0, 0, 0], |c| c.bbox);
             (cb[0], cb[1], cb[2], cb[3])
         }
         (false, true) => (rb[0], rb[1], rb[2], rb[3]),
@@ -2385,7 +2385,7 @@ pub fn stroke_path_ops_parallel_analytical(
             while p < ops.len() && !matches!(ops[p], PathOp::MoveTo(_, _)) {
                 p += 1;
             }
-            if p < ops.len() && p > *splits.last().unwrap() {
+            if p < ops.len() && p > splits.last().copied().unwrap_or(0) {
                 splits.push(p);
             }
         }

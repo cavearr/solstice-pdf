@@ -660,11 +660,12 @@ pub fn stroke_subpaths_into_edges<F>(
         }
         if sp.closed && pts.len() > 1 {
             let first = pts[0];
-            let last = *pts.last().unwrap();
-            let dx = first.0 - last.0;
-            let dy = first.1 - last.1;
-            if dx * dx + dy * dy <= 1e-18 {
-                pts.pop();
+            if let Some(&last) = pts.last() {
+                let dx = first.0 - last.0;
+                let dy = first.1 - last.1;
+                if dx * dx + dy * dy <= 1e-18 {
+                    pts.pop();
+                }
             }
         }
 
@@ -872,9 +873,10 @@ pub fn stroke_to_polygons(
         }
         if sp.closed && pts.len() > 1 {
             let first = pts[0];
-            let last = *pts.last().unwrap();
-            if (first.0 - last.0).hypot(first.1 - last.1) <= 1e-9 {
-                pts.pop();
+            if let Some(&last) = pts.last() {
+                if (first.0 - last.0).hypot(first.1 - last.1) <= 1e-9 {
+                    pts.pop();
+                }
             }
         }
 

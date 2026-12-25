@@ -784,7 +784,9 @@ impl Document {
                 cur_loaded = Some(self.get_object(cur_num)?);
             }
 
-            let cur_obj = cur_loaded.take().unwrap();
+            let Some(cur_obj) = cur_loaded.take() else {
+                return Err(PdfError::Syntax("missing page tree node".into()));
+            };
             if let Some(mb) = self.read_box(&cur_obj, b"MediaBox") {
                 inherited_media = Some(mb);
             }
@@ -1188,7 +1190,7 @@ impl Document {
                     return Ok(Vec::new());
                 }
                 if parts.len() == 1 {
-                    return Ok(parts.pop().unwrap());
+                    return Ok(parts.pop().unwrap_or_default());
                 }
                 // Single pre-sized parallel copy instead of repeated doubling reallocs on 541 MB (`abismo`!)
                 let mut out = Vec::with_capacity(total_len);

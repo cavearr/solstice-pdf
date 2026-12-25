@@ -199,6 +199,103 @@ struct Component {
 }
 
 pub fn decode_jpeg(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
+    let (_, _, _, out) = decode_jpeg_inner(input, 0, max_out)?;
+    Ok(out)
+}
+
+/// Exact mathematically box-averaged JPEG decoder at `1/(1 << scale_shift)` resolution
+/// (`scale_shift = 1` -> exact 2×2 box-average via 4×4 IDCT; `scale_shift = 2` -> exact 4×4 box-average via 2×2 IDCT).
+/// Works identically for baseline SOF0 and progressive SOF2 JPEGs (Gray, RGB, YCbCr, CMYK, YCCK, DeviceN).
+pub fn decode_jpeg_scaled(
+    input: &[u8],
+    scale_shift: usize,
+    max_out: usize,
+) -> Result<(usize, usize, usize, Vec<u8>)> {
+    decode_jpeg_inner(input, scale_shift.min(2), max_out)
+}
+
+/// Exact 2×2 box-average of an 8×8 IDCT via exact trigonometric 4-point IDCT:
+/// `0.5 * (f(2k) + f(2k+1)) = 0.5 * (inv_sqrt2 * F[0] + sum_{u=1..3} G[u] * cos((2k+1)*u*pi/8))`
+/// where `G[u] = F[u]*cos(u*pi/16) - F[8-u]*cos((8-u)*pi/16)`.
+#[inline]
+fn idct_box_4x4(block: &[i32; 64]) -> [u8; 16] {
+    const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    const C16: [f32; 8] = [
+        1.0,
+        0.98078528, // cos(1*pi/16)
+        0.92387953, // cos(2*pi/16)
+        0.83146961, // cos(3*pi/16)
+        0.70710678, // cos(4*pi/16)
+        0.55557023, // cos(5*pi/16)
+        0.38268343, // cos(6*pi/16)
+        0.19509032, // cos(7*pi/16)
+    ];
+    // cos((2k+1)*u*pi/8) for k=0..3, u=1..3
+    const M4: [[f32; 3]; 4] = [
+        [0.92387953, 0.70710678, 0.38268343],
+        [0.38268343, -0.70710678, -0.92387953],
+        [-0.38268343, -0.70710678, 0.92387953],
+        [-0.92387953, 0.70710678, -0.38268343],
+    ];
+    let mut tmp = [0.0f32; 32]; // 8 rows × 4 cols
+    for r in 0..8 {
+        let base = r * 8;
+        let g0 = INV_SQRT2 * block[base] as f32;
+        let g1 = block[base + 1] as f32 * C16[1] - block[base + 7] as f32 * C16[7];
+        let g2 = block[base + 2] as f32 * C16[2] - block[base + 6] as f32 * C16[6];
+        let g3 = block[base + 3] as f32 * C16[3] - block[base + 5] as f32 * C16[5];
+        for k in 0..4 {
+            tmp[r * 4 + k] = 0.5 * (g0 + g1 * M4[k][0] + g2 * M4[k][1] + g3 * M4[k][2]);
+        }
+    }
+    let mut out = [0u8; 16];
+    for c in 0..4 {
+        let g0 = INV_SQRT2 * tmp[c];
+        let g1 = tmp[4 + c] * C16[1] - tmp[28 + c] * C16[7];
+        let g2 = tmp[8 + c] * C16[2] - tmp[24 + c] * C16[6];
+        let g3 = tmp[12 + c] * C16[3] - tmp[20 + c] * C16[5];
+        for k in 0..4 {
+            let v = 0.5 * (g0 + g1 * M4[k][0] + g2 * M4[k][1] + g3 * M4[k][2]) + 128.0;
+            out[k * 4 + c] = v.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
+/// Exact 4×4 box-average of an 8×8 IDCT into 2×2 output pixels (even AC terms vanish identically!).
+#[inline]
+fn idct_box_2x2(block: &[i32; 64]) -> [u8; 4] {
+    const DC_S: f32 = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+    const W1: f32 = 0.32036443;
+    const W3: f32 = -0.11249703;
+    const W5: f32 = 0.07516811;
+    const W7: f32 = -0.06372445;
+    let mut tmp = [0.0f32; 16]; // 8 rows × 2 cols
+    for r in 0..8 {
+        let base = r * 8;
+        let dc = DC_S * block[base] as f32;
+        let diff = W1 * block[base + 1] as f32
+            + W3 * block[base + 3] as f32
+            + W5 * block[base + 5] as f32
+            + W7 * block[base + 7] as f32;
+        tmp[r * 2] = dc + diff;
+        tmp[r * 2 + 1] = dc - diff;
+    }
+    let mut out = [0u8; 4];
+    for c in 0..2 {
+        let dc = DC_S * tmp[c];
+        let diff = W1 * tmp[2 + c] + W3 * tmp[6 + c] + W5 * tmp[10 + c] + W7 * tmp[14 + c];
+        out[c] = (dc + diff + 128.0).round().clamp(0.0, 255.0) as u8;
+        out[2 + c] = (dc - diff + 128.0).round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+fn decode_jpeg_inner(
+    input: &[u8],
+    scale_shift: usize,
+    max_out: usize,
+) -> Result<(usize, usize, usize, Vec<u8>)> {
     if input.len() < 4 {
         return Err(PdfError::Syntax("jpeg: too short".into()));
     }
@@ -579,19 +676,22 @@ pub fn decode_jpeg(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
         return Err(PdfError::Syntax("jpeg: no image data".into()));
     }
 
-    // Dequantize + IDCT every 8×8 block (parallelized across CPU cores for large JPEGs!)
+    // Dequantize + IDCT every 8×8 block (supports exact 1/1×, 1/2×, 1/4× box-IDCT, parallelized!)
+    let blk = 8usize >> scale_shift;
+    let out_w = ((width + (1usize << scale_shift) - 1) >> scale_shift).max(1);
+    let out_h = ((height + (1usize << scale_shift) - 1) >> scale_shift).max(1);
     let mut planes: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(comps.len());
     for comp in &comps {
         let qt = qtables[comp.q_id]
             .as_ref()
             .ok_or_else(|| PdfError::Syntax("jpeg: missing DQT".into()))?;
-        let pw = comp.blocks_w * 8;
-        let ph = comp.blocks_h * 8;
+        let pw = comp.blocks_w * blk;
+        let ph = comp.blocks_h * blk;
         let mut plane = vec![0u8; pw * ph];
         if comp.blocks_h >= 16 && comp.blocks_w * comp.blocks_h >= 1024 {
             let bw_c = comp.blocks_w;
             let coeffs = &comp.coeffs;
-            let row_strip = pw * 8;
+            let row_strip = pw * blk;
             let n_threads = crate::pool::available_threads().min(comp.blocks_h);
             let b_per = (comp.blocks_h + n_threads - 1) / n_threads;
             crate::pool::parallel_chunks_mut(&mut plane, b_per * row_strip, |tid, chunk| {
@@ -605,10 +705,28 @@ pub fn decode_jpeg(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
                         for i in 0..64 {
                             deq[i] = src[i] * qt[i];
                         }
-                        let pix = idct_8x8(&deq);
-                        for y in 0..8 {
-                            let dst_off = (dby * 8 + y) * pw + bx * 8;
-                            chunk[dst_off..dst_off + 8].copy_from_slice(&pix[y * 8..y * 8 + 8]);
+                        match scale_shift {
+                            0 => {
+                                let pix = idct_8x8(&deq);
+                                for y in 0..8 {
+                                    let dst_off = (dby * 8 + y) * pw + bx * 8;
+                                    chunk[dst_off..dst_off + 8].copy_from_slice(&pix[y * 8..y * 8 + 8]);
+                                }
+                            }
+                            1 => {
+                                let pix = idct_box_4x4(&deq);
+                                for y in 0..4 {
+                                    let dst_off = (dby * 4 + y) * pw + bx * 4;
+                                    chunk[dst_off..dst_off + 4].copy_from_slice(&pix[y * 4..y * 4 + 4]);
+                                }
+                            }
+                            _ => {
+                                let pix = idct_box_2x2(&deq);
+                                for y in 0..2 {
+                                    let dst_off = (dby * 2 + y) * pw + bx * 2;
+                                    chunk[dst_off..dst_off + 2].copy_from_slice(&pix[y * 2..y * 2 + 2]);
+                                }
+                            }
                         }
                     }
                 }
@@ -621,10 +739,28 @@ pub fn decode_jpeg(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
                     for i in 0..64 {
                         deq[i] = src[i] * qt[i];
                     }
-                    let pix = idct_8x8(&deq);
-                    for y in 0..8 {
-                        let dst_off = (by * 8 + y) * pw + bx * 8;
-                        plane[dst_off..dst_off + 8].copy_from_slice(&pix[y * 8..y * 8 + 8]);
+                    match scale_shift {
+                        0 => {
+                            let pix = idct_8x8(&deq);
+                            for y in 0..8 {
+                                let dst_off = (by * 8 + y) * pw + bx * 8;
+                                plane[dst_off..dst_off + 8].copy_from_slice(&pix[y * 8..y * 8 + 8]);
+                            }
+                        }
+                        1 => {
+                            let pix = idct_box_4x4(&deq);
+                            for y in 0..4 {
+                                let dst_off = (by * 4 + y) * pw + bx * 4;
+                                plane[dst_off..dst_off + 4].copy_from_slice(&pix[y * 4..y * 4 + 4]);
+                            }
+                        }
+                        _ => {
+                            let pix = idct_box_2x2(&deq);
+                            for y in 0..2 {
+                                let dst_off = (by * 2 + y) * pw + bx * 2;
+                                plane[dst_off..dst_off + 2].copy_from_slice(&pix[y * 2..y * 2 + 2]);
+                            }
+                        }
                     }
                 }
             }
@@ -633,12 +769,12 @@ pub fn decode_jpeg(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
     }
 
     let nf = comps.len();
-    let mut out = vec![0u8; width * height * nf];
+    let mut out = vec![0u8; out_w * out_h * nf];
     // In PDF, 3-component JPEG is YCbCr unless Adobe APP14 transform == 0 or component IDs are 'R','G','B'
     let is_rgb_ids =
         nf == 3 && comps[0].id == b'R' && comps[1].id == b'G' && comps[2].id == b'B';
     let is_ycbcr = nf == 3 && adobe_transform != Some(0) && !is_rgb_ids;
-    let row_stride = width * nf;
+    let row_stride = out_w * nf;
     let h_samps: Vec<usize> = comps.iter().map(|c| c.h_samp).collect();
     let v_samps: Vec<usize> = comps.iter().map(|c| c.v_samp).collect();
 
@@ -650,7 +786,7 @@ pub fn decode_jpeg(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
             if nf == 1 {
                 let (pw, ph, ref p0) = planes[0];
                 let sy = y.min(ph.saturating_sub(1));
-                let copy_w = width.min(pw);
+                let copy_w = out_w.min(pw);
                 dst_row[..copy_w].copy_from_slice(&p0[sy * pw..sy * pw + copy_w]);
             } else if nf == 3 {
                 let (pw0, ph0, ref p0) = planes[0];
@@ -662,7 +798,7 @@ pub fn decode_jpeg(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
                 let hs0 = h_samps[0];
                 let hs1 = h_samps[1];
                 let hs2 = h_samps[2];
-                for x in 0..width {
+                for x in 0..out_w {
                     let sx0 = ((x * hs0) / max_h).min(pw0.saturating_sub(1));
                     let sx1 = ((x * hs1) / max_h).min(pw1.saturating_sub(1));
                     let sx2 = ((x * hs2) / max_h).min(pw2.saturating_sub(1));
@@ -687,7 +823,7 @@ pub fn decode_jpeg(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
                     let (pw, ph, _) = &planes[c];
                     sy[c] = ((y * v_samps[c]) / max_v).min(ph.saturating_sub(1)) * *pw;
                 }
-                for x in 0..width {
+                for x in 0..out_w {
                     let mut v = [0u8; 4];
                     for c in 0..4 {
                         let (pw, _, ref pl) = planes[c];
@@ -712,7 +848,7 @@ pub fn decode_jpeg(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
                 }
             } else {
                 // Arbitrary N-component JPEG (e.g., 2-channel DeviceN!)
-                for x in 0..width {
+                for x in 0..out_w {
                     let o = x * nf;
                     for c in 0..nf {
                         let (pw, ph, ref pl) = planes[c];
@@ -725,9 +861,9 @@ pub fn decode_jpeg(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
         }
     };
 
-    if width * height >= 100_000 && height >= 32 {
-        let n_threads = crate::pool::available_threads().min(height);
-        let rows_per = (height + n_threads - 1) / n_threads;
+    if out_w * out_h >= 100_000 && out_h >= 32 {
+        let n_threads = crate::pool::available_threads().min(out_h);
+        let rows_per = (out_h + n_threads - 1) / n_threads;
         crate::pool::parallel_chunks_mut(&mut out, rows_per * row_stride, |tid, chunk| {
             convert_rows(tid * rows_per, chunk);
         });
@@ -735,7 +871,7 @@ pub fn decode_jpeg(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
         convert_rows(0, &mut out);
     }
 
-    Ok(out)
+    Ok((out_w, out_h, nf, out))
 }
 
 #[allow(clippy::too_many_arguments)]

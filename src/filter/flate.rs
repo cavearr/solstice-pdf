@@ -2281,7 +2281,7 @@ fn decode_serial_with_window(
 fn inflate_raw_parallel(input: &[u8], max_out: usize, n_threads: usize) -> Result<Vec<u8>> {
     let chunks = inflate_raw_parallel_chunks(input, max_out, n_threads)?;
     if chunks.len() == 1 {
-        return Ok(chunks.into_iter().next().unwrap());
+        return Ok(chunks.into_iter().next().unwrap_or_default());
     }
     let total_len: usize = chunks.iter().map(|c| c.len()).sum();
     let mut out = Vec::with_capacity(total_len);
@@ -3139,7 +3139,7 @@ fn inflate_raw_parallel_chunks(input: &[u8], max_out: usize, n_threads: usize) -
     let mut active_starts: Vec<usize> = vec![0];
     for sb_atom in sync_bits.iter().skip(1) {
         let sb = sb_atom.load(std::sync::atomic::Ordering::Relaxed);
-        if sb != usize::MAX && sb > *active_starts.last().unwrap() + 65536 {
+        if sb != usize::MAX && sb > active_starts.last().copied().unwrap_or(0) + 65536 {
             active_starts.push(sb);
         }
     }
@@ -3276,12 +3276,12 @@ fn inflate_raw_parallel_chunks(input: &[u8], max_out: usize, n_threads: usize) -
             let sp = unsafe { (base as *const u16).add(32768) };
             let dp = base;
             thread_local! {
-                static RESOLVE_LUT: std::cell::RefCell<Box<[u8; 65536]>> = std::cell::RefCell::new({
+                static RESOLVE_LUT: std::cell::RefCell<Box<[u8]>> = std::cell::RefCell::new({
                     let mut b = vec![0u8; 65536].into_boxed_slice();
                     for j in 0..256usize {
                         b[j] = j as u8;
                     }
-                    b.try_into().unwrap()
+                    b
                 });
             }
             RESOLVE_LUT.with(|cell| {
@@ -3401,7 +3401,7 @@ where
     let mut active_starts: Vec<usize> = vec![0];
     for sb_atom in sync_bits.iter().skip(1) {
         let sb = sb_atom.load(std::sync::atomic::Ordering::Relaxed);
-        if sb != usize::MAX && sb > *active_starts.last().unwrap() + 65536 {
+        if sb != usize::MAX && sb > active_starts.last().copied().unwrap_or(0) + 65536 {
             active_starts.push(sb);
         }
     }
@@ -3581,13 +3581,13 @@ where
                 let sp = unsafe { (base as *const u16).add(32768) };
                 let dp = base;
                 thread_local! {
-                    static WAVE_RESOLVE_LUT: std::cell::RefCell<Box<[u8; 65536]>> =
+                    static WAVE_RESOLVE_LUT: std::cell::RefCell<Box<[u8]>> =
                         std::cell::RefCell::new({
                             let mut b = vec![0u8; 65536].into_boxed_slice();
                             for j in 0..256usize {
                                 b[j] = j as u8;
                             }
-                            b.try_into().unwrap()
+                            b
                         });
                 }
                 WAVE_RESOLVE_LUT.with(|cell| {
@@ -3717,12 +3717,12 @@ where
 
         let mut starts = vec![cur_bit];
         for sb in raw_syncs.into_iter().flatten() {
-            if sb > *starts.last().unwrap() + 65536 {
+            if sb > starts.last().copied().unwrap_or(0) + 65536 {
                 starts.push(sb);
             }
         }
         let next_batch_stop = if !is_last_batch && starts.len() > 1 {
-            starts.pop().unwrap()
+            starts.pop().unwrap_or(usize::MAX)
         } else {
             usize::MAX
         };

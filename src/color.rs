@@ -21,6 +21,20 @@ pub struct IccGrayProfile {
     pub trc: [f64; 256],
 }
 
+/// Pre-baked 9×9×9×9 sRGB LUT (19.7 KB, L1-resident) for ICC v2/v4 CMYK CLUT profiles (`mft1`/`mft2`/`mAB `).
+#[derive(Debug, Clone)]
+pub struct IccCmykLut {
+    /// Indexed as `(((k * 9 + y) * 9 + m) * 9 + c)` -> `[r, g, b]` in `0..=255`.
+    pub lut: Vec<[u8; 3]>,
+}
+
+/// Pre-baked 17×17×17 sRGB LUT (14.7 KB, L1-resident) for ICC v2/v4 LUT-based RGB profiles (`A2B0`).
+#[derive(Debug, Clone)]
+pub struct IccRgbLut {
+    /// Indexed as `((r * 17 + g) * 17 + b)` -> `[r, g, b]` in `0..=255`.
+    pub lut: Vec<[u8; 3]>,
+}
+
 /// ISO 32000 §8.6 Color Spaces.
 #[derive(Debug, Clone)]
 pub enum ColorSpace {
@@ -38,6 +52,8 @@ pub enum ColorSpace {
     },
     IccGray(Arc<IccGrayProfile>),
     IccRgb(Arc<IccRgbProfile>),
+    IccRgbLut(Arc<IccRgbLut>),
+    IccCmyk(Arc<IccCmykLut>),
     Lab {
         wp: [f64; 3],
         range: [f64; 4],
@@ -70,8 +86,9 @@ impl ColorSpace {
             ColorSpace::DeviceRGB
             | ColorSpace::CalRGB { .. }
             | ColorSpace::IccRgb(_)
+            | ColorSpace::IccRgbLut(_)
             | ColorSpace::Lab { .. } => 3,
-            ColorSpace::DeviceCMYK => 4,
+            ColorSpace::DeviceCMYK | ColorSpace::IccCmyk(_) => 4,
             ColorSpace::DeviceN { n, .. } => *n,
             ColorSpace::Pattern(Some(base)) => base.num_components(),
             ColorSpace::Pattern(None) => 0,
@@ -87,7 +104,10 @@ impl ColorSpace {
             | ColorSpace::Indexed { .. } => {
                 vec![0.0]
             }
-            ColorSpace::DeviceRGB | ColorSpace::CalRGB { .. } | ColorSpace::IccRgb(_) => {
+            ColorSpace::DeviceRGB
+            | ColorSpace::CalRGB { .. }
+            | ColorSpace::IccRgb(_)
+            | ColorSpace::IccRgbLut(_) => {
                 vec![0.0, 0.0, 0.0]
             }
             ColorSpace::Lab { range, .. } => vec![
@@ -95,7 +115,7 @@ impl ColorSpace {
                 0.0f64.clamp(range[0], range[1]),
                 0.0f64.clamp(range[2], range[3]),
             ],
-            ColorSpace::DeviceCMYK => vec![0.0, 0.0, 0.0, 1.0],
+            ColorSpace::DeviceCMYK | ColorSpace::IccCmyk(_) => vec![0.0, 0.0, 0.0, 1.0],
             ColorSpace::Separation { .. } => vec![1.0],
             ColorSpace::DeviceN { n, .. } => vec![1.0; *n],
             ColorSpace::Pattern(Some(base)) => base.initial_color(),
@@ -230,11 +250,11 @@ impl ColorSpace {
                                     .dict_get(b"N")
                                     .and_then(|o| o.as_i64())
                                     .unwrap_or(3);
-                                // Parse real embedded ICC Matrix+TRC profile (RGB / Gray) before falling back!
-                                if (n == 1 || n == 3) && matches!(st_obj, PdfObj::Stream(_)) {
+                                // Parse real embedded ICC Matrix+TRC (Gray/RGB) or CLUT A2B0 (RGB/CMYK) profile!
+                                if (n == 1 || n == 3 || n == 4) && matches!(st_obj, PdfObj::Stream(_)) {
                                     if let Some(st) = st_obj.as_stream() {
-                                        if let Ok(icc_bytes) = doc.decode_stream(st, 4 * 1024 * 1024) {
-                                            if let Some(parsed) = parse_icc_profile(&icc_bytes, n as usize) {
+                                        if let Ok(icc_bytes) = doc.decode_stream(st, 8 * 1024 * 1024) {
+                                            if let Some(parsed) = parse_icc_profile_cached(&icc_bytes, n as usize) {
                                                 return Ok(parsed);
                                             }
                                         }
@@ -362,6 +382,19 @@ impl ColorSpace {
                     linear_to_srgb(bl) as f32,
                 ]
             }
+            ColorSpace::IccRgbLut(prof) => {
+                let rv = c.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let gv = c.get(1).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let bv = c.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                eval_trilinear_u8(&prof.lut, 17, rv, gv, bv)
+            }
+            ColorSpace::IccCmyk(prof) => {
+                let cv = c.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let mv = c.get(1).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let yv = c.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let kv = c.get(3).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                eval_tetralineal_u8(&prof.lut, 9, cv, mv, yv, kv)
+            }
             ColorSpace::Lab { wp, range } => {
                 let l_star = c.first().copied().unwrap_or(0.0).clamp(0.0, 100.0);
                 let a_star = c.get(1).copied().unwrap_or(0.0).clamp(range[0], range[1]);
@@ -441,10 +474,13 @@ impl ColorSpace {
             | ColorSpace::Separation { .. } => {
                 vec![(0.0, 1.0)]
             }
-            ColorSpace::DeviceRGB | ColorSpace::CalRGB { .. } | ColorSpace::IccRgb(_) => {
+            ColorSpace::DeviceRGB
+            | ColorSpace::CalRGB { .. }
+            | ColorSpace::IccRgb(_)
+            | ColorSpace::IccRgbLut(_) => {
                 vec![(0.0, 1.0), (0.0, 1.0), (0.0, 1.0)]
             }
-            ColorSpace::DeviceCMYK => vec![(0.0, 1.0); 4],
+            ColorSpace::DeviceCMYK | ColorSpace::IccCmyk(_) => vec![(0.0, 1.0); 4],
             ColorSpace::Lab { range, .. } => {
                 vec![(0.0, 100.0), (range[0], range[1]), (range[2], range[3])]
             }
@@ -857,7 +893,8 @@ fn parse_icc_profile(data: &[u8], expected_n: usize) -> Option<ColorSpace> {
     let mut g_trc = None;
     let mut b_trc = None;
     let mut k_trc = None;
-    let mut has_a2b0 = false;
+    let mut a2b0_span: Option<(usize, usize)> = None;
+    let pcs_sig = data.get(20..24)?;
 
     for i in 0..n_tags {
         let base = 132 + i * 12;
@@ -875,7 +912,7 @@ fn parse_icc_profile(data: &[u8], expected_n: usize) -> Option<ColorSpace> {
             b"gTRC" => g_trc = parse_icc_trc_tag(data, off, len),
             b"bTRC" => b_trc = parse_icc_trc_tag(data, off, len),
             b"kTRC" => k_trc = parse_icc_trc_tag(data, off, len),
-            b"A2B0" => has_a2b0 = true,
+            b"A2B0" => a2b0_span = Some((off, len)),
             _ => {}
         }
     }
@@ -895,7 +932,16 @@ fn parse_icc_profile(data: &[u8], expected_n: usize) -> Option<ColorSpace> {
         return Some(ColorSpace::IccGray(Arc::new(IccGrayProfile { trc })));
     }
 
-    if expected_n == 3 && cs_sig == b"RGB " && !has_a2b0 {
+    // CLUT-based ICC v2/v4 profiles (`mft1`, `mft2`, `mAB `) for CMYK (4-ch) and LUT RGB (3-ch)!
+    if let Some((a_off, a_len)) = a2b0_span {
+        if (expected_n == 4 && cs_sig == b"CMYK") || (expected_n == 3 && cs_sig == b"RGB ") {
+            if let Some(cs) = parse_icc_a2b0_baked(data, a_off, a_len, expected_n, pcs_sig) {
+                return Some(cs);
+            }
+        }
+    }
+
+    if expected_n == 3 && cs_sig == b"RGB " && a2b0_span.is_none() {
         let rx = r_xyz?;
         let gx = g_xyz?;
         let bx = b_xyz?;
@@ -952,4 +998,509 @@ fn parse_icc_profile(data: &[u8], expected_n: usize) -> Option<ColorSpace> {
         })));
     }
     None
+}
+
+fn parse_icc_profile_cached(data: &[u8], expected_n: usize) -> Option<ColorSpace> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static ICC_CACHE: OnceLock<Mutex<HashMap<(usize, usize, u64), Option<ColorSpace>>>> =
+        OnceLock::new();
+    // Fast FNV-1a 64-bit hash over ICC bytes (profiles are typically 0.5 KB..1.5 MB)
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let key = (expected_n, data.len(), h);
+    let cache = ICC_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some(hit) = g.get(&key) {
+            return hit.clone();
+        }
+    }
+    let parsed = parse_icc_profile(data, expected_n);
+    if let Ok(mut g) = cache.lock() {
+        if g.len() < 64 {
+            g.insert(key, parsed.clone());
+        }
+    }
+    parsed
+}
+
+#[inline]
+fn eval_trilinear_u8(lut: &[[u8; 3]], g: usize, x: f64, y: f64, z: f64) -> [f32; 3] {
+    let gm1 = (g - 1) as f32;
+    let fx = (x.clamp(0.0, 1.0) as f32) * gm1;
+    let fy = (y.clamp(0.0, 1.0) as f32) * gm1;
+    let fz = (z.clamp(0.0, 1.0) as f32) * gm1;
+    let ix = (fx as usize).min(g - 2);
+    let iy = (fy as usize).min(g - 2);
+    let iz = (fz as usize).min(g - 2);
+    let tx = fx - ix as f32;
+    let ty = fy - iy as f32;
+    let tz = fz - iz as f32;
+    let g2 = g * g;
+    let base = ix * g2 + iy * g + iz;
+    let mut rgb = [0.0f32; 3];
+    for dx in 0..2usize {
+        let wx = if dx == 0 { 1.0 - tx } else { tx };
+        for dy in 0..2usize {
+            let wxy = wx * if dy == 0 { 1.0 - ty } else { ty };
+            let off = base + dx * g2 + dy * g;
+            let p0 = lut[off];
+            let p1 = lut[off + 1];
+            let w0 = wxy * (1.0 - tz);
+            let w1 = wxy * tz;
+            rgb[0] += w0 * p0[0] as f32 + w1 * p1[0] as f32;
+            rgb[1] += w0 * p0[1] as f32 + w1 * p1[1] as f32;
+            rgb[2] += w0 * p0[2] as f32 + w1 * p1[2] as f32;
+        }
+    }
+    const INV255: f32 = 1.0 / 255.0;
+    [
+        (rgb[0] * INV255).clamp(0.0, 1.0),
+        (rgb[1] * INV255).clamp(0.0, 1.0),
+        (rgb[2] * INV255).clamp(0.0, 1.0),
+    ]
+}
+
+#[inline]
+fn eval_tetralineal_u8(lut: &[[u8; 3]], g: usize, c: f64, m: f64, y: f64, k: f64) -> [f32; 3] {
+    let gm1 = (g - 1) as f32;
+    let fc = (c.clamp(0.0, 1.0) as f32) * gm1;
+    let fm = (m.clamp(0.0, 1.0) as f32) * gm1;
+    let fy = (y.clamp(0.0, 1.0) as f32) * gm1;
+    let fk = (k.clamp(0.0, 1.0) as f32) * gm1;
+    let ci = (fc as usize).min(g - 2);
+    let mi = (fm as usize).min(g - 2);
+    let yi = (fy as usize).min(g - 2);
+    let ki = (fk as usize).min(g - 2);
+    let tc = fc - ci as f32;
+    let tm = fm - mi as f32;
+    let ty = fy - yi as f32;
+    let tk = fk - ki as f32;
+    let g2 = g * g;
+    let g3 = g2 * g;
+    let base = ki * g3 + yi * g2 + mi * g + ci;
+    let mut rgb = [0.0f32; 3];
+    for dk in 0..2usize {
+        let wk = if dk == 0 { 1.0 - tk } else { tk };
+        let b_k = base + dk * g3;
+        for dy in 0..2usize {
+            let wky = wk * if dy == 0 { 1.0 - ty } else { ty };
+            let b_ky = b_k + dy * g2;
+            for dm in 0..2usize {
+                let wkym = wky * if dm == 0 { 1.0 - tm } else { tm };
+                let b_kym = b_ky + dm * g;
+                let p0 = lut[b_kym];
+                let p1 = lut[b_kym + 1];
+                let w0 = wkym * (1.0 - tc);
+                let w1 = wkym * tc;
+                rgb[0] += w0 * p0[0] as f32 + w1 * p1[0] as f32;
+                rgb[1] += w0 * p0[1] as f32 + w1 * p1[1] as f32;
+                rgb[2] += w0 * p0[2] as f32 + w1 * p1[2] as f32;
+            }
+        }
+    }
+    const INV255: f32 = 1.0 / 255.0;
+    [
+        (rgb[0] * INV255).clamp(0.0, 1.0),
+        (rgb[1] * INV255).clamp(0.0, 1.0),
+        (rgb[2] * INV255).clamp(0.0, 1.0),
+    ]
+}
+
+#[inline]
+fn pcs_d50_xyz_to_srgb_u8(x: f64, y: f64, z: f64) -> [u8; 3] {
+    // Bradford D50 -> D65
+    let x65 = 0.9555766 * x - 0.0230393 * y + 0.0631636 * z;
+    let y65 = -0.0282895 * x + 1.0099416 * y + 0.0210077 * z;
+    let z65 = 0.0122982 * x - 0.0204830 * y + 1.3299098 * z;
+    let s = xyz_to_srgb(x65, y65, z65);
+    [
+        (s[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+        (s[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+        (s[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+    ]
+}
+
+#[inline]
+fn pcs_d50_lab_to_srgb_u8(l_star: f64, a_star: f64, b_star: f64) -> [u8; 3] {
+    let fy = (l_star + 16.0) / 116.0;
+    let fx = fy + a_star / 500.0;
+    let fz = fy - b_star / 200.0;
+    let inv_f = |t: f64| {
+        if t > 6.0 / 29.0 {
+            t * t * t
+        } else {
+            (108.0 / 841.0) * (t - 4.0 / 29.0)
+        }
+    };
+    // ICC PCS D50 whitepoint
+    let x = 0.96422 * inv_f(fx);
+    let y = 1.00000 * inv_f(fy);
+    let z = 0.82521 * inv_f(fz);
+    pcs_d50_xyz_to_srgb_u8(x, y, z)
+}
+
+#[inline]
+fn eval_1d_table(tbl: &[f64], v: f64) -> f64 {
+    if tbl.is_empty() {
+        return v.clamp(0.0, 1.0);
+    }
+    let max_i = (tbl.len() - 1) as f64;
+    let pos = v.clamp(0.0, 1.0) * max_i;
+    let i0 = (pos as usize).min(tbl.len() - 1);
+    let i1 = (i0 + 1).min(tbl.len() - 1);
+    let t = pos - i0 as f64;
+    tbl[i0] + t * (tbl[i1] - tbl[i0])
+}
+
+/// Evaluate a 3D or 4D CLUT stored in ICC channel-major order (`c0` slowest, `c_{n-1}` fastest).
+fn eval_clut_nd(
+    clut: &[f64],
+    dims: &[usize],
+    coords: &[f64],
+) -> [f64; 3] {
+    let n = dims.len();
+    let mut idx0 = [0usize; 4];
+    let mut idx1 = [0usize; 4];
+    let mut frac = [0.0f64; 4];
+    let mut strides = [1usize; 4];
+    let mut s = 3usize;
+    for d in (0..n).rev() {
+        strides[d] = s;
+        s = s.saturating_mul(dims[d]);
+        let g = dims[d].max(2);
+        let p = coords[d].clamp(0.0, 1.0) * (g - 1) as f64;
+        let i0 = (p as usize).min(g - 1);
+        let i1 = (i0 + 1).min(g - 1);
+        idx0[d] = i0;
+        idx1[d] = i1;
+        frac[d] = p - i0 as f64;
+    }
+    let corners = 1usize << n;
+    let mut out = [0.0f64; 3];
+    for mask in 0..corners {
+        let mut w = 1.0f64;
+        let mut off = 0usize;
+        for d in 0..n {
+            if (mask & (1 << d)) != 0 {
+                w *= frac[d];
+                off += idx1[d] * strides[d];
+            } else {
+                w *= 1.0 - frac[d];
+                off += idx0[d] * strides[d];
+            }
+        }
+        if off + 3 <= clut.len() {
+            out[0] += w * clut[off];
+            out[1] += w * clut[off + 1];
+            out[2] += w * clut[off + 2];
+        }
+    }
+    out
+}
+
+/// Parse ICC `A2B0` tag (`mft1`, `mft2`, or `mAB `) and bake into a fast L1-friendly sRGB LUT!
+fn parse_icc_a2b0_baked(
+    data: &[u8],
+    off: usize,
+    len: usize,
+    expected_n: usize,
+    pcs_sig: &[u8],
+) -> Option<ColorSpace> {
+    if len < 48 || off + len > data.len() {
+        return None;
+    }
+    let is_lab = pcs_sig == b"Lab ";
+    let is_xyz = pcs_sig == b"XYZ ";
+    if !is_lab && !is_xyz {
+        return None;
+    }
+    let tag = &data[off..off + len];
+    let sig = tag.get(0..4)?;
+
+    let eval_fn: Box<dyn Fn(&[f64]) -> [u8; 3]> = if sig == b"mft1" || sig == b"mft2" {
+        let is16 = sig == b"mft2";
+        let in_ch = tag[8] as usize;
+        let out_ch = tag[9] as usize;
+        let grid = tag[10] as usize;
+        if in_ch != expected_n || out_ch != 3 || grid < 2 {
+            return None;
+        }
+        let max_grid = if in_ch == 4 { 33 } else { 65 };
+        if grid > max_grid {
+            return None;
+        }
+        let mut mat = [0.0f64; 9];
+        for i in 0..9 {
+            mat[i] = read_s15fixed16(tag, 12 + i * 4)?;
+        }
+        let (in_ent, out_ent, mut cur) = if is16 {
+            if tag.len() < 52 {
+                return None;
+            }
+            let ie = (read_be_u16(tag, 48)? as usize).clamp(2, 4096);
+            let oe = (read_be_u16(tag, 50)? as usize).clamp(2, 4096);
+            (ie, oe, 52usize)
+        } else {
+            (256usize, 256usize, 48usize)
+        };
+        let bpe = if is16 { 2 } else { 1 };
+        let mut in_tbls: Vec<Vec<f64>> = Vec::with_capacity(in_ch);
+        for _ in 0..in_ch {
+            let bytes = in_ent.checked_mul(bpe)?;
+            if cur.checked_add(bytes)? > tag.len() {
+                return None;
+            }
+            let mut t = Vec::with_capacity(in_ent);
+            for j in 0..in_ent {
+                let v = if is16 {
+                    read_be_u16(tag, cur + j * 2)? as f64 / 65535.0
+                } else {
+                    tag[cur + j] as f64 / 255.0
+                };
+                t.push(v);
+            }
+            cur += bytes;
+            in_tbls.push(t);
+        }
+        let clut_nodes = grid.checked_pow(in_ch as u32)?;
+        if clut_nodes > 500_000 {
+            return None;
+        }
+        let clut_vals = clut_nodes.checked_mul(3)?;
+        let clut_bytes = clut_vals.checked_mul(bpe)?;
+        if cur.checked_add(clut_bytes)? > tag.len() {
+            return None;
+        }
+        let mut clut = Vec::with_capacity(clut_vals);
+        for j in 0..clut_vals {
+            let v = if is16 {
+                read_be_u16(tag, cur + j * 2)? as f64 / 65535.0
+            } else {
+                tag[cur + j] as f64 / 255.0
+            };
+            clut.push(v);
+        }
+        cur += clut_bytes;
+        let mut out_tbls: Vec<Vec<f64>> = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let bytes = out_ent.checked_mul(bpe)?;
+            if cur.checked_add(bytes)? > tag.len() {
+                return None;
+            }
+            let mut t = Vec::with_capacity(out_ent);
+            for j in 0..out_ent {
+                let v = if is16 {
+                    read_be_u16(tag, cur + j * 2)? as f64 / 65535.0
+                } else {
+                    tag[cur + j] as f64 / 255.0
+                };
+                t.push(v);
+            }
+            cur += bytes;
+            out_tbls.push(t);
+        }
+        let dims = vec![grid; in_ch];
+        Box::new(move |inp: &[f64]| {
+            let mut x = [0.0f64; 4];
+            for i in 0..in_ch {
+                x[i] = eval_1d_table(&in_tbls[i], inp[i]);
+            }
+            if in_ch == 3 && is_xyz {
+                // ICC spec: 3×3 matrix applies ONLY when input is 3-channel XYZ!
+                let (x0, x1, x2) = (x[0], x[1], x[2]);
+                let _ = (x0, x1, x2, &mat);
+            }
+            let raw = eval_clut_nd(&clut, &dims, &x[..in_ch]);
+            let p0 = eval_1d_table(&out_tbls[0], raw[0]);
+            let p1 = eval_1d_table(&out_tbls[1], raw[1]);
+            let p2 = eval_1d_table(&out_tbls[2], raw[2]);
+            if is_lab {
+                if is16 {
+                    // ICC v2 lut16Type legacy Lab encoding: 0xFF00 = 100.0 (L*), 0x8000 = 0.0 (a*, b*)
+                    let l_star = p0 * (65535.0 / 65280.0) * 100.0;
+                    let a_star = p1 * (65535.0 / 256.0) - 128.0;
+                    let b_star = p2 * (65535.0 / 256.0) - 128.0;
+                    pcs_d50_lab_to_srgb_u8(l_star, a_star, b_star)
+                } else {
+                    pcs_d50_lab_to_srgb_u8(p0 * 100.0, p1 * 255.0 - 128.0, p2 * 255.0 - 128.0)
+                }
+            } else {
+                // u1Fixed15Number PCS XYZ: 1.0 = 0x8000 (0.5000076 of u16 max)
+                let scale = if is16 { 65535.0 / 32768.0 } else { 255.0 / 128.0 };
+                pcs_d50_xyz_to_srgb_u8(p0 * scale, p1 * scale, p2 * scale)
+            }
+        })
+    } else if sig == b"mAB " {
+        if tag.len() < 32 {
+            return None;
+        }
+        let in_ch = tag[8] as usize;
+        let out_ch = tag[9] as usize;
+        if in_ch != expected_n || out_ch != 3 {
+            return None;
+        }
+        let b_off = read_be_u32(tag, 12)? as usize;
+        let mat_off = read_be_u32(tag, 16)? as usize;
+        let m_off = read_be_u32(tag, 20)? as usize;
+        let clut_off = read_be_u32(tag, 24)? as usize;
+        let a_off = read_be_u32(tag, 28)? as usize;
+
+        let parse_curve_seq = |start: usize, n_c: usize| -> Option<Vec<[f64; 256]>> {
+            if start == 0 {
+                return Some(Vec::new());
+            }
+            let mut cur = start;
+            let mut out = Vec::with_capacity(n_c);
+            for _ in 0..n_c {
+                if cur + 12 > tag.len() {
+                    return None;
+                }
+                let csig = tag.get(cur..cur + 4)?;
+                let clen = if csig == b"curv" {
+                    let cnt = read_be_u32(tag, cur + 8)? as usize;
+                    12usize.checked_add(cnt.checked_mul(2)?)?
+                } else if csig == b"para" {
+                    let ft = read_be_u16(tag, cur + 8)?;
+                    match ft {
+                        0 => 16,
+                        1 => 24,
+                        2 => 28,
+                        3 => 32,
+                        4 => 40,
+                        _ => return None,
+                    }
+                } else {
+                    return None;
+                };
+                out.push(parse_icc_trc_tag(tag, cur, clen)?);
+                cur = cur.checked_add((clen + 3) & !3)?;
+            }
+            Some(out)
+        };
+
+        let a_curves = parse_curve_seq(a_off, in_ch)?;
+        let m_curves = parse_curve_seq(m_off, 3)?;
+        let b_curves = parse_curve_seq(b_off, 3)?;
+        let mat3x4 = if mat_off != 0 {
+            if mat_off + 48 > tag.len() {
+                return None;
+            }
+            let mut m = [0.0f64; 12];
+            for i in 0..12 {
+                m[i] = read_s15fixed16(tag, mat_off + i * 4)?;
+            }
+            Some(m)
+        } else {
+            None
+        };
+        if clut_off == 0 || clut_off + 20 > tag.len() {
+            return None;
+        }
+        let mut dims = Vec::with_capacity(in_ch);
+        let mut total_nodes = 1usize;
+        for d in 0..in_ch {
+            let g = tag[clut_off + d] as usize;
+            if g < 2 || g > 65 {
+                return None;
+            }
+            total_nodes = total_nodes.checked_mul(g)?;
+            if total_nodes > 500_000 {
+                return None;
+            }
+            dims.push(g);
+        }
+        let prec = tag[clut_off + 16] as usize;
+        if prec != 1 && prec != 2 {
+            return None;
+        }
+        let clut_vals = total_nodes.checked_mul(3)?;
+        let data_off = clut_off + 20;
+        let data_bytes = clut_vals.checked_mul(prec)?;
+        if data_off.checked_add(data_bytes)? > tag.len() {
+            return None;
+        }
+        let mut clut = Vec::with_capacity(clut_vals);
+        for j in 0..clut_vals {
+            let v = if prec == 2 {
+                read_be_u16(tag, data_off + j * 2)? as f64 / 65535.0
+            } else {
+                tag[data_off + j] as f64 / 255.0
+            };
+            clut.push(v);
+        }
+
+        Box::new(move |inp: &[f64]| {
+            let mut x = [0.0f64; 4];
+            for i in 0..in_ch {
+                x[i] = if !a_curves.is_empty() {
+                    eval_trc_lut(&a_curves[i], inp[i])
+                } else {
+                    inp[i].clamp(0.0, 1.0)
+                };
+            }
+            let mut p = eval_clut_nd(&clut, &dims, &x[..in_ch]);
+            if !m_curves.is_empty() {
+                for c in 0..3 {
+                    p[c] = eval_trc_lut(&m_curves[c], p[c]);
+                }
+            }
+            if let Some(m) = mat3x4 {
+                let (p0, p1, p2) = (p[0], p[1], p[2]);
+                p[0] = (m[0] * p0 + m[1] * p1 + m[2] * p2 + m[9]).clamp(0.0, 1.0);
+                p[1] = (m[3] * p0 + m[4] * p1 + m[5] * p2 + m[10]).clamp(0.0, 1.0);
+                p[2] = (m[6] * p0 + m[7] * p1 + m[8] * p2 + m[11]).clamp(0.0, 1.0);
+            }
+            if !b_curves.is_empty() {
+                for c in 0..3 {
+                    p[c] = eval_trc_lut(&b_curves[c], p[c]);
+                }
+            }
+            if is_lab {
+                // ICC v4 lutAToBType Lab encoding: 0..1 -> L* 0..100, a*/b* -128..+127
+                pcs_d50_lab_to_srgb_u8(p[0] * 100.0, p[1] * 255.0 - 128.0, p[2] * 255.0 - 128.0)
+            } else {
+                let scale = 65535.0 / 32768.0;
+                pcs_d50_xyz_to_srgb_u8(p[0] * scale, p[1] * scale, p[2] * scale)
+            }
+        })
+    } else {
+        return None;
+    };
+
+    if expected_n == 4 {
+        const G: usize = 9;
+        let mut baked = Vec::with_capacity(G * G * G * G);
+        for ki in 0..G {
+            let k = ki as f64 / (G - 1) as f64;
+            for yi in 0..G {
+                let y = yi as f64 / (G - 1) as f64;
+                for mi in 0..G {
+                    let m = mi as f64 / (G - 1) as f64;
+                    for ci in 0..G {
+                        let c = ci as f64 / (G - 1) as f64;
+                        baked.push(eval_fn(&[c, m, y, k]));
+                    }
+                }
+            }
+        }
+        Some(ColorSpace::IccCmyk(Arc::new(IccCmykLut { lut: baked })))
+    } else {
+        const G: usize = 17;
+        let mut baked = Vec::with_capacity(G * G * G);
+        for ri in 0..G {
+            let r = ri as f64 / (G - 1) as f64;
+            for gi in 0..G {
+                let g = gi as f64 / (G - 1) as f64;
+                for bi in 0..G {
+                    let b = bi as f64 / (G - 1) as f64;
+                    baked.push(eval_fn(&[r, g, b]));
+                }
+            }
+        }
+        Some(ColorSpace::IccRgbLut(Arc::new(IccRgbLut { lut: baked })))
+    }
 }

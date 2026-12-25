@@ -1037,16 +1037,16 @@ impl<'a> Type2Runner<'a> {
                             3 => {
                                 // and
                                 if self.stack.len() >= 2 {
-                                    let b = self.stack.pop().unwrap();
-                                    let a = self.stack.pop().unwrap();
+                                    let b = self.stack.pop().unwrap_or(0.0);
+                                    let a = self.stack.pop().unwrap_or(0.0);
                                     self.stack.push(if a != 0.0 && b != 0.0 { 1.0 } else { 0.0 });
                                 }
                             }
                             4 => {
                                 // or
                                 if self.stack.len() >= 2 {
-                                    let b = self.stack.pop().unwrap();
-                                    let a = self.stack.pop().unwrap();
+                                    let b = self.stack.pop().unwrap_or(0.0);
+                                    let a = self.stack.pop().unwrap_or(0.0);
                                     self.stack.push(if a != 0.0 || b != 0.0 { 1.0 } else { 0.0 });
                                 }
                             }
@@ -1065,24 +1065,24 @@ impl<'a> Type2Runner<'a> {
                             10 => {
                                 // add
                                 if self.stack.len() >= 2 {
-                                    let b = self.stack.pop().unwrap();
-                                    let a = self.stack.pop().unwrap();
+                                    let b = self.stack.pop().unwrap_or(0.0);
+                                    let a = self.stack.pop().unwrap_or(0.0);
                                     self.stack.push(a + b);
                                 }
                             }
                             11 => {
                                 // sub
                                 if self.stack.len() >= 2 {
-                                    let b = self.stack.pop().unwrap();
-                                    let a = self.stack.pop().unwrap();
+                                    let b = self.stack.pop().unwrap_or(0.0);
+                                    let a = self.stack.pop().unwrap_or(0.0);
                                     self.stack.push(a - b);
                                 }
                             }
                             12 => {
                                 // div
                                 if self.stack.len() >= 2 {
-                                    let b = self.stack.pop().unwrap();
-                                    let a = self.stack.pop().unwrap();
+                                    let b = self.stack.pop().unwrap_or(0.0);
+                                    let a = self.stack.pop().unwrap_or(0.0);
                                     self.stack.push(if b != 0.0 { a / b } else { 0.0 });
                                 }
                             }
@@ -1095,8 +1095,8 @@ impl<'a> Type2Runner<'a> {
                             15 => {
                                 // eq
                                 if self.stack.len() >= 2 {
-                                    let b = self.stack.pop().unwrap();
-                                    let a = self.stack.pop().unwrap();
+                                    let b = self.stack.pop().unwrap_or(0.0);
+                                    let a = self.stack.pop().unwrap_or(0.0);
                                     self.stack.push(if a == b { 1.0 } else { 0.0 });
                                 }
                             }
@@ -1107,8 +1107,8 @@ impl<'a> Type2Runner<'a> {
                             20 => {
                                 // put
                                 if self.stack.len() >= 2 {
-                                    let idx = self.stack.pop().unwrap() as usize;
-                                    let val = self.stack.pop().unwrap();
+                                    let idx = self.stack.pop().unwrap_or(0.0) as usize;
+                                    let val = self.stack.pop().unwrap_or(0.0);
                                     if idx < self.transient.len() {
                                         self.transient[idx] = val;
                                     }
@@ -1124,10 +1124,10 @@ impl<'a> Type2Runner<'a> {
                             22 => {
                                 // ifelse
                                 if self.stack.len() >= 4 {
-                                    let v2 = self.stack.pop().unwrap();
-                                    let v1 = self.stack.pop().unwrap();
-                                    let s2 = self.stack.pop().unwrap();
-                                    let s1 = self.stack.pop().unwrap();
+                                    let v2 = self.stack.pop().unwrap_or(0.0);
+                                    let v1 = self.stack.pop().unwrap_or(0.0);
+                                    let s2 = self.stack.pop().unwrap_or(0.0);
+                                    let s1 = self.stack.pop().unwrap_or(0.0);
                                     self.stack.push(if v1 <= v2 { s1 } else { s2 });
                                 }
                             }
@@ -1138,8 +1138,8 @@ impl<'a> Type2Runner<'a> {
                             24 => {
                                 // mul
                                 if self.stack.len() >= 2 {
-                                    let b = self.stack.pop().unwrap();
-                                    let a = self.stack.pop().unwrap();
+                                    let b = self.stack.pop().unwrap_or(0.0);
+                                    let a = self.stack.pop().unwrap_or(0.0);
                                     self.stack.push(a * b);
                                 }
                             }
@@ -1180,8 +1180,8 @@ impl<'a> Type2Runner<'a> {
                             30 => {
                                 // roll
                                 if self.stack.len() >= 2 {
-                                    let j = self.stack.pop().unwrap() as i64;
-                                    let n_raw = self.stack.pop().unwrap();
+                                    let j = self.stack.pop().unwrap_or(0.0) as i64;
+                                    let n_raw = self.stack.pop().unwrap_or(0.0);
                                     let n = if n_raw > 0.0 {
                                         (n_raw.min(self.stack.len() as f64)) as usize
                                     } else {

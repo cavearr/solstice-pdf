@@ -484,16 +484,16 @@ impl<'a> Type1Runner<'a> {
                         12 => {
                             // div
                             if self.stack.len() >= 2 {
-                                let b = self.stack.pop().unwrap();
-                                let a = self.stack.pop().unwrap();
+                                let b = self.stack.pop().unwrap_or(0.0);
+                                let a = self.stack.pop().unwrap_or(0.0);
                                 self.stack.push(if b != 0.0 { a / b } else { 0.0 });
                             }
                         }
                         16 => {
                             // callothersubr (Adobe Type 1 Black Book §7.2 Flex: othersubrs 1, 2, 0)
                             if self.stack.len() >= 2 {
-                                let idx = self.stack.pop().unwrap() as i32;
-                                let n = (self.stack.pop().unwrap() as usize).min(self.stack.len());
+                                let idx = self.stack.pop().unwrap_or(0.0) as i32;
+                                let n = (self.stack.pop().unwrap_or(0.0) as usize).min(self.stack.len());
                                 match idx {
                                     1 => {
                                         // Start flex

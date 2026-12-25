@@ -1104,50 +1104,85 @@ fn load_cjk_or_standard_fallback(
     }
 
     // 2. Unicode CJK (`UniKS-*`, `UniJIS-*`, `UniGB-*`, `UniCNS-*`) or general CJK fallback:
+    // Supports BOTH TrueType (`glyf`) and OpenType CFF (`cmap` + `CFF`, e.g. Linux Noto CJK & macOS TTCs)!
     if is_jp || is_kr || is_cn || is_unicode_cjk_cmap {
-        static CJK_TT_CACHE: OnceLock<std::sync::Mutex<HashMap<u8, Option<Arc<TrueTypeFont>>>>> =
+        static CJK_FALLBACK_CACHE: OnceLock<std::sync::Mutex<HashMap<u8, Option<FontProgram>>>> =
             OnceLock::new();
-        let kind: u8 = if is_kr && (key.contains("myeong") || key.contains("myung") || key.contains("batang")) {
+        let is_serif = key.contains("myeong")
+            || key.contains("myung")
+            || key.contains("batang")
+            || key.contains("song")
+            || key.contains("ming")
+            || key.contains("mincho")
+            || key.contains("serif");
+        let kind: u8 = if is_kr && is_serif {
             1 // Korean serif
         } else if is_kr {
             2 // Korean sans
+        } else if is_cn && is_serif {
+            3 // Chinese serif
+        } else if is_cn {
+            4 // Chinese sans
         } else {
-            3 // Pan-CJK Unicode TrueType (Japanese / Chinese / Korean)
+            5 // Pan-CJK fallback
         };
-        let cache = CJK_TT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let cache = CJK_FALLBACK_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
         if let Ok(g) = cache.lock() {
             if let Some(hit) = g.get(&kind) {
-                if let Some(tt) = hit {
-                    return Some((FontProgram::TrueType(Arc::clone(tt)), true));
+                if let Some(prog) = hit {
+                    return Some((prog.clone(), true));
                 }
             }
         }
         let paths: &[&str] = match kind {
             1 => &[
                 "/System/Library/Fonts/Supplemental/AppleMyungjo.ttf",
-                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-                "/usr/share/fonts/truetype/noto/NotoSerifCJK-Regular.ttc",
+                "/System/Library/Fonts/AppleSDGothicNeo.ttc",
                 "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSerifCJK-Regular.ttc",
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
             ],
             2 => &[
+                "/System/Library/Fonts/AppleSDGothicNeo.ttc",
                 "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
-                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
                 "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            ],
+            3 => &[
+                "/System/Library/Fonts/Supplemental/Songti.ttc",
+                "/System/Library/Fonts/STHeiti Light.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSerifCJK-Regular.ttc",
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            ],
+            4 => &[
+                "/System/Library/Fonts/STHeiti Light.ttc",
+                "/System/Library/Fonts/STHeiti Medium.ttc",
+                "/System/Library/Fonts/Supplemental/Songti.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
             ],
             _ => &[
                 "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-                "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
-                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                "/System/Library/Fonts/STHeiti Light.ttc",
+                "/System/Library/Fonts/AppleSDGothicNeo.ttc",
                 "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
             ],
         };
-        let mut found: Option<Arc<TrueTypeFont>> = None;
+        let mut found: Option<FontProgram> = None;
         for &p in paths {
             if let Ok(bytes) = std::fs::read(p) {
                 if let Ok(tt) = TrueTypeFont::parse(&bytes) {
-                    if tt.cff_range.is_none() {
-                        found = Some(Arc::new(tt));
+                    if let Some((off, len)) = tt.cff_range {
+                        if let Ok(cff) = CffFont::parse(&bytes[off..off + len]) {
+                            found = Some(FontProgram::OpenTypeCff(Arc::new(tt), Arc::new(cff)));
+                            break;
+                        }
+                    } else {
+                        found = Some(FontProgram::TrueType(Arc::new(tt)));
                         break;
                     }
                 }
@@ -1156,8 +1191,8 @@ fn load_cjk_or_standard_fallback(
         if let Ok(mut g) = cache.lock() {
             g.insert(kind, found.clone());
         }
-        if let Some(tt) = found {
-            return Some((FontProgram::TrueType(tt), true));
+        if let Some(prog) = found {
+            return Some((prog, true));
         }
     }
 

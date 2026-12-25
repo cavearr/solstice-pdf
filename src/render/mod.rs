@@ -39,7 +39,9 @@ impl CachedFormSurface {
             }
             let nw = pw / 2;
             let nh = ph / 2;
-            let prev = &mips.last().unwrap().2;
+            let Some((_, _, prev)) = mips.last() else {
+                break;
+            };
             let mut next = Vec::with_capacity(nw * nh);
             for y in 0..nh {
                 let r0 = (2 * y) * pw;

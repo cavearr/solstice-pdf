@@ -328,6 +328,12 @@ pub struct GraphicsState {
     pub blend_mode: BlendMode,
     pub soft_mask: Option<Arc<SoftMask>>,
     pub clip: Option<Arc<ClipMask>>,
+    /// ISO 32000-1 §8.6.7 Overprint control state (`/OP`, `/op`, `/OPM`).
+    pub overprint_stroke: bool,
+    pub overprint_fill: bool,
+    pub overprint_mode: i32,
+    /// ISO 32000-1 §10.4 ExtGState transfer function (`/TR2` / `/TR`), pre-sampled to 256-entry RGB LUT.
+    pub transfer: Option<Arc<[[f32; 256]; 3]>>,
     pub text: TextState,
 }
 
@@ -352,17 +358,46 @@ impl GraphicsState {
             blend_mode: BlendMode::Normal,
             soft_mask: None,
             clip: None,
+            overprint_stroke: false,
+            overprint_fill: false,
+            overprint_mode: 0,
+            transfer: None,
             text: TextState::default(),
         }
     }
 
     #[inline]
+    pub fn apply_transfer(&self, rgb: [f32; 3]) -> [f32; 3] {
+        let Some(ref tr) = self.transfer else {
+            return rgb;
+        };
+        let eval = |lut: &[f32; 256], v: f32| -> f32 {
+            let f = v.clamp(0.0, 1.0) * 255.0;
+            let i0 = (f as usize).min(255);
+            let i1 = (i0 + 1).min(255);
+            let t = f - i0 as f32;
+            lut[i0] + t * (lut[i1] - lut[i0])
+        };
+        [eval(&tr[0], rgb[0]), eval(&tr[1], rgb[1]), eval(&tr[2], rgb[2])]
+    }
+
+    #[inline]
     pub fn fill_rgb(&self) -> [f32; 3] {
-        self.fill_cs.to_rgb(&self.fill_color)
+        let rgb = self.fill_cs.to_rgb(&self.fill_color);
+        if self.transfer.is_some() {
+            self.apply_transfer(rgb)
+        } else {
+            rgb
+        }
     }
 
     #[inline]
     pub fn stroke_rgb(&self) -> [f32; 3] {
-        self.stroke_cs.to_rgb(&self.stroke_color)
+        let rgb = self.stroke_cs.to_rgb(&self.stroke_color);
+        if self.transfer.is_some() {
+            self.apply_transfer(rgb)
+        } else {
+            rgb
+        }
     }
 }

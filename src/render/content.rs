@@ -63,6 +63,8 @@ pub struct Interpreter<'a> {
     pub form_depth: usize,
     /// Active Form XObject object numbers on the current call stack (prevents O(2^d) cycle blowup like `form_doble`).
     pub active_forms: Vec<u32>,
+    /// Global per-page budget of non-cached Form XObject executions (prevents exponential acyclic DAG DoS).
+    pub total_form_calls: usize,
     /// Active PatternType 1 object numbers on the current call stack (prevents recursive pattern blowup like `patron_propio`).
     pub active_patterns: Vec<u32>,
     /// True screen pixels per pixel of `self.surface` (1.0 at page root; tracks true screen-space
@@ -203,6 +205,7 @@ impl<'a> Interpreter<'a> {
             text_clip_path: Path::new(),
             form_depth: 0,
             active_forms: Vec::new(),
+            total_form_calls: 0,
             active_patterns: Vec::new(),
             screen_scale: 1.0,
             oc_stack: Vec::new(),
@@ -421,7 +424,9 @@ impl<'a> Interpreter<'a> {
         }
 
         // Stage 2: Composite all masks onto `rgb8` in EXACT painter's order across disjoint horizontal bands!
-        let rgb8 = self.surface.rgb8.as_mut().unwrap();
+        let Some(rgb8) = self.surface.rgb8.as_mut() else {
+            return;
+        };
         let n_threads = crate::pool::num_threads().min((max_y - min_y).max(1));
         let span_h = max_y - min_y;
         let rows_per = (span_h + n_threads - 1) / n_threads;
@@ -810,9 +815,10 @@ impl<'a> Interpreter<'a> {
                                 self.flush_pending_clip_fill();
                             }
                             if self.ensure_active_font(resources) {
-                                let cached = self.active_font.take().unwrap();
-                                self.render_glyph_run(&cached.2, &data[pos + 1..p], resources);
-                                self.active_font = Some(cached);
+                                if let Some(cached) = self.active_font.take() {
+                                    self.render_glyph_run(&cached.2, &data[pos + 1..p], resources);
+                                    self.active_font = Some(cached);
+                                }
                             }
                             pos = p_op + 2;
                             continue;
@@ -838,11 +844,12 @@ impl<'a> Interpreter<'a> {
                             self.flush_pending_clip_fill();
                         }
                         if self.ensure_active_font(resources) {
-                            let cached = self.active_font.take().unwrap();
-                            let tmp = std::mem::take(&mut self.str_scratch);
-                            self.render_glyph_run(&cached.2, &tmp, resources);
-                            self.str_scratch = tmp;
-                            self.active_font = Some(cached);
+                            if let Some(cached) = self.active_font.take() {
+                                let tmp = std::mem::take(&mut self.str_scratch);
+                                self.render_glyph_run(&cached.2, &tmp, resources);
+                                self.str_scratch = tmp;
+                                self.active_font = Some(cached);
+                            }
                         }
                         pos = p_op + 2;
                         continue;
@@ -1486,6 +1493,7 @@ impl<'a> Interpreter<'a> {
                     text_clip_path: Path::new(),
                     form_depth: 1,
                     active_forms: Vec::new(),
+                    total_form_calls: 0,
                     active_patterns: Vec::new(),
                     screen_scale: 1.0,
                     oc_stack: Vec::new(),
@@ -1504,7 +1512,7 @@ impl<'a> Interpreter<'a> {
                 };
                 let ok_exec = sub.execute_stream_serial(run_segs[k], resources).is_ok();
                 sub.flush_pending_clip_fill();
-                let sp = sub.spec.unwrap();
+                let sp = sub.spec.unwrap_or_default();
                 let valid_pure = ok_exec
                     && !sp.aborted
                     && sp.bt_depth == 0
@@ -2069,7 +2077,7 @@ impl<'a> Interpreter<'a> {
         cuts.push(0usize);
         for pc in &probe_cuts {
             let c = pc.load(std::sync::atomic::Ordering::Relaxed);
-            if c != usize::MAX && c > *cuts.last().unwrap() + 512 * 1024 && c + 64 * 1024 < data.len() {
+            if c != usize::MAX && c > cuts.last().copied().unwrap_or(0) + 512 * 1024 && c + 64 * 1024 < data.len() {
                 cuts.push(c);
             }
         }
@@ -2077,9 +2085,9 @@ impl<'a> Interpreter<'a> {
         // doesn't force the entire final 15 MB segment into serial execution!
         if data.len() > 2 * 1024 * 1024 {
             let near_tail = data.len() - 512 * 1024;
-            if near_tail > *cuts.last().unwrap() + 512 * 1024 {
+            if near_tail > cuts.last().copied().unwrap_or(0) + 512 * 1024 {
                 if let Some(c) = find_safe_paint_cut(data, near_tail, data.len() - 64 * 1024) {
-                    if c > *cuts.last().unwrap() + 512 * 1024 {
+                    if c > cuts.last().copied().unwrap_or(0) + 512 * 1024 {
                         cuts.push(c);
                     }
                 }
@@ -2239,6 +2247,7 @@ impl<'a> Interpreter<'a> {
                     text_clip_path: Path::new(),
                     form_depth: 1,
                     active_forms: Vec::new(),
+                    total_form_calls: 0,
                     active_patterns: Vec::new(),
                     screen_scale: 1.0,
                     oc_stack: Vec::new(),
@@ -2263,7 +2272,9 @@ impl<'a> Interpreter<'a> {
 
             // Composite finished layers in EXACT painter's order `0..run_len` in parallel across pixel bands!
             for k in 0..run_len {
-                layer_pool[k] = std::mem::take(&mut *active_layers[k].get_mut().unwrap());
+                if let Ok(g) = active_layers[k].get_mut() {
+                    layer_pool[k] = std::mem::take(g);
+                }
             }
             let total_px = w * h;
             let chunk_px = (total_px + n_threads - 1) / n_threads;
@@ -2322,7 +2333,9 @@ impl<'a> Interpreter<'a> {
                 });
             }
 
-            self.state = states.pop().unwrap();
+            if let Some(st) = states.pop() {
+                self.state = st;
+            }
             idx = end_run;
         }
         Ok(())
@@ -4761,6 +4774,82 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+        if let Some(op_s) = gs.dict_get(b"OP").and_then(|o| o.as_bool()) {
+            self.state.overprint_stroke = op_s;
+            // ISO 32000-1 Table 58: if /OP is specified and /op is omitted, /op inherits /OP
+            if gs.dict_get(b"op").is_none() {
+                self.state.overprint_fill = op_s;
+            }
+        }
+        if let Some(op_f) = gs.dict_get(b"op").and_then(|o| o.as_bool()) {
+            self.state.overprint_fill = op_f;
+        }
+        if let Some(opm) = gs.dict_get(b"OPM").and_then(|o| o.as_i64()) {
+            self.state.overprint_mode = opm as i32;
+        }
+        // ISO 32000-1 Table 58: /TR2 takes precedence over /TR when both are present
+        if let Some(tr_raw) = gs.dict_get(b"TR2").or_else(|| gs.dict_get(b"TR")) {
+            if let Ok(tr_obj) = self.doc.resolve(tr_raw) {
+                match &tr_obj {
+                    PdfObj::Name(n) if n == b"Default" || n == b"Identity" => {
+                        self.state.transfer = None;
+                    }
+                    PdfObj::Array(arr) if arr.len() >= 3 => {
+                        let mut luts = [[0.0f32; 256]; 3];
+                        let mut any_non_id = false;
+                        for ch in 0..3 {
+                            let f_opt = self
+                                .doc
+                                .resolve(&arr[ch])
+                                .ok()
+                                .filter(|o| o.as_name() != Some(b"Identity"))
+                                .and_then(|o| PdfFunction::from_obj(self.doc, &o).ok());
+                            let mut out = [0.0f64; 4];
+                            for i in 0..256 {
+                                let x = i as f64 / 255.0;
+                                let y = if let Some(ref f) = f_opt {
+                                    if f.eval(&[x], &mut out) >= 1 {
+                                        out[0].clamp(0.0, 1.0)
+                                    } else {
+                                        x
+                                    }
+                                } else {
+                                    x
+                                };
+                                if (y - x).abs() > 1e-4 {
+                                    any_non_id = true;
+                                }
+                                luts[ch][i] = y as f32;
+                            }
+                        }
+                        self.state.transfer = if any_non_id { Some(Arc::new(luts)) } else { None };
+                    }
+                    _ => {
+                        if let Ok(f) = PdfFunction::from_obj(self.doc, &tr_obj) {
+                            let mut luts = [[0.0f32; 256]; 3];
+                            let mut out = [0.0f64; 4];
+                            let mut any_non_id = false;
+                            for i in 0..256 {
+                                let x = i as f64 / 255.0;
+                                let y = if f.eval(&[x], &mut out) >= 1 {
+                                    out[0].clamp(0.0, 1.0)
+                                } else {
+                                    x
+                                };
+                                if (y - x).abs() > 1e-4 {
+                                    any_non_id = true;
+                                }
+                                luts[0][i] = y as f32;
+                                luts[1][i] = y as f32;
+                                luts[2][i] = y as f32;
+                            }
+                            self.state.transfer =
+                                if any_non_id { Some(Arc::new(luts)) } else { None };
+                        }
+                    }
+                }
+            }
+        }
         if let Some(sm_raw) = gs.dict_get(b"SMask") {
             if let Ok(sm_obj) = self.doc.resolve(sm_raw) {
                 if sm_obj.as_name() == Some(b"None") || sm_obj.is_null() {
@@ -5409,6 +5498,13 @@ impl<'a> Interpreter<'a> {
             }
         }
 
+        // Guard against non-cached exponential acyclic Form XObject DAGs (`2^d` DoS)
+        const MAX_TOTAL_FORM_CALLS: usize = 100_000;
+        if self.total_form_calls >= MAX_TOTAL_FORM_CALLS {
+            return;
+        }
+        self.total_form_calls += 1;
+
         let saved_state = self.state.clone();
         let saved_path = std::mem::take(&mut self.path);
         let saved_clip = self.pending_clip.take();
@@ -5649,6 +5745,26 @@ impl<'a> Interpreter<'a> {
         if w > 500_000 || h > 500_000 {
             return;
         }
+        // Early pre-decode culling: if the transformed image quad is completely outside the active
+        // clip/page bounding box, skip decoding the compressed JPX/JPEG/Flate stream altogether!
+        let p0 = self.state.ctm.transform(0.0, 0.0);
+        let p1 = self.state.ctm.transform(1.0, 0.0);
+        let p2 = self.state.ctm.transform(1.0, 1.0);
+        let p3 = self.state.ctm.transform(0.0, 1.0);
+        let img_min_x = p0.0.min(p1.0).min(p2.0).min(p3.0);
+        let img_max_x = p0.0.max(p1.0).max(p2.0).max(p3.0);
+        let img_min_y = p0.1.min(p1.1).min(p2.1).min(p3.1);
+        let img_max_y = p0.1.max(p1.1).max(p2.1).max(p3.1);
+        let cb = self.clip_bbox();
+        if img_max_x <= cb[0] as f64
+            || img_min_x >= cb[2] as f64
+            || img_max_y <= cb[1] as f64
+            || img_min_y >= cb[3] as f64
+        {
+            return;
+        }
+        let screen_w = (p1.0 - p0.0).hypot(p1.1 - p0.1);
+        let screen_h = (p3.0 - p0.0).hypot(p3.1 - p0.1);
         // Direct `/JPXDecode` fast path: supports omitted `/ColorSpace`/`/BitsPerComponent` (ISO 32000 §7.4.9)
         // and native JPEG 2000 multi-resolution DWT downscaling for giant images (e.g. 12608×16806)!
         let is_direct_jpx = dict_get(&st.dict, b"Filter")
@@ -5668,14 +5784,7 @@ impl<'a> Interpreter<'a> {
                 .and_then(|o| self.doc.resolve(o).ok())
                 .and_then(|o| o.as_i64())
                 .map(|v| v.clamp(1, 16) as usize);
-            // Compute true on-screen pixel footprint of the image (2× Nyquist floor) so
-            // multi-resolution JPEG 2000 DWT can skip unnecessarily fine high-res levels!
-            let p0 = self.state.ctm.transform(0.0, 0.0);
-            let px_e = self.state.ctm.transform(1.0, 0.0);
-            let py_e = self.state.ctm.transform(0.0, 1.0);
-            let screen_span = (px_e.0 - p0.0)
-                .hypot(px_e.1 - p0.1)
-                .max((py_e.0 - p0.0).hypot(py_e.1 - p0.1));
+            let screen_span = screen_w.max(screen_h);
             let hint = ((screen_span * 1.5).ceil() as usize)
                 .clamp(256, self.surface.width.max(self.surface.height).max(1024));
             let Ok(jpx_img) = crate::filter::jpx::decode_jpx_image(
@@ -5803,6 +5912,46 @@ impl<'a> Interpreter<'a> {
             self.draw_giant_flate_image(st, w as usize, h as usize, resources);
             return;
         }
+        // Exact 1/2× and 1/4× box-IDCT fast path for large direct `/DCTDecode` JPEGs drawn much
+        // smaller than native resolution (e.g. 4084×2533 photo drawn at 707×438 in `1449238:1`!).
+        let direct_dct = dict_get(&st.dict, b"Filter")
+            .and_then(|o| self.doc.resolve(o).ok())
+            .map(|o| match o {
+                PdfObj::Name(n) => n == b"DCTDecode" || n == b"DCT",
+                PdfObj::Array(a) if a.len() == 1 => {
+                    matches!(a[0].as_name(), Some(b"DCTDecode" | b"DCT"))
+                }
+                _ => false,
+            })
+            .unwrap_or(false);
+        if direct_dct
+            && !is_img_mask
+            && pixels <= MAX_IMAGE_PIXELS
+            && pixels >= 250_000
+            && w >= 256
+            && h >= 256
+            && dict_get(&st.dict, b"DecodeParms").is_none()
+        {
+            let ratio_x = w as f64 / screen_w.max(1.0);
+            let ratio_y = h as f64 / screen_h.max(1.0);
+            let scale_shift = if ratio_x >= 6.0 && ratio_y >= 6.0 {
+                2
+            } else if ratio_x >= 3.0 && ratio_y >= 3.0 {
+                1
+            } else {
+                0
+            };
+            if scale_shift > 0 {
+                let payload = self.doc.stream_decrypted_bytes(st);
+                if let Ok((dw, dh, _nf, data)) =
+                    crate::filter::jpeg::decode_jpeg_scaled(&payload, scale_shift, 256 * 1024 * 1024)
+                {
+                    self.blit_image(&st.dict, &data, dw, dh, resources);
+                    return;
+                }
+            }
+        }
+
         let Ok(decoded) = self.doc.decode_stream(st, 256 * 1024 * 1024) else {
             return;
         };
@@ -6317,13 +6466,12 @@ impl<'a> Interpreter<'a> {
                                 for py in py_start..py_end {
                                     let wy = ((py + 1) as f64).min(y_bot) - (py as f64).max(y_top);
                                     if wy <= 0.0 { continue; }
-                                    let entry = if let Some(last) = local_py.last_mut().filter(|e| e.0 == py) {
-                                        last
-                                    } else if let Some(found) = local_py.iter_mut().find(|e| e.0 == py) {
-                                        found
+                                    let entry = if let Some(idx_e) = local_py.iter().rposition(|e| e.0 == py) {
+                                        &mut local_py[idx_e]
                                     } else {
+                                        let idx_e = local_py.len();
                                         local_py.push((py, vec![[0.0f64; 4]; dst_w], 0.0));
-                                        local_py.last_mut().unwrap()
+                                        &mut local_py[idx_e]
                                     };
                                     entry.2 += wy;
                                     for c in 0..dst_w {
@@ -6428,13 +6576,12 @@ impl<'a> Interpreter<'a> {
                         for py in py_start..py_end {
                             let wy = ((py + 1) as f64).min(y_bot) - (py as f64).max(y_top);
                             if wy <= 0.0 { continue; }
-                            let entry = if let Some(last) = local_py.last_mut().filter(|e| e.0 == py) {
-                                last
-                            } else if let Some(found) = local_py.iter_mut().find(|e| e.0 == py) {
-                                found
+                            let entry = if let Some(idx_e) = local_py.iter().rposition(|e| e.0 == py) {
+                                &mut local_py[idx_e]
                             } else {
+                                let idx_e = local_py.len();
                                 local_py.push((py, vec![[0.0f64; 4]; dst_w], 0.0));
-                                local_py.last_mut().unwrap()
+                                &mut local_py[idx_e]
                             };
                             entry.2 += wy;
                             for c in 0..dst_w {
@@ -7520,6 +7667,19 @@ impl<'a> Interpreter<'a> {
             && (decode[1].1 - 1.0).abs() < 1e-6
             && (decode[2].0 - 0.0).abs() < 1e-6
             && (decode[2].1 - 1.0).abs() < 1e-6;
+        let fast_cmyk8_src = !is_mask
+            && ncomp == 4
+            && bpc == 8
+            && matches!(cs, ColorSpace::DeviceCMYK)
+            && decode.len() >= 4
+            && (decode[0].0 - 0.0).abs() < 1e-6
+            && (decode[0].1 - 1.0).abs() < 1e-6
+            && (decode[1].0 - 0.0).abs() < 1e-6
+            && (decode[1].1 - 1.0).abs() < 1e-6
+            && (decode[2].0 - 0.0).abs() < 1e-6
+            && (decode[2].1 - 1.0).abs() < 1e-6
+            && (decode[3].0 - 0.0).abs() < 1e-6
+            && (decode[3].1 - 1.0).abs() < 1e-6;
 
         // If an ImageMask is painted with a Pattern fill (`issue13372`, `issue13561_reduced`),
         // collect the exact mask coverage into a `CoverageMask` and paint with `paint_pattern`!
@@ -7646,6 +7806,49 @@ impl<'a> Interpreter<'a> {
                             let ix1 = ((u_hi * eff_w as f64).ceil() as usize).clamp(ix0 + 1, eff_w);
                             let step_x = ((ix1 - ix0) / 8).max(1);
                             let step_y = ((iy1 - iy0) / 8).max(1);
+
+                            // Ultra-fast DeviceCMYK 8-bit box filter: average C,M,Y,K in integer
+                            // first and run the tetralineal SWOP LUT ONCE per output pixel!
+                            if fast_cmyk8_src
+                                && ck_opt.is_none()
+                                && em_opt.is_none()
+                                && ism_opt.is_none()
+                                && img_matte.is_none()
+                            {
+                                let (mut cs_u, mut ms_u, mut ys_u, mut ks_u, mut cnt_u) =
+                                    (0u32, 0u32, 0u32, 0u32, 0u32);
+                                let mut ey = iy0;
+                                while ey < iy1 {
+                                    let iy = ((ey * ih) / eff_h).min(ih - 1);
+                                    let roff = iy * row_bytes;
+                                    let mut ex = ix0;
+                                    while ex < ix1 {
+                                        let ix = ((ex * iw) / eff_w).min(iw - 1);
+                                        let off = roff + ix * 4;
+                                        if off + 4 <= data.len() {
+                                            cs_u += data[off] as u32;
+                                            ms_u += data[off + 1] as u32;
+                                            ys_u += data[off + 2] as u32;
+                                            ks_u += data[off + 3] as u32;
+                                            cnt_u += 1;
+                                        }
+                                        ex += step_x;
+                                    }
+                                    ey += step_y;
+                                }
+                                if cnt_u > 0 {
+                                    let inv_n = 1.0 / (cnt_u as f64 * 255.0);
+                                    let rgb = crate::color::cmyk_swop_to_srgb(
+                                        cs_u as f64 * inv_n,
+                                        ms_u as f64 * inv_n,
+                                        ys_u as f64 * inv_n,
+                                        ks_u as f64 * inv_n,
+                                    );
+                                    let cov = (frac_x * frac_y).clamp(0.0, 1.0);
+                                    write_px(srow + px, rgb, cov * clip_a, fill_alpha);
+                                }
+                                continue;
+                            }
 
                             let mut r_sum = 0.0f32;
                             let mut g_sum = 0.0f32;
@@ -10149,7 +10352,9 @@ impl<'a> Interpreter<'a> {
             self.flush_pending_clip_fill();
         }
         if self.ensure_active_font(resources) {
-            let cached = self.active_font.take().unwrap();
+            let Some(cached) = self.active_font.take() else {
+                return None;
+            };
             let font = &cached.2;
             // Ultra-fast fused subpixel text loop for simple 1-byte fonts (handles `Plain`, `Hex`,
             // AND `[...] TJ` in ONE single same-pixel-batched pass with ZERO `sqrt()` and ZERO dead `text_matrix` writes!)
@@ -11118,11 +11323,11 @@ impl<'a> Interpreter<'a> {
         cuts.push(0usize);
         for t in 1..target_chunks {
             let approx = t * step;
-            if approx <= *cuts.last().unwrap() + 65536 {
+            if approx <= cuts.last().copied().unwrap_or(0) + 65536 {
                 continue;
             }
             if let Some(c) = find_subpath_end_cut(slice, approx, end) {
-                if c > *cuts.last().unwrap() + 65536 && c + 1024 < end {
+                if c > cuts.last().copied().unwrap_or(0) + 65536 && c + 1024 < end {
                     cuts.push(c);
                 }
             }

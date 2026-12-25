@@ -1759,7 +1759,7 @@ fn decode_subband_i32(sb: &SubbandGeom, cb_style: u8) -> Vec<i32> {
     let num_bps = (sb.guard_bits as u32 + sb.step_exp as u32).saturating_sub(1);
 
     let ncb_total = sb.ncbx * sb.ncby;
-    if ncb_total >= 4 && sw * sh >= 16_384 {
+    if ncb_total >= 4 {
         let out_ptr = out.as_mut_ptr() as usize;
         let n_threads = crate::pool::num_threads().min(ncb_total);
         let per = (ncb_total + n_threads - 1) / n_threads;
@@ -1852,7 +1852,7 @@ fn decode_subband_f64(sb: &SubbandGeom, cb_style: u8, bpc: u8) -> Vec<f64> {
         * (1.0 + sb.step_mant as f64 / 2048.0);
 
     let ncb_total = sb.ncbx * sb.ncby;
-    if ncb_total >= 4 && sw * sh >= 16_384 {
+    if ncb_total >= 4 {
         let out_ptr = out.as_mut_ptr() as usize;
         let n_threads = crate::pool::num_threads().min(ncb_total);
         let per = (ncb_total + n_threads - 1) / n_threads;
@@ -1977,27 +1977,92 @@ fn reconstruct_component(
 
             // Horizontal 1D IDWT on low-y rows (LL+HL -> top) and high-y rows (LH+HH -> bottom)
             let mut top = vec![0i32; ll_h * nw];
-            for y in 0..ll_h {
-                let l_row = &ll[y * ll_w..(y + 1) * ll_w];
-                let h_row = &hl[y * hl_w..(y + 1) * hl_w];
-                idwt_1d_53(l_row, h_row, &mut top[y * nw..(y + 1) * nw], cas_x);
-            }
             let mut bot = vec![0i32; lh_h * nw];
-            for y in 0..lh_h {
-                let l_row = &lh[y * ll_w..(y + 1) * ll_w];
-                let h_row = &hh[y * hl_w..(y + 1) * hl_w];
-                idwt_1d_53(l_row, h_row, &mut bot[y * nw..(y + 1) * nw], cas_x);
+            if nw * nh >= 32_768 && ll_h >= 16 {
+                let n_threads = crate::pool::num_threads();
+                let ll_ref = &ll;
+                let hl_ref = &hl;
+                let lh_ref = &lh;
+                let hh_ref = &hh;
+                let top_ptr = top.as_mut_ptr() as usize;
+                let bot_ptr = bot.as_mut_ptr() as usize;
+                let rows_t = (ll_h + n_threads - 1) / n_threads;
+                let n_bt = (ll_h + rows_t - 1) / rows_t;
+                crate::pool::parallel_for(n_bt, |tid| {
+                    let y0 = tid * rows_t;
+                    let y1 = (y0 + rows_t).min(ll_h);
+                    for y in y0..y1 {
+                        let l_row = &ll_ref[y * ll_w..(y + 1) * ll_w];
+                        let h_row = &hl_ref[y * hl_w..(y + 1) * hl_w];
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut((top_ptr as *mut i32).add(y * nw), nw)
+                        };
+                        idwt_1d_53(l_row, h_row, dst, cas_x);
+                    }
+                });
+                let rows_b = (lh_h + n_threads - 1) / n_threads;
+                let n_bb = (lh_h + rows_b - 1) / rows_b;
+                crate::pool::parallel_for(n_bb, |tid| {
+                    let y0 = tid * rows_b;
+                    let y1 = (y0 + rows_b).min(lh_h);
+                    for y in y0..y1 {
+                        let l_row = &lh_ref[y * ll_w..(y + 1) * ll_w];
+                        let h_row = &hh_ref[y * hl_w..(y + 1) * hl_w];
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut((bot_ptr as *mut i32).add(y * nw), nw)
+                        };
+                        idwt_1d_53(l_row, h_row, dst, cas_x);
+                    }
+                });
+            } else {
+                for y in 0..ll_h {
+                    let l_row = &ll[y * ll_w..(y + 1) * ll_w];
+                    let h_row = &hl[y * hl_w..(y + 1) * hl_w];
+                    idwt_1d_53(l_row, h_row, &mut top[y * nw..(y + 1) * nw], cas_x);
+                }
+                for y in 0..lh_h {
+                    let l_row = &lh[y * ll_w..(y + 1) * ll_w];
+                    let h_row = &hh[y * hl_w..(y + 1) * hl_w];
+                    idwt_1d_53(l_row, h_row, &mut bot[y * nw..(y + 1) * nw], cas_x);
+                }
             }
             // Vertical 1D IDWT per column
             let mut next = vec![0i32; nh * nw];
-            let mut col_l = vec![0i32; ll_h];
-            let mut col_h = vec![0i32; lh_h];
-            let mut col_out = vec![0i32; nh];
-            for x in 0..nw {
-                for y in 0..ll_h { col_l[y] = top[y * nw + x]; }
-                for y in 0..lh_h { col_h[y] = bot[y * nw + x]; }
-                idwt_1d_53(&col_l, &col_h, &mut col_out, cas_y);
-                for y in 0..nh { next[y * nw + x] = col_out[y]; }
+            if nw * nh >= 32_768 && nw >= 32 {
+                let n_threads = crate::pool::num_threads().min(nw);
+                let cols_per = (nw + n_threads - 1) / n_threads;
+                let n_bands = (nw + cols_per - 1) / cols_per;
+                let top_ref = &top;
+                let bot_ref = &bot;
+                let next_ptr = next.as_mut_ptr() as usize;
+                crate::pool::parallel_for(n_bands, |tid| {
+                    let x0 = tid * cols_per;
+                    let x1 = (x0 + cols_per).min(nw);
+                    let mut col_l = vec![0i32; ll_h];
+                    let mut col_h = vec![0i32; lh_h];
+                    let mut col_out = vec![0i32; nh];
+                    for x in x0..x1 {
+                        for y in 0..ll_h { col_l[y] = top_ref[y * nw + x]; }
+                        for y in 0..lh_h { col_h[y] = bot_ref[y * nw + x]; }
+                        idwt_1d_53(&col_l, &col_h, &mut col_out, cas_y);
+                        unsafe {
+                            let base = next_ptr as *mut i32;
+                            for y in 0..nh {
+                                *base.add(y * nw + x) = col_out[y];
+                            }
+                        }
+                    }
+                });
+            } else {
+                let mut col_l = vec![0i32; ll_h];
+                let mut col_h = vec![0i32; lh_h];
+                let mut col_out = vec![0i32; nh];
+                for x in 0..nw {
+                    for y in 0..ll_h { col_l[y] = top[y * nw + x]; }
+                    for y in 0..lh_h { col_h[y] = bot[y * nw + x]; }
+                    idwt_1d_53(&col_l, &col_h, &mut col_out, cas_y);
+                    for y in 0..nh { next[y * nw + x] = col_out[y]; }
+                }
             }
             ll = next;
             ll_w = nw;
@@ -2027,26 +2092,91 @@ fn reconstruct_component(
             let cas_y = (rg.y0 & 1) as usize;
 
             let mut top = vec![0.0f64; ll_h * nw];
-            for y in 0..ll_h {
-                let l_row = &ll[y * ll_w..(y + 1) * ll_w];
-                let h_row = &hl[y * hl_w..(y + 1) * hl_w];
-                idwt_1d_97(l_row, h_row, &mut top[y * nw..(y + 1) * nw], cas_x);
-            }
             let mut bot = vec![0.0f64; lh_h * nw];
-            for y in 0..lh_h {
-                let l_row = &lh[y * ll_w..(y + 1) * ll_w];
-                let h_row = &hh[y * hl_w..(y + 1) * hl_w];
-                idwt_1d_97(l_row, h_row, &mut bot[y * nw..(y + 1) * nw], cas_x);
+            if nw * nh >= 32_768 && ll_h >= 16 {
+                let n_threads = crate::pool::num_threads();
+                let ll_ref = &ll;
+                let hl_ref = &hl;
+                let lh_ref = &lh;
+                let hh_ref = &hh;
+                let top_ptr = top.as_mut_ptr() as usize;
+                let bot_ptr = bot.as_mut_ptr() as usize;
+                let rows_t = (ll_h + n_threads - 1) / n_threads;
+                let n_bt = (ll_h + rows_t - 1) / rows_t;
+                crate::pool::parallel_for(n_bt, |tid| {
+                    let y0 = tid * rows_t;
+                    let y1 = (y0 + rows_t).min(ll_h);
+                    for y in y0..y1 {
+                        let l_row = &ll_ref[y * ll_w..(y + 1) * ll_w];
+                        let h_row = &hl_ref[y * hl_w..(y + 1) * hl_w];
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut((top_ptr as *mut f64).add(y * nw), nw)
+                        };
+                        idwt_1d_97(l_row, h_row, dst, cas_x);
+                    }
+                });
+                let rows_b = (lh_h + n_threads - 1) / n_threads;
+                let n_bb = (lh_h + rows_b - 1) / rows_b;
+                crate::pool::parallel_for(n_bb, |tid| {
+                    let y0 = tid * rows_b;
+                    let y1 = (y0 + rows_b).min(lh_h);
+                    for y in y0..y1 {
+                        let l_row = &lh_ref[y * ll_w..(y + 1) * ll_w];
+                        let h_row = &hh_ref[y * hl_w..(y + 1) * hl_w];
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut((bot_ptr as *mut f64).add(y * nw), nw)
+                        };
+                        idwt_1d_97(l_row, h_row, dst, cas_x);
+                    }
+                });
+            } else {
+                for y in 0..ll_h {
+                    let l_row = &ll[y * ll_w..(y + 1) * ll_w];
+                    let h_row = &hl[y * hl_w..(y + 1) * hl_w];
+                    idwt_1d_97(l_row, h_row, &mut top[y * nw..(y + 1) * nw], cas_x);
+                }
+                for y in 0..lh_h {
+                    let l_row = &lh[y * ll_w..(y + 1) * ll_w];
+                    let h_row = &hh[y * hl_w..(y + 1) * hl_w];
+                    idwt_1d_97(l_row, h_row, &mut bot[y * nw..(y + 1) * nw], cas_x);
+                }
             }
             let mut next = vec![0.0f64; nh * nw];
-            let mut col_l = vec![0.0f64; ll_h];
-            let mut col_h = vec![0.0f64; lh_h];
-            let mut col_out = vec![0.0f64; nh];
-            for x in 0..nw {
-                for y in 0..ll_h { col_l[y] = top[y * nw + x]; }
-                for y in 0..lh_h { col_h[y] = bot[y * nw + x]; }
-                idwt_1d_97(&col_l, &col_h, &mut col_out, cas_y);
-                for y in 0..nh { next[y * nw + x] = col_out[y]; }
+            if nw * nh >= 32_768 && nw >= 32 {
+                let n_threads = crate::pool::num_threads().min(nw);
+                let cols_per = (nw + n_threads - 1) / n_threads;
+                let n_bands = (nw + cols_per - 1) / cols_per;
+                let top_ref = &top;
+                let bot_ref = &bot;
+                let next_ptr = next.as_mut_ptr() as usize;
+                crate::pool::parallel_for(n_bands, |tid| {
+                    let x0 = tid * cols_per;
+                    let x1 = (x0 + cols_per).min(nw);
+                    let mut col_l = vec![0.0f64; ll_h];
+                    let mut col_h = vec![0.0f64; lh_h];
+                    let mut col_out = vec![0.0f64; nh];
+                    for x in x0..x1 {
+                        for y in 0..ll_h { col_l[y] = top_ref[y * nw + x]; }
+                        for y in 0..lh_h { col_h[y] = bot_ref[y * nw + x]; }
+                        idwt_1d_97(&col_l, &col_h, &mut col_out, cas_y);
+                        unsafe {
+                            let base = next_ptr as *mut f64;
+                            for y in 0..nh {
+                                *base.add(y * nw + x) = col_out[y];
+                            }
+                        }
+                    }
+                });
+            } else {
+                let mut col_l = vec![0.0f64; ll_h];
+                let mut col_h = vec![0.0f64; lh_h];
+                let mut col_out = vec![0.0f64; nh];
+                for x in 0..nw {
+                    for y in 0..ll_h { col_l[y] = top[y * nw + x]; }
+                    for y in 0..lh_h { col_h[y] = bot[y * nw + x]; }
+                    idwt_1d_97(&col_l, &col_h, &mut col_out, cas_y);
+                    for y in 0..nh { next[y * nw + x] = col_out[y]; }
+                }
             }
             ll = next;
             ll_w = nw;
@@ -2616,13 +2746,38 @@ pub fn decode_jpx_image(
     let mut data = vec![0u8; total_bytes];
 
     if target_bpc == 8 {
-        for y in 0..out_h {
-            let drow = y * row_bytes;
-            let srow = y * out_w;
-            for x in 0..out_w {
-                for c in 0..out_ncomp {
-                    let v = (final_planes[c][srow + x] * scale).round().clamp(0.0, 255.0) as u8;
-                    data[drow + x * out_ncomp + c] = v;
+        if out_w * out_h >= 65_536 && out_h >= 16 {
+            let n_threads = crate::pool::num_threads().min(out_h);
+            let rows_per = (out_h + n_threads - 1) / n_threads;
+            let n_bands = (out_h + rows_per - 1) / rows_per;
+            let planes_ref = &final_planes;
+            let data_ptr = data.as_mut_ptr() as usize;
+            crate::pool::parallel_for(n_bands, |tid| {
+                let y0 = tid * rows_per;
+                let y1 = (y0 + rows_per).min(out_h);
+                for y in y0..y1 {
+                    let drow = y * row_bytes;
+                    let srow = y * out_w;
+                    let out_row = unsafe {
+                        std::slice::from_raw_parts_mut((data_ptr as *mut u8).add(drow), row_bytes)
+                    };
+                    for x in 0..out_w {
+                        for c in 0..out_ncomp {
+                            let v = (planes_ref[c][srow + x] * scale).round().clamp(0.0, 255.0) as u8;
+                            out_row[x * out_ncomp + c] = v;
+                        }
+                    }
+                }
+            });
+        } else {
+            for y in 0..out_h {
+                let drow = y * row_bytes;
+                let srow = y * out_w;
+                for x in 0..out_w {
+                    for c in 0..out_ncomp {
+                        let v = (final_planes[c][srow + x] * scale).round().clamp(0.0, 255.0) as u8;
+                        data[drow + x * out_ncomp + c] = v;
+                    }
                 }
             }
         }
