@@ -69,15 +69,20 @@ impl Matrix {
     }
 }
 
-/// Active pixel clipping mask with tight bounding box and per-row active spans
-/// for O(perimeter) ring-only clip updates (`cebolla`).
+/// Active pixel clipping mask with tight bounding box, zero-alloc analytical rectangle
+/// fast-path (`rect.is_some() && alpha.is_empty()`), and per-row active spans for
+/// O(perimeter) ring-only clip updates (`cebolla`).
 #[derive(Clone)]
 pub struct ClipMask {
     pub width: usize,
     pub height: usize,
     /// Bounding box `[x0, y0, x1, y1)` where `alpha > 0`.
     pub bbox: [usize; 4],
+    /// Exact analytical axis-aligned rectangle clip `[min_x, min_y, max_x, max_y]` in device px.
+    /// When `alpha.is_empty()`, this clip is purely this rectangle (0 heap bytes!).
+    pub rect: Option<[f64; 4]>,
     /// Per-row tight active column range `[row_x0[y]..row_x1[y])` where `alpha > 0`.
+    /// Empty while `alpha.is_empty()`.
     pub row_x0: Vec<usize>,
     pub row_x1: Vec<usize>,
     pub alpha: Vec<f32>,
@@ -89,15 +94,181 @@ impl ClipMask {
             width,
             height,
             bbox: [0, 0, width, height],
-            row_x0: vec![0; height],
-            row_x1: vec![width; height],
-            alpha: vec![1.0f32; width * height],
+            rect: Some([0.0, 0.0, width as f64, height as f64]),
+            row_x0: Vec::new(),
+            row_x1: Vec::new(),
+            alpha: Vec::new(),
         }
     }
 
-    #[inline]
+    pub fn from_rect(width: usize, height: usize, r: [f64; 4]) -> Self {
+        let rx0 = r[0].clamp(0.0, width as f64);
+        let ry0 = r[1].clamp(0.0, height as f64);
+        let rx1 = r[2].clamp(0.0, width as f64);
+        let ry1 = r[3].clamp(0.0, height as f64);
+        if rx1 <= rx0 + 1e-6 || ry1 <= ry0 + 1e-6 {
+            return Self {
+                width,
+                height,
+                bbox: [0, 0, 0, 0],
+                rect: Some([0.0, 0.0, 0.0, 0.0]),
+                row_x0: Vec::new(),
+                row_x1: Vec::new(),
+                alpha: Vec::new(),
+            };
+        }
+        let bx0 = (rx0.floor() as usize).min(width);
+        let by0 = (ry0.floor() as usize).min(height);
+        let bx1 = (rx1.ceil() as usize).min(width);
+        let by1 = (ry1.ceil() as usize).min(height);
+        Self {
+            width,
+            height,
+            bbox: [bx0, by0, bx1, by1],
+            rect: Some([rx0, ry0, rx1, ry1]),
+            row_x0: Vec::new(),
+            row_x1: Vec::new(),
+            alpha: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.bbox[0] >= self.bbox[2] || self.bbox[1] >= self.bbox[3]
+    }
+
+    #[inline(always)]
+    pub fn is_rect(&self) -> bool {
+        self.alpha.is_empty()
+    }
+
+    /// Intersect in-place with an axis-aligned rectangle `[min_x, min_y, max_x, max_y]`.
+    /// Returns `true` if handled in O(1) zero-alloc rect mode; returns `false` if `alpha` is
+    /// already materialized as a bitmap.
+    pub fn intersect_rect(&mut self, r: [f64; 4]) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        if !self.alpha.is_empty() {
+            return false;
+        }
+        let cur = self
+            .rect
+            .unwrap_or([0.0, 0.0, self.width as f64, self.height as f64]);
+        let nx0 = cur[0].max(r[0]).clamp(0.0, self.width as f64);
+        let ny0 = cur[1].max(r[1]).clamp(0.0, self.height as f64);
+        let nx1 = cur[2].min(r[2]).clamp(0.0, self.width as f64);
+        let ny1 = cur[3].min(r[3]).clamp(0.0, self.height as f64);
+        if nx1 <= nx0 + 1e-6 || ny1 <= ny0 + 1e-6 {
+            self.rect = Some([0.0, 0.0, 0.0, 0.0]);
+            self.bbox = [0, 0, 0, 0];
+        } else {
+            self.rect = Some([nx0, ny0, nx1, ny1]);
+            self.bbox = [
+                (nx0.floor() as usize).min(self.width),
+                (ny0.floor() as usize).min(self.height),
+                (nx1.ceil() as usize).min(self.width),
+                (ny1.ceil() as usize).min(self.height),
+            ];
+        }
+        true
+    }
+
+    /// Convert a zero-alloc rectangular clip into a dense pixel bitmap (called lazily only
+    /// when a non-rectangular clip path is intersected onto it).
+    pub fn materialize(&mut self) {
+        if !self.alpha.is_empty() || self.is_empty() {
+            return;
+        }
+        let w = self.width;
+        let h = self.height;
+        let [rx0, ry0, rx1, ry1] = self
+            .rect
+            .take()
+            .unwrap_or([0.0, 0.0, w as f64, h as f64]);
+        let full_cov = rx0 <= 1e-6 && ry0 <= 1e-6 && rx1 >= w as f64 - 1e-6 && ry1 >= h as f64 - 1e-6;
+        if full_cov {
+            self.alpha = vec![1.0f32; w * h];
+            self.row_x0 = vec![0; h];
+            self.row_x1 = vec![w; h];
+            self.bbox = [0, 0, w, h];
+            return;
+        }
+        self.alpha = vec![0.0f32; w * h];
+        self.row_x0 = vec![w; h];
+        self.row_x1 = vec![0; h];
+        let [bx0, by0, bx1, by1] = self.bbox;
+        let mut nx0 = w;
+        let mut ny0 = h;
+        let mut nx1 = 0usize;
+        let mut ny1 = 0usize;
+        for py in by0..by1 {
+            let cy = (ry1.min((py + 1) as f64) - ry0.max(py as f64)).clamp(0.0, 1.0);
+            if cy <= 1e-6 {
+                continue;
+            }
+            let row = py * w;
+            let mut r_lo = w;
+            let mut r_hi = 0usize;
+            for px in bx0..bx1 {
+                let cx = (rx1.min((px + 1) as f64) - rx0.max(px as f64)).clamp(0.0, 1.0);
+                let cov = (cx * cy) as f32;
+                if cov > 1e-6 {
+                    self.alpha[row + px] = cov;
+                    if px < r_lo { r_lo = px; }
+                    if px + 1 > r_hi { r_hi = px + 1; }
+                }
+            }
+            self.row_x0[py] = r_lo;
+            self.row_x1[py] = r_hi;
+            if r_lo < r_hi {
+                nx0 = nx0.min(r_lo);
+                nx1 = nx1.max(r_hi);
+                ny0 = ny0.min(py);
+                ny1 = ny1.max(py + 1);
+            }
+        }
+        self.bbox = if nx0 < nx1 && ny0 < ny1 {
+            [nx0, ny0, nx1, ny1]
+        } else {
+            [0, 0, 0, 0]
+        };
+    }
+
+    #[inline(always)]
+    pub fn alpha_at(&self, px: usize, py: usize) -> f32 {
+        if self.alpha.is_empty() {
+            if let Some([rx0, ry0, rx1, ry1]) = self.rect {
+                let cx = (rx1.min((px + 1) as f64) - rx0.max(px as f64)).clamp(0.0, 1.0);
+                let cy = (ry1.min((py + 1) as f64) - ry0.max(py as f64)).clamp(0.0, 1.0);
+                return (cx * cy) as f32;
+            }
+            return 0.0;
+        }
+        self.alpha[py * self.width + px]
+    }
+
+    #[inline(always)]
+    pub fn alpha_at_idx(&self, idx: usize) -> f32 {
+        if self.alpha.is_empty() {
+            if self.width == 0 {
+                return 0.0;
+            }
+            let py = idx / self.width;
+            let px = idx - py * self.width;
+            return self.alpha_at(px, py);
+        }
+        self.alpha[idx]
+    }
+
+    #[inline]
+    pub fn translated_rect(&self, dx: f64, dy: f64, new_w: usize, new_h: usize) -> Option<Self> {
+        if self.alpha.is_empty() {
+            if let Some([rx0, ry0, rx1, ry1]) = self.rect {
+                return Some(Self::from_rect(new_w, new_h, [rx0 + dx, ry0 + dy, rx1 + dx, ry1 + dy]));
+            }
+        }
+        None
     }
 }
 

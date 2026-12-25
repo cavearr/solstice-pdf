@@ -132,10 +132,38 @@ pub fn paint_pattern(
                 None => true,
             };
 
-            // General Pyramid/Mipmap Tiling Pattern Engine for recursive or massive tiling patterns
+            // General Pyramid/Mipmap Tiling Pattern Engine for recursive or massive vector-only tiling patterns
             // (supports arbitrary curves, polygons, strokes, rotations, NonZero/EvenOdd, and nested DAGs).
             if (has_sub_patterns || tile_count_huge) && paint_type == 1 && pat_obj_num != 0 {
                 if render_pattern_pyramid(interp, pat_obj_num, full_pat_ctm, mask, opacity) {
+                    return Ok(());
+                }
+            }
+
+            // Fast exact Tile-Once-Blit-Parallel engine for non-overlapping PatternType 1 cells
+            // (handles Image/Form `Do`, text, shadings, huge tile counts `4106394`/`7868020`, and 4000px `7384872`!):
+            let bb_w = (bb[2] - bb[0]).abs();
+            let bb_h = (bb[3] - bb[1]).abs();
+            if !has_sub_patterns
+                && bb_w > 1e-9
+                && bb_h > 1e-9
+                && bb_w <= xstep + 1e-4
+                && bb_h <= ystep + 1e-4
+            {
+                if render_single_tile_and_repeat(
+                    interp,
+                    st,
+                    &pat_res,
+                    pat_obj_num,
+                    paint_type,
+                    bb,
+                    xstep,
+                    ystep,
+                    full_pat_ctm,
+                    mask,
+                    opacity,
+                    is_stroke,
+                )? {
                     return Ok(());
                 }
             }
@@ -238,6 +266,7 @@ pub fn paint_pattern(
                         width: w,
                         height: h,
                         bbox: [tile_cov.x0, tile_cov.y0, tile_cov.x1, tile_cov.y1],
+                        rect: None,
                         row_x0,
                         row_x1,
                         alpha: clip_alpha,
@@ -281,7 +310,7 @@ pub fn paint_pattern(
                         continue;
                     }
                     if let Some(cl) = &clip_ref {
-                        cov *= cl.alpha[srow + px];
+                        cov *= cl.alpha_at(px, py);
                         if cov <= 0.0 {
                             continue;
                         }
@@ -1060,7 +1089,7 @@ fn render_pattern_pyramid(
             }
             let px = mask.x0 + dc;
             if let Some(cl) = &clip_ref {
-                cov *= cl.alpha[srow + px];
+                cov *= cl.alpha_at(px, py);
                 if cov <= 0.0 {
                     continue;
                 }
@@ -1687,4 +1716,334 @@ fn read_pat_bbox(doc: &Document, pat_obj: &PdfObj, xstep: f64, ystep: f64) -> [f
             [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
         })
         .unwrap_or([0.0, 0.0, xstep, ystep])
+}
+
+/// Fast exact Tile-Once-Blit-Parallel renderer for non-overlapping `PatternType 1` cells.
+/// Renders the pattern cell ONCE into a compact `tw × th` RGBA buffer via the full `Interpreter`
+/// (supporting Image/Form `Do`, text, shadings, paths, clips, PaintType 1 & 2) and tiles it
+/// across `mask` in parallel across all CPU cores!
+#[allow(clippy::too_many_arguments)]
+fn render_single_tile_and_repeat(
+    interp: &mut Interpreter<'_>,
+    st: &crate::pdf::object::PdfStream,
+    pat_res: &PdfObj,
+    pat_obj_num: u32,
+    paint_type: i64,
+    bb: [f64; 4],
+    xstep: f64,
+    ystep: f64,
+    full_pat_ctm: Matrix,
+    mask: &CoverageMask,
+    opacity: f32,
+    is_stroke: bool,
+) -> Result<bool> {
+    let Some(inv_pat) = full_pat_ctm.invert() else {
+        return Ok(false);
+    };
+    let bb_w = (bb[2] - bb[0]).max(1e-9);
+    let bb_h = (bb[3] - bb[1]).max(1e-9);
+    let tx_px = (full_pat_ctm.0[0] * bb_w).hypot(full_pat_ctm.0[1] * bb_w);
+    let ty_px = (full_pat_ctm.0[2] * bb_h).hypot(full_pat_ctm.0[3] * bb_h);
+    if !tx_px.is_finite() || !ty_px.is_finite() || tx_px <= 0.0 || ty_px <= 0.0 {
+        return Ok(false);
+    }
+
+    let is_micro = tx_px < 0.75 && ty_px < 0.75;
+    // Choose crisp tile resolution: oversample small tiles cleanly, cap giant tiles at 2048px
+    let (tw, th) = if is_micro {
+        (16usize, 16usize)
+    } else {
+        let sx = if tx_px < 16.0 { (tx_px * 2.0).ceil() } else { tx_px.ceil() };
+        let sy = if ty_px < 16.0 { (ty_px * 2.0).ceil() } else { ty_px.ceil() };
+        (sx.clamp(4.0, 2048.0) as usize, sy.clamp(4.0, 2048.0) as usize)
+    };
+    if tw.saturating_mul(th) > 4_194_304 {
+        return Ok(false);
+    }
+
+    let body = interp.doc.decode_stream(st, 16 * 1024 * 1024)?;
+    let local_ctm = Matrix([
+        tw as f64 / bb_w,
+        0.0,
+        0.0,
+        -(th as f64) / bb_h,
+        -bb[0] * (tw as f64 / bb_w),
+        bb[3] * (th as f64 / bb_h),
+    ]);
+    let tile_surf = Surface {
+        width: tw,
+        height: th,
+        pixels: vec![[0.0, 0.0, 0.0, 0.0]; tw * th],
+        rgb8: None,
+        initial_backdrop: None,
+        group_shape: None,
+        group_alpha: None,
+        isolated: true,
+        knockout: false,
+        pending_bg: None,
+        premul: false,
+        dirty_y0: 0,
+        dirty_y1: th,
+    };
+
+    let saved_surf = std::mem::replace(&mut interp.surface, tile_surf);
+    let saved_state = interp.state.clone();
+    let saved_path = std::mem::take(&mut interp.path);
+    let saved_clip = interp.pending_clip.take();
+    let saved_base = interp.base_ctm;
+
+    let base_rgb = if is_stroke {
+        saved_state.stroke_rgb()
+    } else {
+        saved_state.fill_rgb()
+    };
+    let mut st_tile = GraphicsState::new(local_ctm);
+    if paint_type == 2 {
+        st_tile.fill_cs = ColorSpace::DeviceRGB;
+        st_tile.stroke_cs = ColorSpace::DeviceRGB;
+        st_tile.fill_color = vec![base_rgb[0] as f64, base_rgb[1] as f64, base_rgb[2] as f64];
+        st_tile.stroke_color = st_tile.fill_color.clone();
+    }
+    interp.state = st_tile;
+    interp.base_ctm = local_ctm;
+    interp.form_depth += 1;
+    if pat_obj_num != 0 {
+        interp.active_patterns.push(pat_obj_num);
+    }
+    let _ = interp.execute_stream(&body, pat_res);
+    if pat_obj_num != 0 {
+        interp.active_patterns.pop();
+    }
+    interp.form_depth -= 1;
+
+    let tile_done = std::mem::replace(&mut interp.surface, saved_surf);
+    interp.state = saved_state;
+    interp.path = saved_path;
+    interp.pending_clip = saved_clip;
+    interp.base_ctm = saved_base;
+
+    let mode = interp.state.blend_mode;
+    let clip = interp.state.clip.clone();
+    let smask = interp.state.soft_mask.clone();
+    let w_surf = interp.surface.width;
+    let mw = mask.x1 - mask.x0;
+    let mh = mask.y1 - mask.y0;
+    if mw == 0 || mh == 0 {
+        return Ok(true);
+    }
+
+    if is_micro {
+        // Subpixel micro-tiling: exact area-weighted average RGBA over the step cell (`7868020`!)
+        let mut sr = 0.0f64;
+        let mut sg = 0.0f64;
+        let mut sb = 0.0f64;
+        let mut sa = 0.0f64;
+        for p in &tile_done.pixels {
+            let a = p[3] as f64;
+            sr += p[0] as f64 * a;
+            sg += p[1] as f64 * a;
+            sb += p[2] as f64 * a;
+            sa += a;
+        }
+        let n_px = (tw * th) as f64;
+        let fill_frac = ((bb_w / xstep) * (bb_h / ystep)).clamp(0.0, 1.0);
+        let avg_a = ((sa / n_px) * fill_frac).clamp(0.0, 1.0) as f32;
+        if avg_a > 1e-6 && sa > 1e-9 {
+            let avg_rgb = [
+                (sr / sa).clamp(0.0, 1.0) as f32,
+                (sg / sa).clamp(0.0, 1.0) as f32,
+                (sb / sa).clamp(0.0, 1.0) as f32,
+            ];
+            crate::render::raster::fill_surface_solid(
+                &mut interp.surface,
+                mask,
+                avg_rgb,
+                (opacity * avg_a).clamp(0.0, 1.0),
+                mode,
+                clip.as_deref(),
+                smask.as_deref(),
+            );
+        }
+        return Ok(true);
+    }
+
+    // Tile-blit across `mask` (parallelized across CPU cores for large regions like `4106394` & `7384872`!)
+    interp.surface.ensure_bg();
+    let tile_px = &tile_done.pixels;
+    let inv_bb_w = tw as f64 / bb_w;
+    let inv_bb_h = th as f64 / bb_h;
+    let use_bilinear = tx_px >= 2.0 && ty_px >= 2.0;
+
+    let sample_tile = |px: usize, py: usize| -> Option<([f32; 3], f32)> {
+        let (u, v) = inv_pat.transform(px as f64 + 0.5, py as f64 + 0.5);
+        let u_rel = (u - bb[0]).rem_euclid(xstep);
+        let v_rel = (v - bb[1]).rem_euclid(ystep);
+        if u_rel >= bb_w || v_rel >= bb_h {
+            return None;
+        }
+        let fx = u_rel * inv_bb_w;
+        let fy = (bb_h - v_rel) * inv_bb_h;
+        if !use_bilinear {
+            let ix = (fx.floor() as usize).min(tw - 1);
+            let iy = (fy.floor() as usize).min(th - 1);
+            let p = tile_px[iy * tw + ix];
+            if p[3] <= 1e-6 {
+                return None;
+            }
+            return Some(([p[0], p[1], p[2]], p[3]));
+        }
+        let su = fx - 0.5;
+        let sv = fy - 0.5;
+        let ix0 = (su.floor() as isize).clamp(0, tw as isize - 1) as usize;
+        let iy0 = (sv.floor() as isize).clamp(0, th as isize - 1) as usize;
+        let ix1 = (ix0 + 1).min(tw - 1);
+        let iy1 = (iy0 + 1).min(th - 1);
+        let tx = (su - ix0 as f64).clamp(0.0, 1.0) as f32;
+        let ty = (sv - iy0 as f64).clamp(0.0, 1.0) as f32;
+        let p00 = tile_px[iy0 * tw + ix0];
+        let p10 = tile_px[iy0 * tw + ix1];
+        let p01 = tile_px[iy1 * tw + ix0];
+        let p11 = tile_px[iy1 * tw + ix1];
+        let w00 = (1.0 - tx) * (1.0 - ty);
+        let w10 = tx * (1.0 - ty);
+        let w01 = (1.0 - tx) * ty;
+        let w11 = tx * ty;
+        let a = w00 * p00[3] + w10 * p10[3] + w01 * p01[3] + w11 * p11[3];
+        if a <= 1e-6 {
+            return None;
+        }
+        let r = w00 * p00[0] * p00[3]
+            + w10 * p10[0] * p10[3]
+            + w01 * p01[0] * p01[3]
+            + w11 * p11[0] * p11[3];
+        let g = w00 * p00[1] * p00[3]
+            + w10 * p10[1] * p10[3]
+            + w01 * p01[1] * p01[3]
+            + w11 * p11[1] * p11[3];
+        let b = w00 * p00[2] * p00[3]
+            + w10 * p10[2] * p10[3]
+            + w01 * p01[2] * p01[3]
+            + w11 * p11[2] * p11[3];
+        let inv_a = 1.0 / a;
+        Some((
+            [(r * inv_a).clamp(0.0, 1.0), (g * inv_a).clamp(0.0, 1.0), (b * inv_a).clamp(0.0, 1.0)],
+            a.clamp(0.0, 1.0),
+        ))
+    };
+
+    if mw * mh >= 32_768
+        && mh >= 16
+        && interp.surface.isolated
+        && !interp.surface.knockout
+        && crate::pool::available_threads() >= 2
+    {
+        if mode != BlendMode::Normal || smask.is_some() || opacity < 0.999 {
+            interp.surface.promote_to_f32();
+        }
+        let n_threads = crate::pool::available_threads().min(mh);
+        let rows_per = (mh + n_threads - 1) / n_threads;
+        let n_bands = (mh + rows_per - 1) / rows_per;
+        let clip_opt = clip.as_deref();
+        let sm_opt = smask.as_deref();
+        let is_rgb8 = interp.surface.rgb8.is_some();
+        let premul = interp.surface.premul;
+        let surf_ptr: usize = if let Some(ref mut rgb8) = interp.surface.rgb8 {
+            rgb8.as_mut_ptr() as usize
+        } else {
+            interp.surface.mark_dirty_rows(mask.y0, mask.y1);
+            interp.surface.pixels.as_mut_ptr() as usize
+        };
+        crate::pool::parallel_for(n_bands, |tid| {
+            let ry0 = mask.y0 + tid * rows_per;
+            let ry1 = (ry0 + rows_per).min(mask.y1);
+            for py in ry0..ry1 {
+                let srow = py * w_surf;
+                let mrow = (py - mask.y0) * mw;
+                for px in mask.x0..mask.x1 {
+                    let mc = mask.cov[mrow + (px - mask.x0)];
+                    if mc <= 0.0 {
+                        continue;
+                    }
+                    let clip_a = match clip_opt {
+                        Some(cl) => cl.alpha_at(px, py),
+                        None => 1.0,
+                    };
+                    if clip_a <= 0.0 {
+                        continue;
+                    }
+                    let Some((rgb, ta)) = sample_tile(px, py) else {
+                        continue;
+                    };
+                    let sm_a = match sm_opt {
+                        Some(sm) => sm.sample(px, py),
+                        None => 1.0,
+                    };
+                    let a_s = (mc * clip_a * ta * opacity * sm_a).clamp(0.0, 1.0);
+                    if a_s <= 1e-6 {
+                        continue;
+                    }
+                    let idx = srow + px;
+                    if is_rgb8 {
+                        unsafe {
+                            let p = (surf_ptr as *mut u8).add(idx * 3);
+                            let sl = std::slice::from_raw_parts_mut(p, 3);
+                            crate::render::blend::blend_rgb8_pixel(sl, rgb[0], rgb[1], rgb[2], a_s);
+                        }
+                    } else {
+                        unsafe {
+                            let d = &mut *(surf_ptr as *mut [f32; 4]).add(idx);
+                            if mode == BlendMode::Normal {
+                                crate::render::blend::blend_f32_pixel(d, rgb, a_s, premul);
+                            } else {
+                                let a_b = d[3];
+                                let a_r = a_b + a_s - a_b * a_s;
+                                if a_r > 1e-7 {
+                                    let bl = crate::render::blend::blend_rgb(mode, [d[0], d[1], d[2]], rgb);
+                                    let inv_ar = 1.0 / a_r;
+                                    let k_b = (1.0 - a_s) * a_b;
+                                    let k_s = (1.0 - a_b) * a_s;
+                                    let k_both = a_b * a_s;
+                                    d[0] = (k_b * d[0] + k_s * rgb[0] + k_both * bl[0]) * inv_ar;
+                                    d[1] = (k_b * d[1] + k_s * rgb[1] + k_both * bl[1]) * inv_ar;
+                                    d[2] = (k_b * d[2] + k_s * rgb[2] + k_both * bl[2]) * inv_ar;
+                                    d[3] = a_r;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        return Ok(true);
+    }
+
+    for py in mask.y0..mask.y1 {
+        let srow = py * w_surf;
+        let mrow = (py - mask.y0) * mw;
+        for px in mask.x0..mask.x1 {
+            let mc = mask.cov[mrow + (px - mask.x0)];
+            if mc <= 0.0 {
+                continue;
+            }
+            let clip_a = match &clip {
+                Some(cl) => cl.alpha_at(px, py),
+                None => 1.0,
+            };
+            if clip_a <= 0.0 {
+                continue;
+            }
+            let Some((rgb, ta)) = sample_tile(px, py) else {
+                continue;
+            };
+            interp.surface.composite_pixel(
+                srow + px,
+                rgb,
+                mc * clip_a * ta,
+                opacity,
+                mode,
+                smask.as_deref(),
+            );
+        }
+    }
+    Ok(true)
 }

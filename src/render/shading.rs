@@ -268,8 +268,9 @@ fn pixel_cov(
             return 0.0;
         }
     }
+    let _ = surf_w;
     if let Some(cl) = clip {
-        c *= cl.alpha[py * surf_w + px];
+        c *= cl.alpha_at(px, py);
     }
     c
 }

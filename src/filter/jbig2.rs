@@ -1256,16 +1256,39 @@ fn decode_text_region(
         None => local_arith.as_mut(),
     };
 
+    let err_missing = || PdfError::Syntax("jbig2: missing text region decoder state".into());
+    if p.huff {
+        if br.is_none()
+            || p.huff_dt.is_none()
+            || p.huff_fs.is_none()
+            || p.huff_ds.is_none()
+            || p.huff_sym.is_none()
+        {
+            return Err(err_missing());
+        }
+        if p.refine
+            && (p.huff_rdw.is_none()
+                || p.huff_rdh.is_none()
+                || p.huff_rdx.is_none()
+                || p.huff_rdy.is_none()
+                || p.huff_rsize.is_none())
+        {
+            return Err(err_missing());
+        }
+    } else if ast.is_none() || mq.is_none() {
+        return Err(err_missing());
+    }
+
     let init_dt = if p.huff {
         p.huff_dt
-            .unwrap()
-            .decode(br.as_deref_mut().unwrap())?
+            .ok_or_else(err_missing)?
+            .decode(br.as_deref_mut().ok_or_else(err_missing)?)?
             .unwrap_or(0)
     } else {
         ast.as_deref_mut()
-            .unwrap()
+            .ok_or_else(err_missing)?
             .iadt
-            .decode(mq.as_deref_mut().unwrap())
+            .decode(mq.as_deref_mut().ok_or_else(err_missing)?)
             .unwrap_or(0)
     };
     let mut stript: i64 = -init_dt.wrapping_mul(strips);
@@ -1291,16 +1314,20 @@ fn decode_text_region(
             }
         }
         let dt = if p.huff {
-            match p.huff_dt.unwrap().decode(br.as_deref_mut().unwrap())? {
+            match p
+                .huff_dt
+                .ok_or_else(err_missing)?
+                .decode(br.as_deref_mut().ok_or_else(err_missing)?)?
+            {
                 Some(v) => v,
                 None => break,
             }
         } else {
             match ast
                 .as_deref_mut()
-                .unwrap()
+                .ok_or_else(err_missing)?
                 .iadt
-                .decode(mq.as_deref_mut().unwrap())
+                .decode(mq.as_deref_mut().ok_or_else(err_missing)?)
             {
                 Some(v) => v,
                 None => break,
@@ -1314,14 +1341,14 @@ fn decode_text_region(
             if first_in_strip {
                 let dfs = if p.huff {
                     p.huff_fs
-                        .unwrap()
-                        .decode(br.as_deref_mut().unwrap())?
+                        .ok_or_else(err_missing)?
+                        .decode(br.as_deref_mut().ok_or_else(err_missing)?)?
                         .unwrap_or(0)
                 } else {
                     ast.as_deref_mut()
-                        .unwrap()
+                        .ok_or_else(err_missing)?
                         .iafs
-                        .decode(mq.as_deref_mut().unwrap())
+                        .decode(mq.as_deref_mut().ok_or_else(err_missing)?)
                         .unwrap_or(0)
                 };
                 firsts = firsts.wrapping_add(dfs);
@@ -1329,12 +1356,14 @@ fn decode_text_region(
                 first_in_strip = false;
             } else {
                 let ids = if p.huff {
-                    p.huff_ds.unwrap().decode(br.as_deref_mut().unwrap())?
+                    p.huff_ds
+                        .ok_or_else(err_missing)?
+                        .decode(br.as_deref_mut().ok_or_else(err_missing)?)?
                 } else {
                     ast.as_deref_mut()
-                        .unwrap()
+                        .ok_or_else(err_missing)?
                         .iads
-                        .decode(mq.as_deref_mut().unwrap())
+                        .decode(mq.as_deref_mut().ok_or_else(err_missing)?)
                 };
                 let Some(ds) = ids else {
                     break; // OOB ends strip (always consumed even after last instance!)
@@ -1349,39 +1378,42 @@ fn decode_text_region(
                 0
             } else if p.huff {
                 br.as_deref_mut()
-                    .unwrap()
+                    .ok_or_else(err_missing)?
                     .read_bits(p.log_strips as u32)
                     .unwrap_or(0) as i64
             } else {
                 ast.as_deref_mut()
-                    .unwrap()
+                    .ok_or_else(err_missing)?
                     .iait
-                    .decode(mq.as_deref_mut().unwrap())
+                    .decode(mq.as_deref_mut().ok_or_else(err_missing)?)
                     .unwrap_or(0)
             };
             let ti = stript.wrapping_add(curt);
 
             let sym_id: usize = if p.huff {
                 p.huff_sym
-                    .unwrap()
-                    .decode(br.as_deref_mut().unwrap())?
+                    .ok_or_else(err_missing)?
+                    .decode(br.as_deref_mut().ok_or_else(err_missing)?)?
                     .unwrap_or(0)
                     .max(0) as usize
             } else {
                 ast.as_deref_mut()
-                    .unwrap()
+                    .ok_or_else(err_missing)?
                     .iaid
-                    .decode(mq.as_deref_mut().unwrap())
+                    .decode(mq.as_deref_mut().ok_or_else(err_missing)?)
             };
 
             let r_i: i64 = if p.refine {
                 if p.huff {
-                    br.as_deref_mut().unwrap().read_bit().unwrap_or(0) as i64
+                    br.as_deref_mut()
+                        .ok_or_else(err_missing)?
+                        .read_bit()
+                        .unwrap_or(0) as i64
                 } else {
                     ast.as_deref_mut()
-                        .unwrap()
+                        .ok_or_else(err_missing)?
                         .iari
-                        .decode(mq.as_deref_mut().unwrap())
+                        .decode(mq.as_deref_mut().ok_or_else(err_missing)?)
                         .unwrap_or(0)
                 }
             } else {
@@ -1398,15 +1430,15 @@ fn decode_text_region(
 
             let refined_storage: Option<Bitmap> = if r_i != 0 {
                 let (rdw, rdh, rdx, rdy) = if p.huff {
-                    let b = br.as_deref_mut().unwrap();
-                    let dw = p.huff_rdw.unwrap().decode(b)?.unwrap_or(0);
-                    let dh = p.huff_rdh.unwrap().decode(b)?.unwrap_or(0);
-                    let dx = p.huff_rdx.unwrap().decode(b)?.unwrap_or(0);
-                    let dy = p.huff_rdy.unwrap().decode(b)?.unwrap_or(0);
+                    let b = br.as_deref_mut().ok_or_else(err_missing)?;
+                    let dw = p.huff_rdw.ok_or_else(err_missing)?.decode(b)?.unwrap_or(0);
+                    let dh = p.huff_rdh.ok_or_else(err_missing)?.decode(b)?.unwrap_or(0);
+                    let dx = p.huff_rdx.ok_or_else(err_missing)?.decode(b)?.unwrap_or(0);
+                    let dy = p.huff_rdy.ok_or_else(err_missing)?.decode(b)?.unwrap_or(0);
                     (dw, dh, dx, dy)
                 } else {
-                    let a = ast.as_deref_mut().unwrap();
-                    let m = mq.as_deref_mut().unwrap();
+                    let a = ast.as_deref_mut().ok_or_else(err_missing)?;
+                    let m = mq.as_deref_mut().ok_or_else(err_missing)?;
                     let dw = a.iardw.decode(m).unwrap_or(0);
                     let dh = a.iardh.decode(m).unwrap_or(0);
                     let dx = a.iardx.decode(m).unwrap_or(0);
@@ -1428,8 +1460,13 @@ fn decode_text_region(
                     at: p.rat,
                 };
                 let bm = if p.huff {
-                    let b = br.as_deref_mut().unwrap();
-                    let rsize = p.huff_rsize.unwrap().decode(b)?.unwrap_or(0).max(0) as usize;
+                    let b = br.as_deref_mut().ok_or_else(err_missing)?;
+                    let rsize = p
+                        .huff_rsize
+                        .ok_or_else(err_missing)?
+                        .decode(b)?
+                        .unwrap_or(0)
+                        .max(0) as usize;
                     b.align_byte();
                     let start = b.byte_pos();
                     let end = start.saturating_add(rsize).min(b.data.len());
@@ -1438,7 +1475,11 @@ fn decode_text_region(
                     b.set_byte_pos(end);
                     res
                 } else {
-                    decode_refinement_arith(mq.as_deref_mut().unwrap(), gr_stats, &rp)?
+                    decode_refinement_arith(
+                        mq.as_deref_mut().ok_or_else(err_missing)?,
+                        gr_stats,
+                        &rp,
+                    )?
                 };
                 Some(bm)
             } else {
@@ -1818,7 +1859,7 @@ impl Jbig2Decoder {
 
         // Reference bitmap: first referred-to region segment, or page bitmap directly!
         let mut ref_from_page = false;
-        let ref_bm_owned: Option<Bitmap>;
+        let mut ref_bm_owned: Option<Bitmap> = None;
         let ref_bm: &Bitmap = if let Some(&ref_id) = hdr
             .ref_segs
             .iter()
@@ -1831,11 +1872,9 @@ impl Jbig2Decoder {
         } else {
             ref_from_page = true;
             if let Some(ref pg) = self.page {
-                ref_bm_owned = Some(pg.clone());
-                ref_bm_owned.as_ref().unwrap()
+                ref_bm_owned.insert(pg.clone())
             } else {
-                ref_bm_owned = Some(Bitmap::new(rinfo.w, rinfo.h, self.page_default_pixel)?);
-                ref_bm_owned.as_ref().unwrap()
+                ref_bm_owned.insert(Bitmap::new(rinfo.w, rinfo.h, self.page_default_pixel)?)
             }
         };
 
@@ -2216,15 +2255,19 @@ impl Jbig2Decoder {
         let num_in = all_syms.len();
         all_syms.reserve(sdnumnewsyms.min(65_536));
 
+        let err_sd = || PdfError::Syntax("jbig2: missing symbol dict decoder state".into());
         let mut n_new = 0usize;
         let mut hcheight: i64 = 0;
         let mut empty_hcs = 0usize;
 
         while n_new < sdnumnewsyms {
             let hcdh_opt = if sdhuff {
-                huff_dh.as_ref().unwrap().decode(br.as_mut().unwrap())?
+                huff_dh
+                    .as_ref()
+                    .ok_or_else(err_sd)?
+                    .decode(br.as_mut().ok_or_else(err_sd)?)?
             } else {
-                iadh.decode(mq.as_mut().unwrap())
+                iadh.decode(mq.as_mut().ok_or_else(err_sd)?)
             };
             let Some(hcdh) = hcdh_opt else {
                 break;
@@ -2241,9 +2284,12 @@ impl Jbig2Decoder {
 
             loop {
                 let dw_opt = if sdhuff {
-                    huff_dw.as_ref().unwrap().decode(br.as_mut().unwrap())?
+                    huff_dw
+                        .as_ref()
+                        .ok_or_else(err_sd)?
+                        .decode(br.as_mut().ok_or_else(err_sd)?)?
                 } else {
-                    iadw.decode(mq.as_mut().unwrap())
+                    iadw.decode(mq.as_mut().ok_or_else(err_sd)?)
                 };
                 let Some(dw) = dw_opt else {
                     break; // OOB ends height class
@@ -2256,7 +2302,7 @@ impl Jbig2Decoder {
 
                 if !sdhuff && !sdrefagg {
                     let bm = decode_generic_arith(
-                        mq.as_mut().unwrap(),
+                        mq.as_mut().ok_or_else(err_sd)?,
                         &mut gb_stats,
                         &GenericParams {
                             width: sw,
@@ -2273,25 +2319,27 @@ impl Jbig2Decoder {
                     let refaggninst = if sdhuff {
                         huff_agginst
                             .as_ref()
-                            .unwrap()
-                            .decode(br.as_mut().unwrap())?
+                            .ok_or_else(err_sd)?
+                            .decode(br.as_mut().ok_or_else(err_sd)?)?
                             .unwrap_or(0)
                             .max(0) as usize
                     } else {
-                        iaai.decode(mq.as_mut().unwrap()).unwrap_or(0).max(0) as usize
+                        iaai.decode(mq.as_mut().ok_or_else(err_sd)?)
+                            .unwrap_or(0)
+                            .max(0) as usize
                     };
 
                     let bm = if refaggninst == 1 {
                         // Single-symbol refinement (§6.5.8.2.2)
                         let (id, rdx, rdy) = if sdhuff {
-                            let b = br.as_mut().unwrap();
+                            let b = br.as_mut().ok_or_else(err_sd)?;
                             let cl = ceil_log2(total_possible).max(1);
                             let id = b.read_bits(cl).unwrap_or(0) as usize;
                             let dx = std_b15.decode(b)?.unwrap_or(0);
                             let dy = std_b15.decode(b)?.unwrap_or(0);
                             (id, dx, dy)
                         } else {
-                            let m = mq.as_mut().unwrap();
+                            let m = mq.as_mut().ok_or_else(err_sd)?;
                             let id = text_ast.iaid.decode(m);
                             let dx = text_ast.iardx.decode(m).unwrap_or(0);
                             let dy = text_ast.iardy.decode(m).unwrap_or(0);
@@ -2310,7 +2358,7 @@ impl Jbig2Decoder {
                             at: sdrat,
                         };
                         if sdhuff {
-                            let b = br.as_mut().unwrap();
+                            let b = br.as_mut().ok_or_else(err_sd)?;
                             let bmsize = std_b1.decode(b)?.unwrap_or(0).max(0) as usize;
                             b.align_byte();
                             let start = b.byte_pos();
@@ -2320,7 +2368,11 @@ impl Jbig2Decoder {
                             b.set_byte_pos(end);
                             res
                         } else {
-                            decode_refinement_arith(mq.as_mut().unwrap(), &mut gr_stats, &rp)?
+                            decode_refinement_arith(
+                                mq.as_mut().ok_or_else(err_sd)?,
+                                &mut gr_stats,
+                                &rp,
+                            )?
                         }
                     } else {
                         // Multi-symbol aggregate via Text Region (§6.5.8.2.3)
@@ -2376,10 +2428,10 @@ impl Jbig2Decoder {
             }
 
             if sdhuff && !sdrefagg && !hc_widths.is_empty() {
-                let b = br.as_mut().unwrap();
+                let b = br.as_mut().ok_or_else(err_sd)?;
                 let bmsize = huff_bmsize
                     .as_ref()
-                    .unwrap()
+                    .ok_or_else(err_sd)?
                     .decode(b)?
                     .unwrap_or(0)
                     .max(0) as usize;
@@ -2423,9 +2475,9 @@ impl Jbig2Decoder {
         let mut zero_runs = 0usize;
         while cur_idx < total_syms {
             let run_opt = if sdhuff {
-                std_b1.decode(br.as_mut().unwrap())?
+                std_b1.decode(br.as_mut().ok_or_else(err_sd)?)?
             } else {
-                iaex.decode(mq.as_mut().unwrap())
+                iaex.decode(mq.as_mut().ok_or_else(err_sd)?)
             };
             let Some(run_raw) = run_opt else {
                 break;

@@ -198,12 +198,50 @@ pub fn blend_rgb(mode: BlendMode, b: [f32; 3], s: [f32; 3]) -> [f32; 3] {
     }
 }
 
-/// Soft mask buffer (one `f32` alpha in `0..=1` per pixel).
+/// Soft mask buffer (one `f32` alpha in `0..=1` per pixel), tightly cropped to the
+/// `/G` Form XObject's device bounding box to avoid full-page allocations at 4000px!
 #[derive(Clone)]
 pub struct SoftMask {
     pub width: usize,
     pub height: usize,
+    pub origin_x: usize,
+    pub origin_y: usize,
+    pub crop_w: usize,
+    pub crop_h: usize,
+    pub outside_val: f32,
     pub alpha: Vec<f32>,
+}
+
+impl SoftMask {
+    #[inline(always)]
+    pub fn sample(&self, px: usize, py: usize) -> f32 {
+        if px >= self.origin_x
+            && px < self.origin_x + self.crop_w
+            && py >= self.origin_y
+            && py < self.origin_y + self.crop_h
+        {
+            self.alpha[(py - self.origin_y) * self.crop_w + (px - self.origin_x)]
+        } else {
+            self.outside_val
+        }
+    }
+
+    #[inline(always)]
+    pub fn sample_idx(&self, idx: usize) -> f32 {
+        if self.origin_x == 0
+            && self.origin_y == 0
+            && self.crop_w == self.width
+            && self.crop_h == self.height
+        {
+            self.alpha[idx]
+        } else if self.width == 0 {
+            self.outside_val
+        } else {
+            let py = idx / self.width;
+            let px = idx - py * self.width;
+            self.sample(px, py)
+        }
+    }
 }
 
 /// Floating-point RGBA surface supporting PDF 1.4 isolated, non-isolated, and knockout transparency groups.
@@ -558,6 +596,65 @@ impl Surface {
         }
     }
 
+    /// Allocate a tightly cropped transparency group surface covering only `[x0..x0+gw, y0..y0+gh)`!
+    /// Avoids allocating/copying/compositing 190–450 MB full-page surfaces for localized Form groups!
+    pub fn new_group_cropped(
+        parent: &Surface,
+        isolated: bool,
+        knockout: bool,
+        x0: usize,
+        y0: usize,
+        gw: usize,
+        gh: usize,
+    ) -> Self {
+        let n = gw * gh;
+        let pixels = if isolated {
+            vec![[0.0, 0.0, 0.0, 0.0]; n]
+        } else {
+            let mut buf = Vec::with_capacity(n);
+            let pw = parent.width;
+            for dy in 0..gh {
+                let src_off = (y0 + dy) * pw + x0;
+                buf.extend_from_slice(&parent.pixels[src_off..src_off + gw]);
+            }
+            buf
+        };
+        let initial_backdrop = if !isolated || knockout {
+            Some(if isolated {
+                vec![[0.0, 0.0, 0.0, 0.0]; n]
+            } else {
+                pixels.clone()
+            })
+        } else {
+            None
+        };
+        let group_shape = if knockout || !isolated {
+            Some(vec![0.0f32; n])
+        } else {
+            None
+        };
+        let group_alpha = if !isolated {
+            Some(vec![0.0f32; n])
+        } else {
+            None
+        };
+        Self {
+            width: gw,
+            height: gh,
+            pixels,
+            rgb8: None,
+            initial_backdrop,
+            group_shape,
+            group_alpha,
+            isolated,
+            knockout,
+            pending_bg: None,
+            premul: false,
+            dirty_y0: 0,
+            dirty_y1: gh,
+        }
+    }
+
     /// Composite a single object pixel `(src_rgb, src_shape, src_opacity)` at index `idx`.
     /// Follows ISO 32000 §11.3.4 / §11.4.6 (including knockout groups!).
     #[inline(always)]
@@ -576,7 +673,7 @@ impl Surface {
         }
         let mut q_s = opacity.clamp(0.0, 1.0);
         if let Some(sm) = smask {
-            q_s *= sm.alpha[idx];
+            q_s *= sm.sample_idx(idx);
         }
         let a_s = f_s * q_s;
         if a_s <= 0.0 && !self.knockout {
@@ -700,35 +797,67 @@ impl Surface {
         mode: BlendMode,
         smask: Option<&SoftMask>,
     ) {
-        let n = self.width * self.height;
+        self.composite_group_cropped(child, 0, 0, group_opacity, mode, smask);
+    }
+
+    /// Composite a cropped child group surface anchored at `(ox, oy)` back onto `self`.
+    pub fn composite_group_cropped(
+        &mut self,
+        child: &Surface,
+        ox: usize,
+        oy: usize,
+        group_opacity: f32,
+        mode: BlendMode,
+        smask: Option<&SoftMask>,
+    ) {
+        let cw = child.width;
+        let ch = child.height;
+        let pw = self.width;
         if child.isolated {
-            for idx in 0..n {
-                let cp = child.pixels[idx];
-                if cp[3] > 0.0 {
-                    // For an isolated group, cp[3] is group alpha; compose using shape=1 or alpha=cp[3]
-                    self.composite_pixel(idx, [cp[0], cp[1], cp[2]], cp[3], group_opacity, mode, smask);
+            for dy in 0..ch {
+                let crow = dy * cw;
+                let prow = (oy + dy) * pw + ox;
+                for dx in 0..cw {
+                    let cp = child.pixels[crow + dx];
+                    if cp[3] > 0.0 {
+                        self.composite_pixel(
+                            prow + dx,
+                            [cp[0], cp[1], cp[2]],
+                            cp[3],
+                            group_opacity,
+                            mode,
+                            smask,
+                        );
+                    }
                 }
             }
         } else {
-            // Non-isolated group: remove initial backdrop contribution per ISO 32000 §11.4.5:
-            // C_g = C_n + (C_n - C_0) * (a_0 / a_g - a_0)
-            let b0_buf = child.initial_backdrop.as_ref().unwrap();
-            let ga_buf = child.group_alpha.as_ref().unwrap();
-            for idx in 0..n {
-                let a_g = ga_buf[idx];
-                if a_g <= 1e-6 {
-                    continue;
+            let Some(b0_buf) = child.initial_backdrop.as_ref() else {
+                return;
+            };
+            let Some(ga_buf) = child.group_alpha.as_ref() else {
+                return;
+            };
+            for dy in 0..ch {
+                let crow = dy * cw;
+                let prow = (oy + dy) * pw + ox;
+                for dx in 0..cw {
+                    let cidx = crow + dx;
+                    let a_g = ga_buf[cidx];
+                    if a_g <= 1e-6 {
+                        continue;
+                    }
+                    let cn = child.pixels[cidx];
+                    let b0 = b0_buf[cidx];
+                    let a_0 = b0[3];
+                    let factor = (a_0 / a_g) - a_0;
+                    let cg = [
+                        (cn[0] + (cn[0] - b0[0]) * factor).clamp(0.0, 1.0),
+                        (cn[1] + (cn[1] - b0[1]) * factor).clamp(0.0, 1.0),
+                        (cn[2] + (cn[2] - b0[2]) * factor).clamp(0.0, 1.0),
+                    ];
+                    self.composite_pixel(prow + dx, cg, a_g, group_opacity, mode, smask);
                 }
-                let cn = child.pixels[idx];
-                let b0 = b0_buf[idx];
-                let a_0 = b0[3];
-                let factor = (a_0 / a_g) - a_0;
-                let cg = [
-                    (cn[0] + (cn[0] - b0[0]) * factor).clamp(0.0, 1.0),
-                    (cn[1] + (cn[1] - b0[1]) * factor).clamp(0.0, 1.0),
-                    (cn[2] + (cn[2] - b0[2]) * factor).clamp(0.0, 1.0),
-                ];
-                self.composite_pixel(idx, cg, a_g, group_opacity, mode, smask);
             }
         }
     }

@@ -889,7 +889,6 @@ pub fn fill_surface_solid(
                 let rows_per = (bh + n_threads - 1) / n_threads;
                 let n_bands = (bh + rows_per - 1) / rows_per;
                 let cov_ref = &mask.cov;
-                let clip_alpha = clip.map(|c| c.alpha.as_slice());
                 let x0 = mask.x0;
                 let x1 = mask.x1;
                 let y0 = mask.y0;
@@ -910,8 +909,8 @@ pub fn fill_surface_solid(
                         for x in x0..x1 {
                             let mut c = cov_ref[mrow + (x - x0)];
                             if c <= 0.0 { continue; }
-                            if let Some(ca) = clip_alpha {
-                                c *= ca[crow + x];
+                            if let Some(cl) = clip {
+                                c *= cl.alpha_at(x, y);
                                 if c <= 0.0 { continue; }
                             }
                             let a_s = (c * opacity).clamp(0.0, 1.0);
@@ -930,7 +929,7 @@ pub fn fill_surface_solid(
                     let mut c = mask.cov[mrow + (x - mask.x0)];
                     if c <= 0.0 { continue; }
                     if let Some(cl) = clip {
-                        c *= cl.alpha[srow + x];
+                        c *= cl.alpha_at(x, y);
                         if c <= 0.0 { continue; }
                     }
                     let a_s = (c * opacity).clamp(0.0, 1.0);
@@ -949,7 +948,6 @@ pub fn fill_surface_solid(
             let rows_per = (bh + n_threads - 1) / n_threads;
             let n_bands = (bh + rows_per - 1) / rows_per;
             let cov_ref = &mask.cov;
-            let clip_alpha = clip.map(|c| c.alpha.as_slice());
             let x0 = mask.x0;
             let x1 = mask.x1;
             let y0 = mask.y0;
@@ -969,8 +967,8 @@ pub fn fill_surface_solid(
                         if c <= 0.0 {
                             continue;
                         }
-                        if let Some(ca) = clip_alpha {
-                            c *= ca[crow + x];
+                        if let Some(cl) = clip {
+                            c *= cl.alpha_at(x, y);
                             if c <= 0.0 {
                                 continue;
                             }
@@ -994,7 +992,7 @@ pub fn fill_surface_solid(
                     continue;
                 }
                 if let Some(cl) = clip {
-                    c *= cl.alpha[srow + x];
+                    c *= cl.alpha_at(x, y);
                     if c <= 0.0 {
                         continue;
                     }
@@ -1018,7 +1016,7 @@ pub fn fill_surface_solid(
                 continue;
             }
             if let Some(cl) = clip {
-                c *= cl.alpha[srow + x];
+                c *= cl.alpha_at(x, y);
                 if c <= 0.0 {
                     continue;
                 }
@@ -1101,8 +1099,6 @@ pub fn flush_clip_pending_fill(
         return;
     }
 
-    let clip_alpha = clip.map(|c| c.alpha.as_slice());
-
     for y in y0..y1 {
         let row = y * w;
         for x in x0..x1 {
@@ -1118,8 +1114,8 @@ pub fn flush_clip_pending_fill(
                 pb = ra[2];
                 pa = ra[3];
             }
-            if let (Some(rgb), Some(calpha)) = (pending, clip_alpha) {
-                let rem = calpha[idx];
+            if let (Some(rgb), Some(cl)) = (pending, clip) {
+                let rem = cl.alpha_at(x, y);
                 if rem > 0.0 {
                     pr += rem * rgb[0];
                     pg += rem * rgb[1];
@@ -1213,6 +1209,8 @@ pub fn intersect_clip_mask(
         deferred.pending_fill = None;
         return;
     }
+    // Lazily materialize zero-alloc rectangular ClipMask before intersecting a non-rect path
+    clip.materialize();
 
     // Compute vertical bounds of the new clip path
     let mut min_y = f64::INFINITY;
@@ -1755,7 +1753,7 @@ pub fn fill_rect_fast(
                 let mut c = cx * cy;
                 if c <= 0.0 { continue; }
                 if let Some(cl) = clip {
-                    c *= cl.alpha[row + x];
+                    c *= cl.alpha_at(x, y);
                     if c <= 0.0 { continue; }
                 }
                 let a_s = (c * opacity).clamp(0.0, 1.0);
@@ -1836,7 +1834,7 @@ pub fn fill_rect_fast(
             let mut c = cx * cy;
             if c <= 0.0 { continue; }
             if let Some(cl) = clip {
-                c *= cl.alpha[row + x];
+                c *= cl.alpha_at(x, y);
                 if c <= 0.0 { continue; }
             }
             let a_s = (c * opacity).clamp(0.0, 1.0);
@@ -1932,7 +1930,6 @@ fn fill_subpaths_parallel_direct(
     let rows_per = (bh + n_threads - 1) / n_threads;
     let n_bands = (bh + rows_per - 1) / rows_per;
     let edges_ref = &edges;
-    let clip_alpha = clip.map(|c| c.alpha.as_slice());
     let is_rgb8 = surface.rgb8.is_some();
     let base_ptr = if let Some(ref mut rgb8) = surface.rgb8 {
         rgb8.as_mut_ptr() as usize
@@ -2127,7 +2124,6 @@ fn fill_subpaths_parallel_direct(
                 };
 
                 let mut winding = left_wind;
-                let crow = y * w;
                 let mut col = scan_lo;
                 while col < scan_hi {
                     let a_c = area[col];
@@ -2149,7 +2145,7 @@ fn fill_subpaths_parallel_direct(
                         }
                         let run_len = col - start_c;
                         let x_start = bx0 + start_c;
-                        if is_rgb8 && clip_alpha.is_none() && a_s_base >= 0.99999 {
+                        if is_rgb8 && clip.is_none() && a_s_base >= 0.99999 {
                             let dst_span = unsafe {
                                 std::slice::from_raw_parts_mut(
                                     (base_ptr as *mut u8).add(((band_y0 + r) * w + x_start) * 3),
@@ -2166,8 +2162,8 @@ fn fill_subpaths_parallel_direct(
                             };
                             for k in 0..run_len {
                                 let x = x_start + k;
-                                let a_s = match clip_alpha {
-                                    Some(ca) => (cov * ca[crow + x] * opacity).clamp(0.0, 1.0),
+                                let a_s = match clip {
+                                    Some(cl) => (cov * cl.alpha_at(x, y) * opacity).clamp(0.0, 1.0),
                                     None => a_s_base,
                                 };
                                 if a_s <= 0.0 { continue; }
@@ -2187,13 +2183,13 @@ fn fill_subpaths_parallel_direct(
                                     w,
                                 )
                             };
-                            if clip_alpha.is_none() && a_s_base >= 0.99999 {
+                            if clip.is_none() && a_s_base >= 0.99999 {
                                 out_row[x_start..x_start + run_len].fill([rgb[0], rgb[1], rgb[2], 1.0]);
                             } else {
                                 for k in 0..run_len {
                                     let x = x_start + k;
-                                    let a_s = match clip_alpha {
-                                        Some(ca) => (cov * ca[crow + x] * opacity).clamp(0.0, 1.0),
+                                    let a_s = match clip {
+                                        Some(cl) => (cov * cl.alpha_at(x, y) * opacity).clamp(0.0, 1.0),
                                         None => a_s_base,
                                     };
                                     if a_s <= 0.0 { continue; }
@@ -2210,8 +2206,8 @@ fn fill_subpaths_parallel_direct(
                     let mut cov = eval_winding_rule(wv, rule);
                     if cov > 1e-6 {
                         let x = bx0 + col;
-                        if let Some(ca) = clip_alpha {
-                            cov *= ca[crow + x];
+                        if let Some(cl) = clip {
+                            cov *= cl.alpha_at(x, y);
                         }
                         let a_s = (cov * opacity).clamp(0.0, 1.0);
                         if a_s > 0.0 {
@@ -2901,7 +2897,6 @@ pub fn reduce_and_blend_stroke_rgb8(
     let rows_per = (bh + n_threads - 1) / n_threads;
     let n_bands = (bh + rows_per - 1) / rows_per;
     let base_ptr = rgb8.as_mut_ptr() as usize;
-    let clip_alpha = clip.map(|c| c.alpha.as_slice());
 
     crate::pool::parallel_for(n_bands, |tid| {
         let r0 = tid * rows_per;
@@ -2937,8 +2932,8 @@ pub fn reduce_and_blend_stroke_rgb8(
                     }
                     let mut cov = a.abs().min(1.0);
                     let x = bx0 + c;
-                    if let Some(ca) = clip_alpha {
-                        cov *= ca[crow + x];
+                    if let Some(cl) = clip {
+                        cov *= cl.alpha_at(x, y);
                         if cov <= 0.0 {
                             continue;
                         }
@@ -2974,8 +2969,8 @@ pub fn reduce_and_blend_stroke_rgb8(
                         continue;
                     }
                     let x = bx0 + c;
-                    if let Some(ca) = clip_alpha {
-                        cov *= ca[crow + x];
+                    if let Some(cl) = clip {
+                        cov *= cl.alpha_at(x, y);
                         if cov <= 0.0 {
                             continue;
                         }
@@ -3071,7 +3066,7 @@ pub fn fill_subpaths_micro_direct(
         if c > 1e-6 {
             let idx = by0 * w + bx0;
             if let Some(cl) = clip {
-                c *= cl.alpha[idx];
+                c *= cl.alpha_at(bx0, by0);
             }
             let a_s = (c * opacity).clamp(0.0, 1.0);
             if a_s > 0.0 {
@@ -3191,7 +3186,7 @@ pub fn fill_subpaths_micro_direct(
                 }
                 let idx = srow + bx0 + c;
                 if let Some(cl) = clip {
-                    cov *= cl.alpha[idx];
+                    cov *= cl.alpha_at(bx0 + c, by0 + r);
                     if cov <= 1e-6 {
                         continue;
                     }
@@ -3260,7 +3255,7 @@ pub fn fill_subpaths_micro_direct(
             }
             let idx = srow + bx0 + c;
             if let Some(cl) = clip {
-                cov *= cl.alpha[idx];
+                cov *= cl.alpha_at(bx0 + c, by0 + r);
                 if cov <= 1e-6 {
                     continue;
                 }
@@ -3327,7 +3322,7 @@ impl DeferredDashLayer {
                 self.acc[idx] = [0.0, 0.0];
                 let mut a_s = entry[1].clamp(0.0, 1.0);
                 if let Some(cl) = clip {
-                    a_s *= cl.alpha[idx];
+                    a_s *= cl.alpha_at(x, y);
                     if a_s <= 1e-6 {
                         continue;
                     }
@@ -3553,7 +3548,7 @@ pub fn stroke_oriented_segment_fast(
             } else {
                 let mut c = cov;
                 if let Some(cl) = clip {
-                    c *= cl.alpha[idx];
+                    c *= cl.alpha_at(x, y);
                     if c <= 1e-6 {
                         continue;
                     }

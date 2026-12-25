@@ -26,6 +26,8 @@ use crate::render::state::Matrix;
 pub enum FontProgram {
     TrueType(Arc<TrueTypeFont>),
     Cff(Arc<CffFont>),
+    /// OpenType CFF font container (TrueType `cmap`/`hmtx` + `CFF ` outlines, e.g. Hiragino / Noto CJK).
+    OpenTypeCff(Arc<TrueTypeFont>, Arc<CffFont>),
     Type1(Arc<Type1Font>),
     Type3 {
         font_matrix: Matrix,
@@ -56,6 +58,9 @@ pub struct PdfFont {
     pub to_unicode: Option<CMap>,
     /// True when Type0 fell back to a non-embedded system font (CID/code maps via ToUnicode -> Unicode cmap).
     pub is_system_fallback: bool,
+    /// True when Type0 uses a predefined Unicode CJK CMap (`UniJIS-*`, `UniKS-*`, `UniGB-*`, `UniCNS-*`):
+    /// input 2-byte codes are Unicode codepoints, while `/W` ASCII widths are indexed by Adobe CID `code - 0x1F`.
+    pub is_unicode_cjk_cmap: bool,
     /// CID -> GID table (None = Identity).
     pub cid_to_gid: Option<Vec<u16>>,
     /// Encoding map for simple fonts: byte code -> glyph name.
@@ -190,6 +195,7 @@ impl PdfFont {
             cmap: None,
             to_unicode,
             is_system_fallback,
+            is_unicode_cjk_cmap: false,
             cid_to_gid: None,
             code_to_name,
             has_pdf_encoding: fd.dict_get(b"Encoding").is_some(),
@@ -208,12 +214,27 @@ impl PdfFont {
     }
 
     fn parse_type0(doc: &Document, fd: &PdfObj) -> Result<Self> {
+        let mut is_unicode_cjk_cmap = false;
         let cmap = match fd.dict_get(b"Encoding") {
             Some(enc_raw) => {
                 let enc = doc.resolve(enc_raw)?;
                 match enc {
                     PdfObj::Name(ref n) if n == b"Identity-V" => CMap::identity_v(),
-                    PdfObj::Name(_) => CMap::identity_h(),
+                    PdfObj::Name(ref n) => {
+                        let s = String::from_utf8_lossy(n);
+                        if s.starts_with("UniJIS-")
+                            || s.starts_with("UniKS-")
+                            || s.starts_with("UniGB-")
+                            || s.starts_with("UniCNS-")
+                        {
+                            is_unicode_cjk_cmap = true;
+                        }
+                        if s.ends_with("-V") {
+                            CMap::identity_v()
+                        } else {
+                            CMap::identity_h()
+                        }
+                    }
                     PdfObj::Stream(ref st) => {
                         let raw = doc.decode_stream(st, 8 * 1024 * 1024).unwrap_or_default();
                         let mut cm = CMap::parse(&raw);
@@ -234,11 +255,19 @@ impl PdfFont {
         let mut cid_widths = HashMap::new();
         let mut dw2 = (880.0, -1000.0);
         let mut cid_w2 = HashMap::new();
+        let mut cid_ordering = String::new();
 
         if let Some(desc_arr_raw) = fd.dict_get(b"DescendantFonts") {
             if let Ok(desc_arr) = doc.resolve(desc_arr_raw) {
                 if let Some(cid_raw) = desc_arr.as_array().and_then(|a| a.first()) {
                     if let Ok(cid_font) = doc.resolve(cid_raw) {
+                        if let Some(csi_raw) = cid_font.dict_get(b"CIDSystemInfo") {
+                            if let Ok(csi) = doc.resolve(csi_raw) {
+                                if let Some(ord) = csi.dict_get(b"Ordering").and_then(|o| o.as_str()) {
+                                    cid_ordering = String::from_utf8_lossy(ord).into_owned();
+                                }
+                            }
+                        }
                         if let Some(dw) = cid_font.dict_get(b"DW").and_then(|o| doc.resolve_f64(o)) {
                             default_w = dw;
                         }
@@ -306,9 +335,11 @@ impl PdfFont {
 
         let mut is_system_fallback = false;
         if matches!(program, FontProgram::Empty) {
-            if let Some(tt) = load_standard14_font(&base_font_name) {
-                program = FontProgram::TrueType(tt);
-                is_system_fallback = true;
+            if let Some((fp, sys_fb)) =
+                load_cjk_or_standard_fallback(&base_font_name, &cid_ordering, is_unicode_cjk_cmap)
+            {
+                program = fp;
+                is_system_fallback = sys_fb;
             }
         }
 
@@ -318,6 +349,7 @@ impl PdfFont {
             cmap: Some(cmap),
             to_unicode,
             is_system_fallback,
+            is_unicode_cjk_cmap,
             cid_to_gid,
             code_to_name: std::array::from_fn(|_| None),
             has_pdf_encoding: false,
@@ -399,6 +431,7 @@ impl PdfFont {
             cmap: None,
             to_unicode: None,
             is_system_fallback: false,
+            is_unicode_cjk_cmap: false,
             cid_to_gid: None,
             code_to_name,
             has_pdf_encoding: fd.dict_get(b"Encoding").is_some(),
@@ -532,6 +565,16 @@ impl PdfFont {
                         (path, adv)
                     }
                 }
+                FontProgram::OpenTypeCff(tt, cff) => {
+                    let agl_cp = gname.and_then(glyph_name_to_unicode);
+                    let gid = agl_cp
+                        .and_then(|u| tt.gid_for_unicode(u))
+                        .or_else(|| tt.gid_for_unicode(code as u32))
+                        .unwrap_or(0);
+                    let (path, w) = cff.glyph_outline_1000(gid as usize);
+                    let adv = pdf_w.or_else(|| tt.advance_width_1000(gid)).unwrap_or(w);
+                    (path, adv)
+                }
                 FontProgram::Cff(cff) => {
                     let gid = if !self.has_pdf_encoding {
                         cff.encoding
@@ -577,7 +620,7 @@ impl PdfFont {
         let gid = self.resolve_cid_to_gid(cid);
         let (path, _prog_w) = self.outline_by_gid(gid);
         // ISO 32000-1 §9.7.4.3: CIDFont horizontal widths come strictly from /W and /DW (never hmtx)
-        let w0 = self.cid_widths.get(&cid).copied().unwrap_or(self.default_w);
+        let w0 = self.cid_width(cid);
         let (advance, origin_offset) = if self.is_vertical() {
             let (w1y, vx, vy) = self
                 .cid_w2
@@ -631,7 +674,7 @@ impl PdfFont {
             for (_code, cid) in pairs {
                 let gid = self.resolve_cid_to_gid(cid);
                 let (path, _prog_w) = self.outline_by_gid(gid);
-                let w0 = self.cid_widths.get(&cid).copied().unwrap_or(self.default_w);
+                let w0 = self.cid_width(cid);
                 if vertical {
                     let (w1y, vx, vy) = self
                         .cid_w2
@@ -762,6 +805,21 @@ impl PdfFont {
                         });
                     }
                 }
+                FontProgram::OpenTypeCff(tt, cff) => {
+                    let agl_cp = gname.and_then(glyph_name_to_unicode);
+                    let gid = agl_cp
+                        .and_then(|u| tt.gid_for_unicode(u))
+                        .or_else(|| tt.gid_for_unicode(code as u32))
+                        .unwrap_or(0);
+                    let (path, w) = cff.glyph_outline_1000(gid as usize);
+                    let adv = pdf_w.or_else(|| tt.advance_width_1000(gid)).unwrap_or(w);
+                    out.push(GlyphRender {
+                        path: Some(path),
+                        type3_stream: None,
+                        advance: (adv, 0.0),
+                        origin_offset: (0.0, 0.0),
+                    });
+                }
                 FontProgram::Cff(cff) => {
                     let gid = if !self.has_pdf_encoding {
                         cff.encoding
@@ -807,9 +865,31 @@ impl PdfFont {
         out
     }
 
+    #[inline]
+    fn cid_width(&self, cid: u32) -> f64 {
+        if self.is_unicode_cjk_cmap {
+            if (0x20..=0x7e).contains(&cid) {
+                return self
+                    .cid_widths
+                    .get(&(cid - 0x1f))
+                    .copied()
+                    .unwrap_or(self.default_w);
+            }
+            if (0xff61..=0xff9f).contains(&cid) {
+                return 500.0;
+            }
+        }
+        self.cid_widths.get(&cid).copied().unwrap_or(self.default_w)
+    }
+
     fn resolve_cid_to_gid(&self, cid: u32) -> u16 {
         if self.is_system_fallback {
-            if let FontProgram::TrueType(tt) = &self.program {
+            let tt_opt = match &self.program {
+                FontProgram::TrueType(tt) => Some(tt),
+                FontProgram::OpenTypeCff(tt, _) => Some(tt),
+                _ => None,
+            };
+            if let Some(tt) = tt_opt {
                 let uni = self
                     .to_unicode
                     .as_ref()
@@ -834,6 +914,10 @@ impl PdfFont {
     fn outline_by_gid(&self, gid: u16) -> (Path, Option<f64>) {
         match &self.program {
             FontProgram::TrueType(tt) => (tt.glyph_outline_1000(gid), tt.advance_width_1000(gid)),
+            FontProgram::OpenTypeCff(tt, cff) => {
+                let (p, w) = cff.glyph_outline_1000(gid as usize);
+                (p, tt.advance_width_1000(gid).or(Some(w)))
+            }
             FontProgram::Cff(cff) => {
                 let (p, w) = cff.glyph_outline_1000(gid as usize);
                 (p, Some(w))
@@ -925,6 +1009,159 @@ fn load_descriptor_program(doc: &Document, desc: &PdfObj) -> FontProgram {
         }
     }
     FontProgram::Empty
+}
+
+fn load_cjk_or_standard_fallback(
+    base_font: &str,
+    ordering: &str,
+    is_unicode_cjk_cmap: bool,
+) -> Option<(FontProgram, bool)> {
+    let key = base_font.to_ascii_lowercase();
+    let ord = ordering.to_ascii_lowercase();
+    let is_jp = ord.contains("japan")
+        || key.contains("ryumin")
+        || key.contains("heisei")
+        || key.contains("kozmin")
+        || key.contains("kozgo")
+        || key.contains("ms-pgothic")
+        || key.contains("ms-gothic")
+        || key.contains("ms-mincho")
+        || key.contains("ms-pmincho")
+        || key.contains("hiragino")
+        || key.contains("yu-");
+    let is_kr = ord.contains("korea")
+        || key.contains("myeong")
+        || key.contains("myung")
+        || key.contains("batang")
+        || key.contains("gulim")
+        || key.contains("dotum")
+        || key.contains("hygo");
+    let is_cn = ord.contains("gb1")
+        || ord.contains("cns1")
+        || key.contains("simsun")
+        || key.contains("simhei")
+        || key.contains("stsong")
+        || key.contains("stheiti")
+        || key.contains("mingliu")
+        || key.contains("pmingliu");
+
+    // 1. Japanese CIDFont / UniJIS fallback: macOS Hiragino Kaku Gothic / Mincho `.ttc` (and Linux Noto CJK)
+    // are native Adobe-Japan1 OpenType CFF containers (both CID-keyed CFF AND full Unicode `cmap`!).
+    if is_jp {
+        static JP_OTF_CACHE: OnceLock<
+            std::sync::Mutex<HashMap<bool, Option<(Arc<TrueTypeFont>, Arc<CffFont>)>>>,
+        > = OnceLock::new();
+        let serif = key.contains("ryumin") || key.contains("min") || key.contains("serif");
+        let cache = JP_OTF_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let cached = if let Ok(g) = cache.lock() {
+            g.get(&serif).cloned()
+        } else {
+            None
+        };
+        let pair = if let Some(hit) = cached {
+            hit
+        } else {
+            let paths: &[&str] = if serif {
+                &[
+                    "/System/Library/Fonts/ヒラギノ明朝 ProN.ttc",
+                    "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+                    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+                    "/usr/share/fonts/truetype/noto/NotoSerifCJK-Regular.ttc",
+                ]
+            } else {
+                &[
+                    "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+                    "/System/Library/Fonts/ヒラギノ明朝 ProN.ttc",
+                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                ]
+            };
+            let mut found: Option<(Arc<TrueTypeFont>, Arc<CffFont>)> = None;
+            for &p in paths {
+                if let Ok(bytes) = std::fs::read(p) {
+                    if let Ok(tt) = TrueTypeFont::parse(&bytes) {
+                        if let Some((off, len)) = tt.cff_range {
+                            if let Ok(cff) = CffFont::parse(&bytes[off..off + len]) {
+                                found = Some((Arc::new(tt), Arc::new(cff)));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(mut g) = cache.lock() {
+                g.insert(serif, found.clone());
+            }
+            found
+        };
+        if let Some((tt, cff)) = pair {
+            if is_unicode_cjk_cmap {
+                return Some((FontProgram::OpenTypeCff(tt, cff), true));
+            } else if cff.is_cid {
+                return Some((FontProgram::Cff(cff), false));
+            }
+        }
+    }
+
+    // 2. Unicode CJK (`UniKS-*`, `UniJIS-*`, `UniGB-*`, `UniCNS-*`) or general CJK fallback:
+    if is_jp || is_kr || is_cn || is_unicode_cjk_cmap {
+        static CJK_TT_CACHE: OnceLock<std::sync::Mutex<HashMap<u8, Option<Arc<TrueTypeFont>>>>> =
+            OnceLock::new();
+        let kind: u8 = if is_kr && (key.contains("myeong") || key.contains("myung") || key.contains("batang")) {
+            1 // Korean serif
+        } else if is_kr {
+            2 // Korean sans
+        } else {
+            3 // Pan-CJK Unicode TrueType (Japanese / Chinese / Korean)
+        };
+        let cache = CJK_TT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        if let Ok(g) = cache.lock() {
+            if let Some(hit) = g.get(&kind) {
+                if let Some(tt) = hit {
+                    return Some((FontProgram::TrueType(Arc::clone(tt)), true));
+                }
+            }
+        }
+        let paths: &[&str] = match kind {
+            1 => &[
+                "/System/Library/Fonts/Supplemental/AppleMyungjo.ttf",
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSerifCJK-Regular.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+            ],
+            2 => &[
+                "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            ],
+            _ => &[
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            ],
+        };
+        let mut found: Option<Arc<TrueTypeFont>> = None;
+        for &p in paths {
+            if let Ok(bytes) = std::fs::read(p) {
+                if let Ok(tt) = TrueTypeFont::parse(&bytes) {
+                    if tt.cff_range.is_none() {
+                        found = Some(Arc::new(tt));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Ok(mut g) = cache.lock() {
+            g.insert(kind, found.clone());
+        }
+        if let Some(tt) = found {
+            return Some((FontProgram::TrueType(tt), true));
+        }
+    }
+
+    load_standard14_font(base_font).map(|tt| (FontProgram::TrueType(tt), true))
 }
 
 fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {

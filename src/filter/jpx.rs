@@ -851,17 +851,17 @@ fn decode_codeblock(
                             }
                             flags[fi] |= FLAG_VISITED;
                             let sig = if raw_pass {
-                                cur_raw.as_mut().unwrap().read_bit().unwrap_or(0) as u8
+                                cur_raw.as_mut().and_then(|r| r.read_bit()).unwrap_or(0) as u8
                             } else {
                                 let zctx = zc_context(subband, h, v, d);
-                                cur_mq.as_mut().unwrap().decode(&mut cx[zctx])
+                                cur_mq.as_mut().map(|m| m.decode(&mut cx[zctx])).unwrap_or(0)
                             };
                             if sig != 0 {
                                 let sign = if raw_pass {
-                                    cur_raw.as_mut().unwrap().read_bit().unwrap_or(0) as u8
+                                    cur_raw.as_mut().and_then(|r| r.read_bit()).unwrap_or(0) as u8
                                 } else {
                                     let (sctx, xbit) = sc_context(hc, vc);
-                                    cur_mq.as_mut().unwrap().decode(&mut cx[sctx]) ^ xbit
+                                    cur_mq.as_mut().map(|m| m.decode(&mut cx[sctx]) ^ xbit).unwrap_or(0)
                                 };
                                 flags[fi] |= FLAG_SIG | if sign != 0 { FLAG_SIGN } else { 0 };
                                 mag[y * cb_w + x] |= bit_val;
@@ -883,7 +883,7 @@ fn decode_codeblock(
                                 continue;
                             }
                             let bit = if raw_pass {
-                                cur_raw.as_mut().unwrap().read_bit().unwrap_or(0) as u8
+                                cur_raw.as_mut().and_then(|r| r.read_bit()).unwrap_or(0) as u8
                             } else {
                                 let mctx = if (fl & FLAG_REFINE) != 0 {
                                     16
@@ -891,7 +891,7 @@ fn decode_codeblock(
                                     let (h, v, d, _, _) = neighbors(&flags, x, y, r);
                                     if h + v + d > 0 { 15 } else { 14 }
                                 };
-                                cur_mq.as_mut().unwrap().decode(&mut cx[mctx])
+                                cur_mq.as_mut().map(|m| m.decode(&mut cx[mctx])).unwrap_or(0)
                             };
                             flags[fi] |= FLAG_REFINE;
                             if bit != 0 {
@@ -903,7 +903,9 @@ fn decode_codeblock(
             }
             _ => {
                 // Cleanup Pass (CP)
-                let mq = cur_mq.as_mut().unwrap();
+                let Some(mq) = cur_mq.as_mut() else {
+                    break;
+                };
                 for sy in (0..cb_h).step_by(4) {
                     let sh = (cb_h - sy).min(4);
                     for x in 0..cb_w {
@@ -1510,10 +1512,16 @@ fn parse_one_packet(
             let end = body_pos.saturating_add(slen).min(data.len());
             if slen > 0 || sp > 0 {
                 // Append to previous segment if normal single-segment continuation, else push new segment
-                if !termall && !bypass && !cb.segments.is_empty() {
-                    let last = cb.segments.last_mut().unwrap();
-                    last.data.extend_from_slice(&data[body_pos..end]);
-                    last.num_passes += sp;
+                if !termall && !bypass {
+                    if let Some(last) = cb.segments.last_mut() {
+                        last.data.extend_from_slice(&data[body_pos..end]);
+                        last.num_passes += sp;
+                    } else {
+                        cb.segments.push(CodeblockSegment {
+                            data: data[body_pos..end].to_vec(),
+                            num_passes: sp,
+                        });
+                    }
                 } else {
                     cb.segments.push(CodeblockSegment {
                         data: data[body_pos..end].to_vec(),
@@ -1750,6 +1758,49 @@ fn decode_subband_i32(sb: &SubbandGeom, cb_style: u8) -> Vec<i32> {
     };
     let num_bps = (sb.guard_bits as u32 + sb.step_exp as u32).saturating_sub(1);
 
+    let ncb_total = sb.ncbx * sb.ncby;
+    if ncb_total >= 4 && sw * sh >= 16_384 {
+        let out_ptr = out.as_mut_ptr() as usize;
+        let n_threads = crate::pool::num_threads().min(ncb_total);
+        let per = (ncb_total + n_threads - 1) / n_threads;
+        let n_jobs = (ncb_total + per - 1) / per;
+        crate::pool::parallel_for(n_jobs, |tid| {
+            let start = tid * per;
+            let end = (start + per).min(ncb_total);
+            for idx in start..end {
+                let cy = idx / sb.ncbx;
+                let cx = idx - cy * sb.ncbx;
+                let by0 = ((sb.cb_y0 + cy as u32) * sb.cb_h).max(sb.y0);
+                let by1 = ((sb.cb_y0 + cy as u32 + 1) * sb.cb_h).min(sb.y1);
+                let ch = by1.saturating_sub(by0) as usize;
+                let bx0 = ((sb.cb_x0 + cx as u32) * sb.cb_w).max(sb.x0);
+                let bx1 = ((sb.cb_x0 + cx as u32 + 1) * sb.cb_w).min(sb.x1);
+                let cw = bx1.saturating_sub(bx0) as usize;
+                if cw == 0 || ch == 0 {
+                    continue;
+                }
+                let cb = &sb.cbs[idx];
+                if cb.total_passes == 0 {
+                    continue;
+                }
+                let (vals, _) = decode_codeblock(cw, ch, zc_sb, cb_style, num_bps, cb);
+                let ox = (bx0 - sb.x0) as usize;
+                let oy = (by0 - sb.y0) as usize;
+                for y in 0..ch {
+                    let dst_row = (oy + y) * sw + ox;
+                    let src_row = y * cw;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            vals.as_ptr().add(src_row),
+                            (out_ptr as *mut i32).add(dst_row),
+                            cw,
+                        );
+                    }
+                }
+            }
+        });
+        return out;
+    }
     for cy in 0..sb.ncby {
         let by0 = ((sb.cb_y0 + cy as u32) * sb.cb_h).max(sb.y0);
         let by1 = ((sb.cb_y0 + cy as u32 + 1) * sb.cb_h).min(sb.y1);
@@ -1799,6 +1850,58 @@ fn decode_subband_f64(sb: &SubbandGeom, cb_style: u8, bpc: u8) -> Vec<f64> {
     let num_bps = (sb.guard_bits as u32 + sb.step_exp as u32).saturating_sub(1);
     let delta = 2.0f64.powi(bpc as i32 + gain_log2 - sb.step_exp as i32)
         * (1.0 + sb.step_mant as f64 / 2048.0);
+
+    let ncb_total = sb.ncbx * sb.ncby;
+    if ncb_total >= 4 && sw * sh >= 16_384 {
+        let out_ptr = out.as_mut_ptr() as usize;
+        let n_threads = crate::pool::num_threads().min(ncb_total);
+        let per = (ncb_total + n_threads - 1) / n_threads;
+        let n_jobs = (ncb_total + per - 1) / per;
+        crate::pool::parallel_for(n_jobs, |tid| {
+            let start = tid * per;
+            let end = (start + per).min(ncb_total);
+            for idx in start..end {
+                let cy = idx / sb.ncbx;
+                let cx = idx - cy * sb.ncbx;
+                let by0 = ((sb.cb_y0 + cy as u32) * sb.cb_h).max(sb.y0);
+                let by1 = ((sb.cb_y0 + cy as u32 + 1) * sb.cb_h).min(sb.y1);
+                let ch = by1.saturating_sub(by0) as usize;
+                let bx0 = ((sb.cb_x0 + cx as u32) * sb.cb_w).max(sb.x0);
+                let bx1 = ((sb.cb_x0 + cx as u32 + 1) * sb.cb_w).min(sb.x1);
+                let cw = bx1.saturating_sub(bx0) as usize;
+                if cw == 0 || ch == 0 {
+                    continue;
+                }
+                let cb = &sb.cbs[idx];
+                if cb.total_passes == 0 {
+                    continue;
+                }
+                let (vals, lowest_bp) = decode_codeblock(cw, ch, zc_sb, cb_style, num_bps, cb);
+                let mid = if lowest_bp > 0 { 0.5 * (1u64 << lowest_bp) as f64 } else { 0.0 };
+                let ox = (bx0 - sb.x0) as usize;
+                let oy = (by0 - sb.y0) as usize;
+                for y in 0..ch {
+                    let dst_row = (oy + y) * sw + ox;
+                    let src_row = y * cw;
+                    unsafe {
+                        let dst = std::slice::from_raw_parts_mut(
+                            (out_ptr as *mut f64).add(dst_row),
+                            cw,
+                        );
+                        for x in 0..cw {
+                            let v = vals[src_row + x];
+                            if v > 0 {
+                                dst[x] = (v as f64 + mid) * delta;
+                            } else if v < 0 {
+                                dst[x] = (v as f64 - mid) * delta;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        return out;
+    }
 
     for cy in 0..sb.ncby {
         let by0 = ((sb.cb_y0 + cy as u32) * sb.cb_h).max(sb.y0);
@@ -2289,12 +2392,12 @@ pub fn decode_jpx_image(
         return Err(PdfError::Syntax("jpx: empty image".into()));
     }
 
-    // Native JPEG 2000 multi-resolution discard for huge images (e.g. `issue19517` 12608×16806!)
+    // Native JPEG 2000 multi-resolution discard when image resolution exceeds on-screen need!
     let mut discard = 0usize;
     if let Some(hint) = max_side_hint {
         let max_nl = main_cod.num_decomp;
-        let target = hint.max(1024);
-        while discard < max_nl && (full_w >> (discard + 1)) >= target && (full_h >> (discard + 1)) >= target {
+        let target = hint.max(256);
+        while discard < max_nl && (full_w >> (discard + 1)).max(full_h >> (discard + 1)) >= target {
             discard += 1;
         }
     }

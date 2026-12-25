@@ -422,62 +422,129 @@ pub fn decode_jpeg(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
                 if !progressive {
                     // Sequential baseline scan
                     let mut mcu_idx = 0usize;
-                    for my in 0..mcu_h {
-                        for mx in 0..mcu_w {
-                            if restart_interval > 0 && mcu_idx > 0 && mcu_idx % restart_interval == 0
-                            {
-                                br.reset_restart();
-                                for &ci in &scan_comps {
+                    if scan_comps.len() == 1 {
+                        // ITU-T T.81 §A.2.2: non-interleaved scan (ns == 1) ALWAYS has 1×1 block per MCU,
+                        // iterating over the component's actual block grid `nbw × nbh` (ignoring h_samp/v_samp)!
+                        let ci = scan_comps[0];
+                        let dc_ht = dc_tables[comps[ci].dc_id]
+                            .as_ref()
+                            .ok_or_else(|| PdfError::Syntax("jpeg: missing DC DHT".into()))?;
+                        let ac_ht = ac_tables[comps[ci].ac_id]
+                            .as_ref()
+                            .ok_or_else(|| PdfError::Syntax("jpeg: missing AC DHT".into()))?;
+                        let comp_w = (width * comps[ci].h_samp + max_h - 1) / max_h;
+                        let comp_h = (height * comps[ci].v_samp + max_v - 1) / max_v;
+                        let nbw = ((comp_w + 7) / 8).min(comps[ci].blocks_w);
+                        let nbh = ((comp_h + 7) / 8).min(comps[ci].blocks_h);
+                        let bw = comps[ci].blocks_w;
+                        for by in 0..nbh {
+                            for bx in 0..nbw {
+                                if restart_interval > 0
+                                    && mcu_idx > 0
+                                    && mcu_idx % restart_interval == 0
+                                {
+                                    br.reset_restart();
                                     comps[ci].dc_pred = 0;
                                 }
-                            }
-                            for &ci in &scan_comps {
-                                let dc_ht = dc_tables[comps[ci].dc_id]
-                                    .as_ref()
-                                    .ok_or_else(|| PdfError::Syntax("jpeg: missing DC DHT".into()))?;
-                                let ac_ht = ac_tables[comps[ci].ac_id]
-                                    .as_ref()
-                                    .ok_or_else(|| PdfError::Syntax("jpeg: missing AC DHT".into()))?;
-                                let hs = comps[ci].h_samp;
-                                let vs = comps[ci].v_samp;
-                                let bw = comps[ci].blocks_w;
-                                for vy in 0..vs {
-                                    for hx in 0..hs {
-                                        let bidx = (my * vs + vy) * bw + (mx * hs + hx);
-                                        let mut block = [0i32; 64];
-                                        let t = dc_ht.decode(&mut br)? as u32;
-                                        if t > 15 {
-                                            return Err(PdfError::Syntax("jpeg: bad DC cat".into()));
-                                        }
-                                        let diff = br.receive_extend(t)?;
-                                        comps[ci].dc_pred += diff;
-                                        block[0] = comps[ci].dc_pred;
+                                let bidx = by * bw + bx;
+                                let mut block = [0i32; 64];
+                                let t = dc_ht.decode(&mut br)? as u32;
+                                if t > 15 {
+                                    return Err(PdfError::Syntax("jpeg: bad DC cat".into()));
+                                }
+                                let diff = br.receive_extend(t)?;
+                                comps[ci].dc_pred += diff;
+                                block[0] = comps[ci].dc_pred;
 
-                                        let mut k = 1usize;
-                                        while k < 64 {
-                                            let rs = ac_ht.decode(&mut br)?;
-                                            let r = (rs >> 4) as usize;
-                                            let s = (rs & 0x0f) as u32;
-                                            if s == 0 {
-                                                if r == 15 {
-                                                    k += 16;
-                                                } else {
-                                                    break; // EOB
-                                                }
-                                            } else {
-                                                k += r;
-                                                if k >= 64 {
-                                                    break;
-                                                }
-                                                block[ZIGZAG[k]] = br.receive_extend(s)?;
-                                                k += 1;
-                                            }
+                                let mut k = 1usize;
+                                while k < 64 {
+                                    let rs = ac_ht.decode(&mut br)?;
+                                    let r = (rs >> 4) as usize;
+                                    let s = (rs & 0x0f) as u32;
+                                    if s == 0 {
+                                        if r == 15 {
+                                            k += 16;
+                                        } else {
+                                            break;
                                         }
-                                        comps[ci].coeffs[bidx] = block;
+                                    } else {
+                                        k += r;
+                                        if k >= 64 {
+                                            break;
+                                        }
+                                        block[ZIGZAG[k]] = br.receive_extend(s)?;
+                                        k += 1;
                                     }
                                 }
+                                comps[ci].coeffs[bidx] = block;
+                                mcu_idx += 1;
                             }
-                            mcu_idx += 1;
+                        }
+                    } else {
+                        for my in 0..mcu_h {
+                            for mx in 0..mcu_w {
+                                if restart_interval > 0
+                                    && mcu_idx > 0
+                                    && mcu_idx % restart_interval == 0
+                                {
+                                    br.reset_restart();
+                                    for &ci in &scan_comps {
+                                        comps[ci].dc_pred = 0;
+                                    }
+                                }
+                                for &ci in &scan_comps {
+                                    let dc_ht = dc_tables[comps[ci].dc_id].as_ref().ok_or_else(
+                                        || PdfError::Syntax("jpeg: missing DC DHT".into()),
+                                    )?;
+                                    let ac_ht = ac_tables[comps[ci].ac_id].as_ref().ok_or_else(
+                                        || PdfError::Syntax("jpeg: missing AC DHT".into()),
+                                    )?;
+                                    let hs = comps[ci].h_samp;
+                                    let vs = comps[ci].v_samp;
+                                    let bw = comps[ci].blocks_w;
+                                    for vy in 0..vs {
+                                        for hx in 0..hs {
+                                            let bidx = (my * vs + vy) * bw + (mx * hs + hx);
+                                            if bidx >= comps[ci].coeffs.len() {
+                                                continue;
+                                            }
+                                            let mut block = [0i32; 64];
+                                            let t = dc_ht.decode(&mut br)? as u32;
+                                            if t > 15 {
+                                                return Err(PdfError::Syntax(
+                                                    "jpeg: bad DC cat".into(),
+                                                ));
+                                            }
+                                            let diff = br.receive_extend(t)?;
+                                            comps[ci].dc_pred += diff;
+                                            block[0] = comps[ci].dc_pred;
+
+                                            let mut k = 1usize;
+                                            while k < 64 {
+                                                let rs = ac_ht.decode(&mut br)?;
+                                                let r = (rs >> 4) as usize;
+                                                let s = (rs & 0x0f) as u32;
+                                                if s == 0 {
+                                                    if r == 15 {
+                                                        k += 16;
+                                                    } else {
+                                                        break; // EOB
+                                                    }
+                                                } else {
+                                                    k += r;
+                                                    if k >= 64 {
+                                                        break;
+                                                    }
+                                                    block[ZIGZAG[k]] = br.receive_extend(s)?;
+                                                    k += 1;
+                                                }
+                                            }
+                                            comps[ci].coeffs[bidx] = block;
+                                        }
+                                    }
+                                }
+                                mcu_idx += 1;
+                            }
                         }
                     }
                 } else {
@@ -512,7 +579,7 @@ pub fn decode_jpeg(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
         return Err(PdfError::Syntax("jpeg: no image data".into()));
     }
 
-    // Dequantize + IDCT every 8×8 block
+    // Dequantize + IDCT every 8×8 block (parallelized across CPU cores for large JPEGs!)
     let mut planes: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(comps.len());
     for comp in &comps {
         let qt = qtables[comp.q_id]
@@ -521,17 +588,44 @@ pub fn decode_jpeg(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
         let pw = comp.blocks_w * 8;
         let ph = comp.blocks_h * 8;
         let mut plane = vec![0u8; pw * ph];
-        for by in 0..comp.blocks_h {
-            for bx in 0..comp.blocks_w {
-                let mut deq = [0i32; 64];
-                let src = &comp.coeffs[by * comp.blocks_w + bx];
-                for i in 0..64 {
-                    deq[i] = src[i] * qt[i];
+        if comp.blocks_h >= 16 && comp.blocks_w * comp.blocks_h >= 1024 {
+            let bw_c = comp.blocks_w;
+            let coeffs = &comp.coeffs;
+            let row_strip = pw * 8;
+            let n_threads = crate::pool::available_threads().min(comp.blocks_h);
+            let b_per = (comp.blocks_h + n_threads - 1) / n_threads;
+            crate::pool::parallel_chunks_mut(&mut plane, b_per * row_strip, |tid, chunk| {
+                let by0 = tid * b_per;
+                let n_by = chunk.len() / row_strip;
+                for dby in 0..n_by {
+                    let by = by0 + dby;
+                    for bx in 0..bw_c {
+                        let mut deq = [0i32; 64];
+                        let src = &coeffs[by * bw_c + bx];
+                        for i in 0..64 {
+                            deq[i] = src[i] * qt[i];
+                        }
+                        let pix = idct_8x8(&deq);
+                        for y in 0..8 {
+                            let dst_off = (dby * 8 + y) * pw + bx * 8;
+                            chunk[dst_off..dst_off + 8].copy_from_slice(&pix[y * 8..y * 8 + 8]);
+                        }
+                    }
                 }
-                let pix = idct_8x8(&deq);
-                for y in 0..8 {
-                    let dst_off = (by * 8 + y) * pw + bx * 8;
-                    plane[dst_off..dst_off + 8].copy_from_slice(&pix[y * 8..y * 8 + 8]);
+            });
+        } else {
+            for by in 0..comp.blocks_h {
+                for bx in 0..comp.blocks_w {
+                    let mut deq = [0i32; 64];
+                    let src = &comp.coeffs[by * comp.blocks_w + bx];
+                    for i in 0..64 {
+                        deq[i] = src[i] * qt[i];
+                    }
+                    let pix = idct_8x8(&deq);
+                    for y in 0..8 {
+                        let dst_off = (by * 8 + y) * pw + bx * 8;
+                        plane[dst_off..dst_off + 8].copy_from_slice(&pix[y * 8..y * 8 + 8]);
+                    }
                 }
             }
         }
@@ -539,64 +633,106 @@ pub fn decode_jpeg(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
     }
 
     let nf = comps.len();
-    let mut out = Vec::with_capacity(width * height * nf);
+    let mut out = vec![0u8; width * height * nf];
     // In PDF, 3-component JPEG is YCbCr unless Adobe APP14 transform == 0 or component IDs are 'R','G','B'
     let is_rgb_ids =
         nf == 3 && comps[0].id == b'R' && comps[1].id == b'G' && comps[2].id == b'B';
     let is_ycbcr = nf == 3 && adobe_transform != Some(0) && !is_rgb_ids;
+    let row_stride = width * nf;
+    let h_samps: Vec<usize> = comps.iter().map(|c| c.h_samp).collect();
+    let v_samps: Vec<usize> = comps.iter().map(|c| c.v_samp).collect();
 
-    for y in 0..height {
-        for x in 0..width {
+    let convert_rows = |y0: usize, chunk: &mut [u8]| {
+        let rows = chunk.len() / row_stride;
+        for dy in 0..rows {
+            let y = y0 + dy;
+            let dst_row = &mut chunk[dy * row_stride..(dy + 1) * row_stride];
             if nf == 1 {
-                let (pw, _, ref p0) = planes[0];
-                out.push(p0[y * pw + x]);
+                let (pw, ph, ref p0) = planes[0];
+                let sy = y.min(ph.saturating_sub(1));
+                let copy_w = width.min(pw);
+                dst_row[..copy_w].copy_from_slice(&p0[sy * pw..sy * pw + copy_w]);
             } else if nf == 3 {
-                let mut v = [0.0f32; 3];
-                for c in 0..3 {
-                    let sx = (x * comps[c].h_samp) / max_h;
-                    let sy = (y * comps[c].v_samp) / max_v;
-                    let (pw, _, ref pl) = planes[c];
-                    v[c] = pl[sy * pw + sx] as f32;
+                let (pw0, ph0, ref p0) = planes[0];
+                let (pw1, ph1, ref p1) = planes[1];
+                let (pw2, ph2, ref p2) = planes[2];
+                let sy0 = ((y * v_samps[0]) / max_v).min(ph0.saturating_sub(1)) * pw0;
+                let sy1 = ((y * v_samps[1]) / max_v).min(ph1.saturating_sub(1)) * pw1;
+                let sy2 = ((y * v_samps[2]) / max_v).min(ph2.saturating_sub(1)) * pw2;
+                let hs0 = h_samps[0];
+                let hs1 = h_samps[1];
+                let hs2 = h_samps[2];
+                for x in 0..width {
+                    let sx0 = ((x * hs0) / max_h).min(pw0.saturating_sub(1));
+                    let sx1 = ((x * hs1) / max_h).min(pw1.saturating_sub(1));
+                    let sx2 = ((x * hs2) / max_h).min(pw2.saturating_sub(1));
+                    let o = x * 3;
+                    if is_ycbcr {
+                        let yy = p0[sy0 + sx0] as f32;
+                        let cb = p1[sy1 + sx1] as f32 - 128.0;
+                        let cr = p2[sy2 + sx2] as f32 - 128.0;
+                        dst_row[o] = (yy + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
+                        dst_row[o + 1] =
+                            (yy - 0.344136 * cb - 0.714136 * cr).round().clamp(0.0, 255.0) as u8;
+                        dst_row[o + 2] = (yy + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
+                    } else {
+                        dst_row[o] = p0[sy0 + sx0];
+                        dst_row[o + 1] = p1[sy1 + sx1];
+                        dst_row[o + 2] = p2[sy2 + sx2];
+                    }
                 }
-                if is_ycbcr {
-                    let yy = v[0];
-                    let cb = v[1] - 128.0;
-                    let cr = v[2] - 128.0;
-                    let r = (yy + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
-                    let g = (yy - 0.344136 * cb - 0.714136 * cr).round().clamp(0.0, 255.0) as u8;
-                    let b = (yy + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
-                    out.push(r);
-                    out.push(g);
-                    out.push(b);
-                } else {
-                    out.push(v[0] as u8);
-                    out.push(v[1] as u8);
-                    out.push(v[2] as u8);
+            } else if nf == 4 {
+                let mut sy = [0usize; 4];
+                for c in 0..4 {
+                    let (pw, ph, _) = &planes[c];
+                    sy[c] = ((y * v_samps[c]) / max_v).min(ph.saturating_sub(1)) * *pw;
+                }
+                for x in 0..width {
+                    let mut v = [0u8; 4];
+                    for c in 0..4 {
+                        let (pw, _, ref pl) = planes[c];
+                        let sx = ((x * h_samps[c]) / max_h).min(pw.saturating_sub(1));
+                        v[c] = pl[sy[c] + sx];
+                    }
+                    let o = x * 4;
+                    if adobe_transform == Some(2) {
+                        let yy = v[0] as f32;
+                        let cb = v[1] as f32 - 128.0;
+                        let cr = v[2] as f32 - 128.0;
+                        dst_row[o] = (255.0 - (yy + 1.402 * cr)).round().clamp(0.0, 255.0) as u8;
+                        dst_row[o + 1] = (255.0 - (yy - 0.344136 * cb - 0.714136 * cr))
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        dst_row[o + 2] =
+                            (255.0 - (yy + 1.772 * cb)).round().clamp(0.0, 255.0) as u8;
+                        dst_row[o + 3] = v[3];
+                    } else {
+                        dst_row[o..o + 4].copy_from_slice(&v);
+                    }
                 }
             } else {
-                // 4 components (CMYK or YCCK)
-                let mut v = [0u8; 4];
-                for c in 0..4 {
-                    let sx = (x * comps[c].h_samp) / max_h;
-                    let sy = (y * comps[c].v_samp) / max_v;
-                    let (pw, _, ref pl) = planes[c];
-                    v[c] = pl[sy * pw + sx];
-                }
-                if adobe_transform == Some(2) {
-                    let yy = v[0] as f32;
-                    let cb = v[1] as f32 - 128.0;
-                    let cr = v[2] as f32 - 128.0;
-                    let c = (255.0 - (yy + 1.402 * cr)).round().clamp(0.0, 255.0) as u8;
-                    let m = (255.0 - (yy - 0.344136 * cb - 0.714136 * cr))
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
-                    let yv = (255.0 - (yy + 1.772 * cb)).round().clamp(0.0, 255.0) as u8;
-                    out.extend_from_slice(&[c, m, yv, v[3]]);
-                } else {
-                    out.extend_from_slice(&v);
+                // Arbitrary N-component JPEG (e.g., 2-channel DeviceN!)
+                for x in 0..width {
+                    let o = x * nf;
+                    for c in 0..nf {
+                        let (pw, ph, ref pl) = planes[c];
+                        let sx = ((x * h_samps[c]) / max_h).min(pw.saturating_sub(1));
+                        let sy = ((y * v_samps[c]) / max_v).min(ph.saturating_sub(1));
+                        dst_row[o + c] = pl[sy * pw + sx];
+                    }
                 }
             }
         }
+    };
+
+    if width * height >= 100_000 && height >= 32 {
+        let n_threads = crate::pool::available_threads().min(height);
+        let rows_per = (height + n_threads - 1) / n_threads;
+        crate::pool::parallel_chunks_mut(&mut out, rows_per * row_stride, |tid, chunk| {
+            convert_rows(tid * rows_per, chunk);
+        });
+    } else {
+        convert_rows(0, &mut out);
     }
 
     Ok(out)
@@ -625,42 +761,68 @@ fn decode_progressive_scan(
     let mut eob_run = 0usize;
     let mut mcu_idx = 0usize;
 
-    if scan_comps.len() == 1 && !is_dc {
-        // Non-interleaved AC scan over a single component's actual blocks
+    if scan_comps.len() == 1 {
+        // ITU-T T.81 §A.2.2–A.2.3: ALL non-interleaved progressive scans (BOTH DC and AC!)
+        // iterate over the single component's actual block dimensions `nbw × nbh`!
         let ci = scan_comps[0];
-        let ac_ht = ac_tables[comps[ci].ac_id]
-            .as_ref()
-            .ok_or_else(|| PdfError::Syntax("jpeg: missing progressive AC DHT".into()))?;
         let comp_w = (width * comps[ci].h_samp + max_h - 1) / max_h;
         let comp_h = (height * comps[ci].v_samp + max_v - 1) / max_v;
-        let nbw = (comp_w + 7) / 8;
-        let nbh = (comp_h + 7) / 8;
+        let nbw = ((comp_w + 7) / 8).min(comps[ci].blocks_w);
+        let nbh = ((comp_h + 7) / 8).min(comps[ci].blocks_h);
         let bw = comps[ci].blocks_w;
 
-        for by in 0..nbh {
-            for bx in 0..nbw {
-                if restart_interval > 0 && mcu_idx > 0 && mcu_idx % restart_interval == 0 {
-                    br.reset_restart();
-                    eob_run = 0;
+        if is_dc {
+            for by in 0..nbh {
+                for bx in 0..nbw {
+                    if restart_interval > 0 && mcu_idx > 0 && mcu_idx % restart_interval == 0 {
+                        br.reset_restart();
+                        comps[ci].dc_pred = 0;
+                    }
+                    let bidx = by * bw + bx;
+                    if ah == 0 {
+                        let dc_ht = dc_tables[comps[ci].dc_id].as_ref().ok_or_else(|| {
+                            PdfError::Syntax("jpeg: missing progressive DC DHT".into())
+                        })?;
+                        let t = dc_ht.decode(br)? as u32;
+                        let diff = br.receive_extend(t)?;
+                        comps[ci].dc_pred += diff;
+                        comps[ci].coeffs[bidx][0] = comps[ci].dc_pred << al;
+                    } else {
+                        let bit = br.read_bit()? as i32;
+                        comps[ci].coeffs[bidx][0] |= bit << al;
+                    }
+                    mcu_idx += 1;
                 }
-                let bidx = by * bw + bx;
-                decode_prog_ac_block(
-                    br,
-                    &mut comps[ci].coeffs[bidx],
-                    ac_ht,
-                    ss,
-                    se,
-                    ah,
-                    al,
-                    &mut eob_run,
-                )?;
-                mcu_idx += 1;
+            }
+        } else {
+            let ac_ht = ac_tables[comps[ci].ac_id]
+                .as_ref()
+                .ok_or_else(|| PdfError::Syntax("jpeg: missing progressive AC DHT".into()))?;
+            for by in 0..nbh {
+                for bx in 0..nbw {
+                    if restart_interval > 0 && mcu_idx > 0 && mcu_idx % restart_interval == 0 {
+                        br.reset_restart();
+                        eob_run = 0;
+                    }
+                    let bidx = by * bw + bx;
+                    decode_prog_ac_block(
+                        br,
+                        &mut comps[ci].coeffs[bidx],
+                        ac_ht,
+                        ss,
+                        se,
+                        ah,
+                        al,
+                        &mut eob_run,
+                    )?;
+                    mcu_idx += 1;
+                }
             }
         }
         return Ok(());
     }
 
-    // Interleaved (or single-component) DC scan
+    // Interleaved DC (or multi-component) scan
     for my in 0..mcu_h {
         for mx in 0..mcu_w {
             if restart_interval > 0 && mcu_idx > 0 && mcu_idx % restart_interval == 0 {
@@ -671,8 +833,8 @@ fn decode_progressive_scan(
                 eob_run = 0;
             }
             for &ci in scan_comps {
-                let hs = if scan_comps.len() == 1 { 1 } else { comps[ci].h_samp };
-                let vs = if scan_comps.len() == 1 { 1 } else { comps[ci].v_samp };
+                let hs = comps[ci].h_samp;
+                let vs = comps[ci].v_samp;
                 let bw = comps[ci].blocks_w;
                 for vy in 0..vs {
                     for hx in 0..hs {

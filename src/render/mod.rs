@@ -99,6 +99,8 @@ pub struct RenderCache {
     pub page_forms: HashMap<(u32, usize, usize, [i64; 6], u64), Arc<CompactStamp>>,
     /// Subpixel-quantized glyph alpha mask cache `(font_ptr, key, sx_q, sy_q, sub_x, sub_y)`.
     pub glyph_masks: HashMap<(usize, u32, i32, i32, u8, u8), Arc<CachedGlyphMask>>,
+    /// Cached SoftMasks `(g_obj_num, is_luma, surf_w, surf_h, ctm_q, bc_q, tr_hash)`.
+    pub soft_masks: HashMap<(u32, bool, usize, usize, [i64; 6], [u16; 3], u64), Arc<blend::SoftMask>>,
     /// Reusable page pixel buffer (eliminates OS `mmap` page faults across pages in `scroll`!).
     pub surface_buf: Vec<[f32; 4]>,
     /// Reusable Direct RGB8 page buffer (eliminates OS `mmap` page faults across pages in `scroll`!).
