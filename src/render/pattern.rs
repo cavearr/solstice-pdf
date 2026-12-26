@@ -140,16 +140,22 @@ pub fn paint_pattern(
                 }
             }
 
-            // Fast exact Tile-Once-Blit-Parallel engine for non-overlapping PatternType 1 cells
-            // (handles Image/Form `Do`, text, shadings, huge tile counts `4106394`/`7868020`, and 4000px `7384872`!):
+            // Fast exact Tile-Once-Blit-Parallel engine for PatternType 1/2 cells — including
+            // overlapping patterns (`BBox > XStep/YStep`) via periodic `XStep × YStep` super-cell!
+            // Eliminates the `50_000` direct-tile cap disappearance at `@4000`!
             let bb_w = (bb[2] - bb[0]).abs();
             let bb_h = (bb[3] - bb[1]).abs();
-            if !has_sub_patterns
-                && bb_w > 1e-9
-                && bb_h > 1e-9
-                && bb_w <= xstep + 1e-4
-                && bb_h <= ystep + 1e-4
-            {
+            let ox = if bb_w > xstep + 1e-4 {
+                (bb_w / xstep).ceil().min(100.0) as usize
+            } else {
+                1
+            };
+            let oy = if bb_h > ystep + 1e-4 {
+                (bb_h / ystep).ceil().min(100.0) as usize
+            } else {
+                1
+            };
+            if !has_sub_patterns && bb_w > 1e-9 && bb_h > 1e-9 && ox.saturating_mul(oy) <= 64 {
                 if render_single_tile_and_repeat(
                     interp,
                     st,
@@ -487,6 +493,11 @@ fn compute_prefiltered_cell_color(
     let y0 = node.bbox[1];
     let sx = PREFILTER_CELL_RES as f64 / node.xstep.max(1e-12);
     let sy = PREFILTER_CELL_RES as f64 / node.ystep.max(1e-12);
+    // ISO 32000-1 §8.7.3.1: clip cell geometry strictly to `node.bbox` when `BBox < XStep/YStep`!
+    let clip_fx1 = (((node.bbox[2] - x0).max(0.0)) * sx).clamp(0.0, PREFILTER_CELL_RES as f64);
+    let clip_fy1 = (((node.bbox[3] - y0).max(0.0)) * sy).clamp(0.0, PREFILTER_CELL_RES as f64);
+    let clip_ix1 = (clip_fx1.ceil() as usize).min(PREFILTER_CELL_RES);
+    let clip_iy1 = (clip_fy1.ceil() as usize).min(PREFILTER_CELL_RES);
 
     // Canonical cell surface initialized to transparent `[0, 0, 0, 0]` (ISO 32000 §8.7.3: uncovered areas are transparent!)
     let mut cell = Surface {
@@ -532,11 +543,11 @@ fn compute_prefiltered_cell_color(
 
         match &layer.geom {
             LayerGeom::Rect(r) => {
-                // Exact analytical fractional-pixel rectangle fill onto the canonical cell grid
-                let fx0 = ((r[0] - x0) * sx).clamp(0.0, PREFILTER_CELL_RES as f64);
-                let fx1 = ((r[2] - x0) * sx).clamp(0.0, PREFILTER_CELL_RES as f64);
-                let fy0 = ((r[1] - y0) * sy).clamp(0.0, PREFILTER_CELL_RES as f64);
-                let fy1 = ((r[3] - y0) * sy).clamp(0.0, PREFILTER_CELL_RES as f64);
+                // Exact analytical fractional-pixel rectangle fill clipped to `node.bbox`!
+                let fx0 = ((r[0] - x0) * sx).clamp(0.0, clip_fx1);
+                let fx1 = ((r[2] - x0) * sx).clamp(0.0, clip_fx1);
+                let fy0 = ((r[1] - y0) * sy).clamp(0.0, clip_fy1);
+                let fy1 = ((r[3] - y0) * sy).clamp(0.0, clip_fy1);
                 if fx1 <= fx0 || fy1 <= fy0 {
                     continue;
                 }
@@ -583,15 +594,20 @@ fn compute_prefiltered_cell_color(
                     &scaled_subs,
                     PREFILTER_CELL_RES,
                     PREFILTER_CELL_RES,
-                    [0, 0, PREFILTER_CELL_RES, PREFILTER_CELL_RES],
+                    [0, 0, clip_ix1, clip_iy1],
                     *rule,
                 ) {
                     let bw = cov_mask.x1 - cov_mask.x0;
                     for py in cov_mask.y0..cov_mask.y1 {
+                        let wy = (((py + 1) as f64).min(clip_fy1) - py as f64).clamp(0.0, 1.0) as f32;
+                        if wy <= 0.0 {
+                            continue;
+                        }
                         let srow = py * PREFILTER_CELL_RES;
                         let mrow = (py - cov_mask.y0) * bw;
                         for px in cov_mask.x0..cov_mask.x1 {
-                            let cov = cov_mask.cov[mrow + (px - cov_mask.x0)] * layer_a;
+                            let wx = (((px + 1) as f64).min(clip_fx1) - px as f64).clamp(0.0, 1.0) as f32;
+                            let cov = cov_mask.cov[mrow + (px - cov_mask.x0)] * layer_a * wx * wy;
                             if cov > 0.0 {
                                 cell.composite_pixel(
                                     srow + px,
@@ -1539,6 +1555,11 @@ fn parse_pattern_cell(
                     b"ri" | b"i" | b"BMC" | b"BDC" | b"EMC" | b"MP" | b"DP" => {}
                     b"sc" | b"scn" => {
                         if let Some(name) = args.last().and_then(|o| o.as_name()) {
+                            // If tint components precede the pattern name (uncolored PaintType 2 sub-pattern),
+                            // fall back from the PaintType-1-only pyramid engine to full pattern rendering!
+                            if args.len() > 1 {
+                                return None;
+                            }
                             let cid = *sub_pats.get(name)?;
                             st.fill_pat = Some(cid);
                             if !children.contains(&cid) {
@@ -1559,6 +1580,9 @@ fn parse_pattern_cell(
                     }
                     b"SC" | b"SCN" => {
                         if let Some(name) = args.last().and_then(|o| o.as_name()) {
+                            if args.len() > 1 {
+                                return None;
+                            }
                             let cid = *sub_pats.get(name)?;
                             st.stroke_pat = Some(cid);
                             if !children.contains(&cid) {
@@ -1742,8 +1766,16 @@ fn render_single_tile_and_repeat(
     let Some(inv_pat) = full_pat_ctm.invert() else {
         return Ok(false);
     };
-    let bb_w = (bb[2] - bb[0]).max(1e-9);
-    let bb_h = (bb[3] - bb[1]).max(1e-9);
+    let raw_bb_w = (bb[2] - bb[0]).max(1e-9);
+    let raw_bb_h = (bb[3] - bb[1]).max(1e-9);
+    let overlapping = raw_bb_w > xstep + 1e-4 || raw_bb_h > ystep + 1e-4;
+    // When `BBox > XStep/YStep`, composite overlapping translations into a periodic `XStep × YStep`
+    // super-cell anchored at `(bb[0], bb[1])`!
+    let (bb_w, bb_h, cell_top_y) = if overlapping {
+        (xstep.max(1e-9), ystep.max(1e-9), bb[1] + ystep)
+    } else {
+        (raw_bb_w, raw_bb_h, bb[3])
+    };
     let tx_px = (full_pat_ctm.0[0] * bb_w).hypot(full_pat_ctm.0[1] * bb_w);
     let ty_px = (full_pat_ctm.0[2] * bb_h).hypot(full_pat_ctm.0[3] * bb_h);
     if !tx_px.is_finite() || !ty_px.is_finite() || tx_px <= 0.0 || ty_px <= 0.0 {
@@ -1763,66 +1795,126 @@ fn render_single_tile_and_repeat(
         return Ok(false);
     }
 
-    let body = interp.doc.decode_stream(st, 16 * 1024 * 1024)?;
-    let local_ctm = Matrix([
-        tw as f64 / bb_w,
-        0.0,
-        0.0,
-        -(th as f64) / bb_h,
-        -bb[0] * (tw as f64 / bb_w),
-        bb[3] * (th as f64 / bb_h),
-    ]);
-    let tile_surf = Surface {
-        width: tw,
-        height: th,
-        pixels: vec![[0.0, 0.0, 0.0, 0.0]; tw * th],
-        rgb8: None,
-        initial_backdrop: None,
-        group_shape: None,
-        group_alpha: None,
-        isolated: true,
-        knockout: false,
-        pending_bg: None,
-        premul: false,
-        dirty_y0: 0,
-        dirty_y1: th,
-    };
-
-    let saved_surf = std::mem::replace(&mut interp.surface, tile_surf);
-    let saved_state = interp.state.clone();
-    let saved_path = std::mem::take(&mut interp.path);
-    let saved_clip = interp.pending_clip.take();
-    let saved_base = interp.base_ctm;
-
     let base_rgb = if is_stroke {
-        saved_state.stroke_rgb()
+        interp.state.stroke_rgb()
     } else {
-        saved_state.fill_rgb()
+        interp.state.fill_rgb()
     };
-    let mut st_tile = GraphicsState::new(local_ctm);
-    if paint_type == 2 {
-        st_tile.fill_cs = ColorSpace::DeviceRGB;
-        st_tile.stroke_cs = ColorSpace::DeviceRGB;
-        st_tile.fill_color = vec![base_rgb[0] as f64, base_rgb[1] as f64, base_rgb[2] as f64];
-        st_tile.stroke_color = st_tile.fill_color.clone();
-    }
-    interp.state = st_tile;
-    interp.base_ctm = local_ctm;
-    interp.form_depth += 1;
-    if pat_obj_num != 0 {
-        interp.active_patterns.push(pat_obj_num);
-    }
-    let _ = interp.execute_stream(&body, pat_res);
-    if pat_obj_num != 0 {
-        interp.active_patterns.pop();
-    }
-    interp.form_depth -= 1;
+    let tint_q = if paint_type == 2 {
+        [
+            (base_rgb[0].clamp(0.0, 1.0) * 65535.0).round() as u16,
+            (base_rgb[1].clamp(0.0, 1.0) * 65535.0).round() as u16,
+            (base_rgb[2].clamp(0.0, 1.0) * 65535.0).round() as u16,
+        ]
+    } else {
+        [0, 0, 0]
+    };
+    let tile_cache_key = if pat_obj_num != 0 && tw.saturating_mul(th) <= 262_144 {
+        Some((pat_obj_num, tw, th, paint_type, tint_q))
+    } else {
+        None
+    };
 
-    let tile_done = std::mem::replace(&mut interp.surface, saved_surf);
-    interp.state = saved_state;
-    interp.path = saved_path;
-    interp.pending_clip = saved_clip;
-    interp.base_ctm = saved_base;
+    let tile_pixels_arc: std::sync::Arc<Vec<[f32; 4]>> = if let Some(hit) = tile_cache_key
+        .and_then(|k| interp.cache.pattern_tiles.get(&k).cloned())
+    {
+        hit
+    } else {
+        let body = interp.doc.decode_stream(st, 16 * 1024 * 1024)?;
+        let local_ctm = Matrix([
+            tw as f64 / bb_w,
+            0.0,
+            0.0,
+            -(th as f64) / bb_h,
+            -bb[0] * (tw as f64 / bb_w),
+            cell_top_y * (th as f64 / bb_h),
+        ]);
+        let tile_surf = Surface {
+            width: tw,
+            height: th,
+            pixels: vec![[0.0, 0.0, 0.0, 0.0]; tw * th],
+            rgb8: None,
+            initial_backdrop: None,
+            group_shape: None,
+            group_alpha: None,
+            isolated: true,
+            knockout: false,
+            pending_bg: None,
+            premul: false,
+            dirty_y0: 0,
+            dirty_y1: th,
+        };
+
+        let saved_surf = std::mem::replace(&mut interp.surface, tile_surf);
+        let saved_state = interp.state.clone();
+        let saved_path = std::mem::take(&mut interp.path);
+        let saved_clip = interp.pending_clip.take();
+        let saved_base = interp.base_ctm;
+
+        interp.form_depth += 1;
+        if pat_obj_num != 0 {
+            interp.active_patterns.push(pat_obj_num);
+        }
+        if overlapping {
+            let ox = (raw_bb_w / xstep).ceil().max(1.0) as i64;
+            let oy = (raw_bb_h / ystep).ceil().max(1.0) as i64;
+            for dy in (-(oy - 1))..=0 {
+                for dx in (-(ox - 1))..=0 {
+                    let shift_ctm = local_ctm.concat(Matrix([
+                        1.0,
+                        0.0,
+                        0.0,
+                        1.0,
+                        dx as f64 * xstep,
+                        dy as f64 * ystep,
+                    ]));
+                    let mut st_tile = GraphicsState::new(shift_ctm);
+                    if paint_type == 2 {
+                        st_tile.fill_cs = ColorSpace::DeviceRGB;
+                        st_tile.stroke_cs = ColorSpace::DeviceRGB;
+                        st_tile.fill_color =
+                            vec![base_rgb[0] as f64, base_rgb[1] as f64, base_rgb[2] as f64];
+                        st_tile.stroke_color = st_tile.fill_color.clone();
+                    }
+                    interp.state = st_tile;
+                    interp.base_ctm = shift_ctm;
+                    interp.path.clear();
+                    let _ = interp.execute_stream(&body, pat_res);
+                }
+            }
+        } else {
+            let mut st_tile = GraphicsState::new(local_ctm);
+            if paint_type == 2 {
+                st_tile.fill_cs = ColorSpace::DeviceRGB;
+                st_tile.stroke_cs = ColorSpace::DeviceRGB;
+                st_tile.fill_color =
+                    vec![base_rgb[0] as f64, base_rgb[1] as f64, base_rgb[2] as f64];
+                st_tile.stroke_color = st_tile.fill_color.clone();
+            }
+            interp.state = st_tile;
+            interp.base_ctm = local_ctm;
+            let _ = interp.execute_stream(&body, pat_res);
+        }
+        if pat_obj_num != 0 {
+            interp.active_patterns.pop();
+        }
+        interp.form_depth -= 1;
+
+        let tile_done = std::mem::replace(&mut interp.surface, saved_surf);
+        interp.state = saved_state;
+        interp.path = saved_path;
+        interp.pending_clip = saved_clip;
+        interp.base_ctm = saved_base;
+
+        let arc = std::sync::Arc::new(tile_done.pixels);
+        if let Some(k) = tile_cache_key {
+            if interp.cache.pattern_tiles.len() < 256 {
+                interp.cache.charge_bytes(arc.len().saturating_mul(16) + 64);
+                interp.cache.pattern_tiles.insert(k, std::sync::Arc::clone(&arc));
+            }
+        }
+        arc
+    };
 
     let mode = interp.state.blend_mode;
     let clip = interp.state.clip.clone();
@@ -1840,7 +1932,7 @@ fn render_single_tile_and_repeat(
         let mut sg = 0.0f64;
         let mut sb = 0.0f64;
         let mut sa = 0.0f64;
-        for p in &tile_done.pixels {
+        for p in tile_pixels_arc.iter() {
             let a = p[3] as f64;
             sr += p[0] as f64 * a;
             sg += p[1] as f64 * a;
@@ -1872,9 +1964,9 @@ fn render_single_tile_and_repeat(
     // Uniform solid-tile fast shortcut (common for Quartz/web background patterns at `@4000`!):
     // if every pixel in the rendered tile is identical and tiles cover the step cell without gaps,
     // fill the entire mask in ~1 ms via `fill_surface_solid` instead of per-pixel sampling!
-    if bb_w >= xstep - 1e-6 && bb_h >= ystep - 1e-6 && !tile_done.pixels.is_empty() {
-        let p0 = tile_done.pixels[0];
-        let uniform = tile_done.pixels.iter().all(|p| {
+    if bb_w >= xstep - 1e-6 && bb_h >= ystep - 1e-6 && !tile_pixels_arc.is_empty() {
+        let p0 = tile_pixels_arc[0];
+        let uniform = tile_pixels_arc.iter().all(|p| {
             (p[0] - p0[0]).abs() <= 1e-5
                 && (p[1] - p0[1]).abs() <= 1e-5
                 && (p[2] - p0[2]).abs() <= 1e-5
@@ -1899,7 +1991,7 @@ fn render_single_tile_and_repeat(
 
     // Tile-blit across `mask` (parallelized across CPU cores for large regions like `4106394` & `7384872`!)
     interp.surface.ensure_bg();
-    let tile_px = &tile_done.pixels;
+    let tile_px: &[[f32; 4]] = &tile_pixels_arc;
     let inv_bb_w = tw as f64 / bb_w;
     let inv_bb_h = th as f64 / bb_h;
     let inv_xstep = 1.0 / xstep;

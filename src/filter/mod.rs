@@ -35,6 +35,9 @@ pub fn decode_filters(
     if filters.is_empty() {
         return Ok(raw.to_vec());
     }
+    if filters.len() > 8 {
+        return Err(PdfError::Limit("filter chain exceeds maximum depth of 8".into()));
+    }
 
     let parms_list: Vec<Option<&PdfObj>> = match parms_obj {
         Some(PdfObj::Array(arr)) => arr.iter().map(Some).collect(),
@@ -42,11 +45,19 @@ pub fn decode_filters(
         _ => vec![None; filters.len()],
     };
 
+    // Cap multi-stage filter pipelines so consecutive decompression stages cannot hold
+    // multiple multi-GB buffers simultaneously (`poc_contents_dos_filtros`).
+    let stage_max = if filters.len() > 1 {
+        max_out.min(256 * 1024 * 1024)
+    } else {
+        max_out
+    };
     let mut buf: Vec<u8> = Vec::new();
     for (idx, &fname) in filters.iter().enumerate() {
-        let inp: &[u8] = if idx == 0 { raw } else { &buf };
+        let prev = std::mem::take(&mut buf);
+        let inp: &[u8] = if idx == 0 { raw } else { &prev };
         let parms = parms_list.get(idx).copied().flatten();
-        buf = decode_one(inp, fname, parms, max_out)?;
+        buf = decode_one(inp, fname, parms, stage_max)?;
     }
     Ok(buf)
 }
@@ -60,7 +71,7 @@ fn decode_one(
     match name {
         b"FlateDecode" | b"Fl" => {
             let decoded = flate::inflate_zlib(input, max_out)?;
-            apply_parms_predictor(decoded, parms)
+            apply_parms_predictor(decoded, parms, max_out)
         }
         b"ASCIIHexDecode" | b"AHx" => ascii::decode_ascii_hex(input, max_out),
         b"ASCII85Decode" | b"A85" => ascii::decode_ascii85(input, max_out),
@@ -72,7 +83,7 @@ fn decode_one(
                 .map(|v| v != 0)
                 .unwrap_or(true);
             let decoded = lzw::decode_lzw(input, early, max_out)?;
-            apply_parms_predictor(decoded, parms)
+            apply_parms_predictor(decoded, parms, max_out)
         }
         b"CCITTFaxDecode" | b"CCF" => {
             let k = parms
@@ -114,7 +125,12 @@ fn decode_one(
                 max_out,
             )
         }
-        b"DCTDecode" | b"DCT" => jpeg::decode_jpeg(input, max_out),
+        b"DCTDecode" | b"DCT" => {
+            let color_transform = parms
+                .and_then(|p| p.dict_get(b"ColorTransform"))
+                .and_then(|o| o.as_i64());
+            jpeg::decode_jpeg_with_parms(input, color_transform, max_out)
+        }
         b"JBIG2Decode" => {
             let globals = parms
                 .and_then(|p| p.dict_get(b"__JBIG2GlobalsBytes"))
@@ -122,6 +138,22 @@ fn decode_one(
             jbig2::decode_jbig2(input, globals, max_out)
         }
         b"JPXDecode" => jpx::decode_jpx(input, max_out),
+        b"Crypt" => {
+            let cf_name = parms
+                .and_then(|p| p.dict_get(b"Name"))
+                .and_then(|o| o.as_name());
+            if cf_name.is_none() || cf_name == Some(b"Identity") || cf_name == Some(b"StdCF") {
+                if input.len() > max_out {
+                    return Err(PdfError::Limit("crypt filter output exceeds limit".into()));
+                }
+                Ok(input.to_vec())
+            } else {
+                Err(PdfError::Unsupported(format!(
+                    "filter /Crypt with unknown handler /{}",
+                    String::from_utf8_lossy(cf_name.unwrap_or(b""))
+                )))
+            }
+        }
         _ => Err(PdfError::Unsupported(format!(
             "filter /{}",
             String::from_utf8_lossy(name)
@@ -129,7 +161,7 @@ fn decode_one(
     }
 }
 
-fn apply_parms_predictor(data: Vec<u8>, parms: Option<&PdfObj>) -> Result<Vec<u8>> {
+fn apply_parms_predictor(data: Vec<u8>, parms: Option<&PdfObj>, max_out: usize) -> Result<Vec<u8>> {
     let Some(p) = parms else {
         return Ok(data);
     };
@@ -155,5 +187,15 @@ fn apply_parms_predictor(data: Vec<u8>, parms: Option<&PdfObj>) -> Result<Vec<u8
         .and_then(|o| o.as_i64())
         .unwrap_or(1)
         .clamp(1, 10_000_000) as usize;
+    let bits_per_pixel = colors
+        .checked_mul(bpc)
+        .ok_or_else(|| PdfError::Limit("predictor overflow".into()))?;
+    let row_bits = columns
+        .checked_mul(bits_per_pixel)
+        .ok_or_else(|| PdfError::Limit("predictor row overflow".into()))?;
+    let row_bytes = (row_bits + 7) / 8;
+    if row_bytes > max_out {
+        return Err(PdfError::Limit("predictor row exceeds output limit".into()));
+    }
     flate::apply_predictor(data, predictor, colors, bpc, columns)
 }

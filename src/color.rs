@@ -59,20 +59,20 @@ pub enum ColorSpace {
         range: [f64; 4],
     },
     Indexed {
-        base: Box<ColorSpace>,
+        base: Arc<ColorSpace>,
         hival: usize,
-        lookup: Vec<u8>,
+        lookup: Arc<[u8]>,
     },
     Separation {
-        alternate: Box<ColorSpace>,
-        tint: PdfFunction,
+        alternate: Arc<ColorSpace>,
+        tint: Arc<PdfFunction>,
     },
     DeviceN {
         n: usize,
-        alternate: Box<ColorSpace>,
-        tint: PdfFunction,
+        alternate: Arc<ColorSpace>,
+        tint: Arc<PdfFunction>,
     },
-    Pattern(Option<Box<ColorSpace>>),
+    Pattern(Option<Arc<ColorSpace>>),
 }
 
 impl ColorSpace {
@@ -112,8 +112,8 @@ impl ColorSpace {
             }
             ColorSpace::Lab { range, .. } => vec![
                 0.0,
-                0.0f64.clamp(range[0], range[1]),
-                0.0f64.clamp(range[2], range[3]),
+                crate::function::clamp_unordered(0.0, range[0], range[1]),
+                crate::function::clamp_unordered(0.0, range[2], range[3]),
             ],
             ColorSpace::DeviceCMYK | ColorSpace::IccCmyk(_) => vec![0.0, 0.0, 0.0, 1.0],
             ColorSpace::Separation { .. } => vec![1.0],
@@ -192,7 +192,7 @@ impl ColorSpace {
                     b"DeviceCMYK" | b"CMYK" => Ok(ColorSpace::DeviceCMYK),
                     b"Pattern" => {
                         let base = if arr.len() >= 2 {
-                            Some(Box::new(Self::from_obj_depth(
+                            Some(Arc::new(Self::from_obj_depth(
                                 doc,
                                 &arr[1],
                                 resources,
@@ -210,11 +210,11 @@ impl ColorSpace {
                         } else {
                             None
                         };
-                        let wp = read_vec3(d.as_ref(), b"WhitePoint", [0.9505, 1.0, 1.0890]);
+                        let wp = read_vec3(doc, d.as_ref(), b"WhitePoint", [0.9505, 1.0, 1.0890]);
                         let gamma = d
                             .as_ref()
                             .and_then(|o| o.dict_get(b"Gamma"))
-                            .and_then(|o| o.as_f64())
+                            .and_then(|o| doc.resolve_f64(o))
                             .unwrap_or(1.0);
                         Ok(ColorSpace::CalGray { wp, gamma })
                     }
@@ -224,9 +224,10 @@ impl ColorSpace {
                         } else {
                             None
                         };
-                        let wp = read_vec3(d.as_ref(), b"WhitePoint", [0.9505, 1.0, 1.0890]);
-                        let gamma = read_vec3(d.as_ref(), b"Gamma", [1.0, 1.0, 1.0]);
+                        let wp = read_vec3(doc, d.as_ref(), b"WhitePoint", [0.9505, 1.0, 1.0890]);
+                        let gamma = read_vec3(doc, d.as_ref(), b"Gamma", [1.0, 1.0, 1.0]);
                         let matrix = read_vec9(
+                            doc,
                             d.as_ref(),
                             b"Matrix",
                             [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
@@ -239,8 +240,8 @@ impl ColorSpace {
                         } else {
                             None
                         };
-                        let wp = read_vec3(d.as_ref(), b"WhitePoint", [0.9505, 1.0, 1.0890]);
-                        let range = read_vec4(d.as_ref(), b"Range", [-100.0, 100.0, -100.0, 100.0]);
+                        let wp = read_vec3(doc, d.as_ref(), b"WhitePoint", [0.9505, 1.0, 1.0890]);
+                        let range = read_vec4(doc, d.as_ref(), b"Range", [-100.0, 100.0, -100.0, 100.0]);
                         Ok(ColorSpace::Lab { wp, range })
                     }
                     b"ICCBased" => {
@@ -291,9 +292,9 @@ impl ColorSpace {
                             _ => Vec::new(),
                         };
                         Ok(ColorSpace::Indexed {
-                            base: Box::new(base),
+                            base: Arc::new(base),
                             hival,
-                            lookup,
+                            lookup: Arc::from(lookup),
                         })
                     }
                     b"Separation" => {
@@ -303,8 +304,8 @@ impl ColorSpace {
                         let alternate = Self::from_obj_depth(doc, &arr[2], resources, depth + 1, visiting)?;
                         let tint = PdfFunction::from_obj(doc, &arr[3])?;
                         Ok(ColorSpace::Separation {
-                            alternate: Box::new(alternate),
-                            tint,
+                            alternate: Arc::new(alternate),
+                            tint: Arc::new(tint),
                         })
                     }
                     b"DeviceN" => {
@@ -317,8 +318,8 @@ impl ColorSpace {
                         let tint = PdfFunction::from_obj(doc, &arr[3])?;
                         Ok(ColorSpace::DeviceN {
                             n,
-                            alternate: Box::new(alternate),
-                            tint,
+                            alternate: Arc::new(alternate),
+                            tint: Arc::new(tint),
                         })
                     }
                     _ => Ok(ColorSpace::DeviceRGB),
@@ -353,14 +354,28 @@ impl ColorSpace {
                 let s = linear_to_srgb(lin) as f32;
                 [s, s, s]
             }
-            ColorSpace::CalRGB { gamma, matrix, .. } => {
+            ColorSpace::CalRGB { wp, gamma, matrix } => {
                 let a = c.first().copied().unwrap_or(0.0).clamp(0.0, 1.0).powf(gamma[0]);
                 let b = c.get(1).copied().unwrap_or(0.0).clamp(0.0, 1.0).powf(gamma[1]);
                 let cc = c.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0).powf(gamma[2]);
                 let x = matrix[0] * a + matrix[3] * b + matrix[6] * cc;
                 let y = matrix[1] * a + matrix[4] * b + matrix[7] * cc;
                 let z = matrix[2] * a + matrix[5] * b + matrix[8] * cc;
-                xyz_to_srgb(x, y, z)
+                // Chromatic adaptation from `/WhitePoint` (`wp`) to D65 when `wp` differs (ISO 32000-1 §8.6.5.3)
+                let (x65, y65, z65) = if wp[0] > 1e-6
+                    && wp[1] > 1e-6
+                    && wp[2] > 1e-6
+                    && ((wp[0] - 0.95047).abs() > 0.01 || (wp[2] - 1.08883).abs() > 0.01)
+                {
+                    (
+                        x * (0.95047 / wp[0]),
+                        y * (1.00000 / wp[1]),
+                        z * (1.08883 / wp[2]),
+                    )
+                } else {
+                    (x, y, z)
+                };
+                xyz_to_srgb(x65, y65, z65)
             }
             ColorSpace::IccGray(prof) => {
                 let v = c.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
@@ -397,8 +412,16 @@ impl ColorSpace {
             }
             ColorSpace::Lab { wp, range } => {
                 let l_star = c.first().copied().unwrap_or(0.0).clamp(0.0, 100.0);
-                let a_star = c.get(1).copied().unwrap_or(0.0).clamp(range[0], range[1]);
-                let b_star = c.get(2).copied().unwrap_or(0.0).clamp(range[2], range[3]);
+                let a_star = crate::function::clamp_unordered(
+                    c.get(1).copied().unwrap_or(0.0),
+                    range[0],
+                    range[1],
+                );
+                let b_star = crate::function::clamp_unordered(
+                    c.get(2).copied().unwrap_or(0.0),
+                    range[2],
+                    range[3],
+                );
                 let m = (l_star + 16.0) / 116.0;
                 let l = m + a_star / 500.0;
                 let n = m - b_star / 200.0;
@@ -427,7 +450,7 @@ impl ColorSpace {
                 let idx = c.first().copied().unwrap_or(0.0).round().clamp(0.0, *hival as f64) as usize;
                 let nc = base.num_components().max(1);
                 let off = idx * nc;
-                let mut tmp = [0.0f64; 8];
+                let mut tmp = [0.0f64; 32];
                 match base.as_ref() {
                     ColorSpace::Lab { range, .. } => {
                         let b0 = lookup.get(off).copied().unwrap_or(0) as f64 / 255.0;
@@ -438,12 +461,12 @@ impl ColorSpace {
                         tmp[2] = range[2] + b2 * (range[3] - range[2]);
                     }
                     _ => {
-                        for i in 0..nc.min(8) {
+                        for i in 0..nc.min(32) {
                             tmp[i] = lookup.get(off + i).copied().unwrap_or(0) as f64 / 255.0;
                         }
                     }
                 }
-                base.to_rgb(&tmp[..nc.min(8)])
+                base.to_rgb(&tmp[..nc.min(32)])
             }
             ColorSpace::Separation { alternate, tint } => {
                 let x = c.first().copied().unwrap_or(1.0).clamp(0.0, 1.0);
@@ -784,37 +807,55 @@ fn xyz_to_srgb(x: f64, y: f64, z: f64) -> [f32; 3] {
     ]
 }
 
-fn read_vec3(dict: Option<&PdfObj>, key: &[u8], def: [f64; 3]) -> [f64; 3] {
-    let Some(arr) = dict.and_then(|d| d.dict_get(key)).and_then(|o| o.as_array()) else {
+fn read_vec3(doc: &Document, dict: Option<&PdfObj>, key: &[u8], def: [f64; 3]) -> [f64; 3] {
+    let Some(raw) = dict.and_then(|d| d.dict_get(key)) else {
+        return def;
+    };
+    let Ok(res) = doc.resolve(raw) else {
+        return def;
+    };
+    let Some(arr) = res.as_array() else {
         return def;
     };
     if arr.len() < 3 {
         return def;
     }
     [
-        arr[0].as_f64().unwrap_or(def[0]),
-        arr[1].as_f64().unwrap_or(def[1]),
-        arr[2].as_f64().unwrap_or(def[2]),
+        doc.resolve_f64(&arr[0]).unwrap_or(def[0]),
+        doc.resolve_f64(&arr[1]).unwrap_or(def[1]),
+        doc.resolve_f64(&arr[2]).unwrap_or(def[2]),
     ]
 }
 
-fn read_vec4(dict: Option<&PdfObj>, key: &[u8], def: [f64; 4]) -> [f64; 4] {
-    let Some(arr) = dict.and_then(|d| d.dict_get(key)).and_then(|o| o.as_array()) else {
+fn read_vec4(doc: &Document, dict: Option<&PdfObj>, key: &[u8], def: [f64; 4]) -> [f64; 4] {
+    let Some(raw) = dict.and_then(|d| d.dict_get(key)) else {
+        return def;
+    };
+    let Ok(res) = doc.resolve(raw) else {
+        return def;
+    };
+    let Some(arr) = res.as_array() else {
         return def;
     };
     if arr.len() < 4 {
         return def;
     }
     [
-        arr[0].as_f64().unwrap_or(def[0]),
-        arr[1].as_f64().unwrap_or(def[1]),
-        arr[2].as_f64().unwrap_or(def[2]),
-        arr[3].as_f64().unwrap_or(def[3]),
+        doc.resolve_f64(&arr[0]).unwrap_or(def[0]),
+        doc.resolve_f64(&arr[1]).unwrap_or(def[1]),
+        doc.resolve_f64(&arr[2]).unwrap_or(def[2]),
+        doc.resolve_f64(&arr[3]).unwrap_or(def[3]),
     ]
 }
 
-fn read_vec9(dict: Option<&PdfObj>, key: &[u8], def: [f64; 9]) -> [f64; 9] {
-    let Some(arr) = dict.and_then(|d| d.dict_get(key)).and_then(|o| o.as_array()) else {
+fn read_vec9(doc: &Document, dict: Option<&PdfObj>, key: &[u8], def: [f64; 9]) -> [f64; 9] {
+    let Some(raw) = dict.and_then(|d| d.dict_get(key)) else {
+        return def;
+    };
+    let Ok(res) = doc.resolve(raw) else {
+        return def;
+    };
+    let Some(arr) = res.as_array() else {
         return def;
     };
     if arr.len() < 9 {
@@ -822,7 +863,7 @@ fn read_vec9(dict: Option<&PdfObj>, key: &[u8], def: [f64; 9]) -> [f64; 9] {
     }
     let mut out = def;
     for i in 0..9 {
-        out[i] = arr[i].as_f64().unwrap_or(def[i]);
+        out[i] = doc.resolve_f64(&arr[i]).unwrap_or(def[i]);
     }
     out
 }
@@ -877,7 +918,7 @@ fn parse_icc_xyz_tag(b: &[u8], off: usize, len: usize) -> Option<[f64; 3]> {
 }
 
 fn parse_icc_trc_tag(b: &[u8], off: usize, len: usize) -> Option<[f64; 256]> {
-    if len < 12 || off + len > b.len() {
+    if len < 12 || off.checked_add(len).map_or(true, |end| end > b.len()) {
         return None;
     }
     let sig = b.get(off..off + 4)?;
@@ -1114,9 +1155,10 @@ fn parse_icc_profile_cached(data: &[u8], expected_n: usize) -> Option<ColorSpace
     }
     let parsed = parse_icc_profile(data, expected_n);
     if let Ok(mut g) = cache.lock() {
-        if g.len() < 64 {
-            g.insert(key, parsed.clone());
+        if g.len() >= 128 {
+            g.clear();
         }
+        g.insert(key, parsed.clone());
     }
     parsed
 }
@@ -1450,7 +1492,7 @@ fn parse_icc_a2b0_baked(
             let mut cur = start;
             let mut out = Vec::with_capacity(n_c);
             for _ in 0..n_c {
-                if cur + 12 > tag.len() {
+                if cur.checked_add(12).map_or(true, |e| e > tag.len()) {
                     return None;
                 }
                 let csig = tag.get(cur..cur + 4)?;
@@ -1471,7 +1513,8 @@ fn parse_icc_a2b0_baked(
                     return None;
                 };
                 out.push(parse_icc_trc_tag(tag, cur, clen)?);
-                cur = cur.checked_add((clen + 3) & !3)?;
+                let aligned = clen.checked_add(3)? & !3;
+                cur = cur.checked_add(aligned)?;
             }
             Some(out)
         };

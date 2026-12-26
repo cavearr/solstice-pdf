@@ -399,7 +399,61 @@ fn paint_type1(
     let w = surface.width;
     let bw = bbox[2] - bbox[0];
     let bh = bbox[3] - bbox[1];
-    let is_ps4 = matches!(func, ShadingFunc::Single(PdfFunction::PostScript { .. }));
+    let ps4_ops_len = match &func {
+        ShadingFunc::Single(PdfFunction::PostScript { ops, .. }) => ops.len(),
+        _ => 0,
+    };
+    let is_ps4 = ps4_ops_len > 0;
+    // Bounded-work fallback for gigantic uncompilable PostScript Type 4 functions (> 4096 ops):
+    // adaptively coarsen evaluation stride so total scalar ops stay <= ~100M (~0.2s) instead of hanging!
+    if ps4_ops_len > 4096 {
+        let total_work = (bw as u128)
+            .saturating_mul(bh as u128)
+            .saturating_mul(ps4_ops_len as u128);
+        let max_work: u128 = 80_000_000;
+        let stride = if total_work > max_work {
+            (((total_work + max_work - 1) / max_work) as f64)
+                .sqrt()
+                .ceil()
+                .clamp(2.0, 64.0) as usize
+        } else {
+            1
+        };
+        if stride > 1 {
+            let mut fout = [0.0f64; 32];
+            let mut py = bbox[1];
+            while py < bbox[3] {
+                let py_end = (py + stride).min(bbox[3]);
+                let fy = 0.5 * (py + py_end) as f64;
+                let mut px = bbox[0];
+                while px < bbox[2] {
+                    let px_end = (px + stride).min(bbox[2]);
+                    let fx = 0.5 * (px + px_end) as f64;
+                    let (dx, dy) = inv.transform(fx, fy);
+                    let rgb_opt = if dx >= xmin && dx <= xmax && dy >= ymin && dy <= ymax {
+                        let n = func.eval(&[dx, dy], &mut fout);
+                        Some(cs.to_rgb(&fout[..n]))
+                    } else {
+                        bg_rgb
+                    };
+                    if let Some(rgb) = rgb_opt {
+                        for sy in py..py_end {
+                            let srow = sy * w;
+                            for sx in px..px_end {
+                                let cov = pixel_cov(sx, sy, w, path_mask, clip);
+                                if cov > 0.0 {
+                                    surface.composite_pixel(srow + sx, rgb, cov, opacity, mode, smask);
+                                }
+                            }
+                        }
+                    }
+                    px = px_end;
+                }
+                py = py_end;
+            }
+            return Ok(());
+        }
+    }
     // Anti-aliased supersampling for procedural PostScript Type 1 shadings on small/medium regions
     // (eliminates Nyquist moiré in high-frequency trigonometric shadings inside cached Forms & witnesses!).
     let ss: usize = if is_ps4 {
@@ -1022,13 +1076,6 @@ impl<'a> MeshBits<'a> {
         }
         Some(v as u32)
     }
-
-    fn align_byte(&mut self) {
-        let r = self.bit_pos & 7;
-        if r != 0 {
-            self.bit_pos += 8 - r;
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -1051,33 +1098,113 @@ fn read_mesh_coord(br: &mut MeshBits<'_>, bpc: usize, xmin: f64, xmax: f64, ymin
     Some((x, y))
 }
 
+const MAX_MESH_VERTS: usize = 12_000_000;
+const MAX_TYPE4_TRIANGLES: usize = 2_000_000;
+const MAX_TYPE67_PATCHES: usize = 200_000;
+const MESH_FUNC_LUT_LEN: usize = 1024;
+
+/// Precompute a 1024-entry sRGB LUT over `[cmin, cmax]` for parametric mesh shadings with `/Function`
+/// (ISO 32000-1 §8.7.4.5.5: interpolate scalar `t` per pixel, THEN evaluate `/Function(t)`!).
+fn build_mesh_func_lut(
+    func: &ShadingFunc,
+    cs: &ColorSpace,
+    decode: &[f64],
+) -> Vec<[f32; 3]> {
+    let cmin = decode.get(4).copied().unwrap_or(0.0);
+    let cmax = decode.get(5).copied().unwrap_or(1.0);
+    let span = cmax - cmin;
+    let mut lut = Vec::with_capacity(MESH_FUNC_LUT_LEN);
+    let mut out = [0.0f64; 32];
+    for i in 0..MESH_FUNC_LUT_LEN {
+        let u = i as f64 / (MESH_FUNC_LUT_LEN - 1) as f64;
+        let t = cmin + u * span;
+        let m = func.eval(&[t], &mut out);
+        lut.push(cs.to_rgb(&out[..m]));
+    }
+    lut
+}
+
+#[inline(always)]
+fn sample_mesh_lut(lut: &[[f32; 3]], u: f32) -> [f32; 3] {
+    let f = u.clamp(0.0, 1.0) * (MESH_FUNC_LUT_LEN - 1) as f32;
+    let idx = (f as usize).min(MESH_FUNC_LUT_LEN - 1);
+    let next = (idx + 1).min(MESH_FUNC_LUT_LEN - 1);
+    let frac = f - idx as f32;
+    let c0 = lut[idx];
+    let c1 = lut[next];
+    [
+        c0[0] + (c1[0] - c0[0]) * frac,
+        c0[1] + (c1[1] - c0[1]) * frac,
+        c0[2] + (c1[2] - c0[2]) * frac,
+    ]
+}
+
 fn read_mesh_color(
     br: &mut MeshBits<'_>,
     bpcomp: usize,
     ncomp: usize,
     decode: &[f64],
     cs: &ColorSpace,
-    func: Option<&ShadingFunc>,
+    has_func: bool,
 ) -> Option<[f32; 3]> {
     let denom = if bpcomp >= 32 {
         u32::MAX as f64
     } else {
         ((1u64 << bpcomp) - 1) as f64
     };
+    if has_func {
+        // Store normalized parameter `u in [0, 1]` in `rgb[0]` so per-pixel barycentric
+        // interpolation evaluates `/Function(t)` accurately via the 1024-entry LUT!
+        let raw = br.read_bits(bpcomp)? as f64;
+        let u = (raw / denom).clamp(0.0, 1.0) as f32;
+        return Some([u, 0.0, 0.0]);
+    }
     let mut vals = [0.0f64; 32];
-    let cnt = ncomp.min(8);
+    let cnt = ncomp.min(32);
     for i in 0..cnt {
         let raw = br.read_bits(bpcomp)? as f64;
         let cmin = decode.get(4 + i * 2).copied().unwrap_or(0.0);
         let cmax = decode.get(4 + i * 2 + 1).copied().unwrap_or(1.0);
         vals[i] = cmin + (raw / denom) * (cmax - cmin);
     }
-    if let Some(f) = func {
-        let mut out = [0.0f64; 32];
-        let m = f.eval(&vals[..cnt], &mut out);
-        Some(cs.to_rgb(&out[..m]))
+    Some(cs.to_rgb(&vals[..cnt]))
+}
+
+/// Compute exact horizontal scanline interval `[x_min, x_max]` where `y = fy` intersects triangle `(p0, p1, p2)`.
+#[inline(always)]
+fn tri_scanline_x_range(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    fy: f64,
+) -> Option<(f64, f64)> {
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    let edges = [(x0, y0, x1, y1), (x1, y1, x2, y2), (x2, y2, x0, y0)];
+    for &(ax, ay, bx, by) in &edges {
+        if (ay <= fy && by >= fy) || (by <= fy && ay >= fy) {
+            let dy = by - ay;
+            if dy.abs() < 1e-12 {
+                lo = lo.min(ax).min(bx);
+                hi = hi.max(ax).max(bx);
+            } else {
+                let x = ax + (fy - ay) * (bx - ax) / dy;
+                if x < lo {
+                    lo = x;
+                }
+                if x > hi {
+                    hi = x;
+                }
+            }
+        }
+    }
+    if lo <= hi {
+        Some((lo, hi))
     } else {
-        Some(cs.to_rgb(&vals[..cnt]))
+        None
     }
 }
 
@@ -1086,6 +1213,7 @@ fn rasterize_gouraud_triangle(
     v0: MeshVertex,
     v1: MeshVertex,
     v2: MeshVertex,
+    func_lut: Option<&[[f32; 3]]>,
     bbox: [usize; 4],
     surface: &mut Surface,
     path_mask: Option<&CoverageMask>,
@@ -1103,11 +1231,11 @@ fn rasterize_gouraud_triangle(
     let min_y = v0.y.min(v1.y).min(v2.y);
     let max_y = v0.y.max(v1.y).max(v2.y);
 
-    let x0 = (min_x.floor().max(0.0) as usize).max(bbox[0]).min(bbox[2]);
-    let x1 = (max_x.ceil().max(0.0) as usize).min(bbox[2]);
+    let bx0 = (min_x.floor().max(0.0) as usize).max(bbox[0]).min(bbox[2]);
+    let bx1 = (max_x.ceil().max(0.0) as usize).min(bbox[2]);
     let y0 = (min_y.floor().max(0.0) as usize).max(bbox[1]).min(bbox[3]);
     let y1 = (max_y.ceil().max(0.0) as usize).min(bbox[3]);
-    if x0 >= x1 || y0 >= y1 {
+    if bx0 >= bx1 || y0 >= y1 {
         return;
     }
 
@@ -1116,6 +1244,16 @@ fn rasterize_gouraud_triangle(
 
     for py in y0..y1 {
         let fy = py as f64 + 0.5;
+        let Some((sx_lo, sx_hi)) =
+            tri_scanline_x_range(v0.x, v0.y, v1.x, v1.y, v2.x, v2.y, fy)
+        else {
+            continue;
+        };
+        let x0 = ((sx_lo - 1.0).floor().max(0.0) as usize).max(bx0).min(bx1);
+        let x1 = ((sx_hi + 1.0).ceil().max(0.0) as usize).min(bx1);
+        if x0 >= x1 {
+            continue;
+        }
         let srow = py * w;
         for px in x0..x1 {
             let fx = px as f64 + 0.5;
@@ -1130,11 +1268,16 @@ fn rasterize_gouraud_triangle(
                 let f0 = w0.clamp(0.0, 1.0) as f32;
                 let f1 = w1.clamp(0.0, 1.0) as f32;
                 let f2 = w2.clamp(0.0, 1.0) as f32;
-                let rgb = [
-                    (f0 * v0.rgb[0] + f1 * v1.rgb[0] + f2 * v2.rgb[0]).clamp(0.0, 1.0),
-                    (f0 * v0.rgb[1] + f1 * v1.rgb[1] + f2 * v2.rgb[1]).clamp(0.0, 1.0),
-                    (f0 * v0.rgb[2] + f1 * v1.rgb[2] + f2 * v2.rgb[2]).clamp(0.0, 1.0),
-                ];
+                let rgb = if let Some(lut) = func_lut {
+                    let u = f0 * v0.rgb[0] + f1 * v1.rgb[0] + f2 * v2.rgb[0];
+                    sample_mesh_lut(lut, u)
+                } else {
+                    [
+                        (f0 * v0.rgb[0] + f1 * v1.rgb[0] + f2 * v2.rgb[0]).clamp(0.0, 1.0),
+                        (f0 * v0.rgb[1] + f1 * v1.rgb[1] + f2 * v2.rgb[1]).clamp(0.0, 1.0),
+                        (f0 * v0.rgb[2] + f1 * v1.rgb[2] + f2 * v2.rgb[2]).clamp(0.0, 1.0),
+                    ]
+                };
                 surface.composite_pixel(srow + px, rgb, cov, opacity, mode, smask);
             }
         }
@@ -1177,6 +1320,7 @@ fn paint_type4(
     let func = sh
         .dict_get(b"Function")
         .and_then(|o| ShadingFunc::from_obj(doc, o).ok());
+    let func_lut = func.as_ref().map(|f| build_mesh_func_lut(f, cs, &decode));
     let ncomp = if func.is_some() { 1 } else { cs.num_components().max(1) };
 
     let raw = doc.decode_stream(st, 256 * 1024 * 1024)?;
@@ -1186,44 +1330,87 @@ fn paint_type4(
     let mut vb: Option<MeshVertex> = None;
     let mut vc: Option<MeshVertex> = None;
 
+    let has_func = func_lut.is_some();
     let read_v = |br: &mut MeshBits<'_>| -> Option<MeshVertex> {
         let (x, y) = read_mesh_coord(br, bpc, decode[0], decode[1], decode[2], decode[3])?;
-        let rgb = read_mesh_color(br, bpcomp, ncomp, &decode, cs, func.as_ref())?;
+        let rgb = read_mesh_color(br, bpcomp, ncomp, &decode, cs, has_func)?;
         let (dx, dy) = ctm.transform(x, y);
         Some(MeshVertex { x: dx, y: dy, rgb })
     };
 
+    // ISO 32000-1 §8.7.4.5.5: Type 4 vertex stream is bit-packed continuously without byte padding
+    // between vertices (padding occurs only at the end of the entire stream).
+    let mut tri_count = 0usize;
     while let Some(flag) = br.read_bits(bpf) {
+        if tri_count >= MAX_TYPE4_TRIANGLES {
+            break;
+        }
         let Some(v) = read_v(&mut br) else { break };
-        br.align_byte();
         match flag {
             0 => {
                 let Some(f1) = br.read_bits(bpf) else { break };
                 let _ = f1;
                 let Some(v1) = read_v(&mut br) else { break };
-                br.align_byte();
                 let Some(f2) = br.read_bits(bpf) else { break };
                 let _ = f2;
                 let Some(v2) = read_v(&mut br) else { break };
-                br.align_byte();
-                rasterize_gouraud_triangle(v, v1, v2, bbox, surface, path_mask, clip, opacity, mode, smask);
+                rasterize_gouraud_triangle(
+                    v,
+                    v1,
+                    v2,
+                    func_lut.as_deref(),
+                    bbox,
+                    surface,
+                    path_mask,
+                    clip,
+                    opacity,
+                    mode,
+                    smask,
+                );
                 va = Some(v);
                 vb = Some(v1);
                 vc = Some(v2);
+                tri_count += 1;
             }
             1 => {
                 if let (Some(b), Some(c)) = (vb, vc) {
-                    rasterize_gouraud_triangle(b, c, v, bbox, surface, path_mask, clip, opacity, mode, smask);
+                    rasterize_gouraud_triangle(
+                        b,
+                        c,
+                        v,
+                        func_lut.as_deref(),
+                        bbox,
+                        surface,
+                        path_mask,
+                        clip,
+                        opacity,
+                        mode,
+                        smask,
+                    );
                     va = Some(b);
                     vb = Some(c);
                     vc = Some(v);
+                    tri_count += 1;
                 }
             }
             2 => {
                 if let (Some(a), Some(c)) = (va, vc) {
-                    rasterize_gouraud_triangle(a, c, v, bbox, surface, path_mask, clip, opacity, mode, smask);
+                    rasterize_gouraud_triangle(
+                        a,
+                        c,
+                        v,
+                        func_lut.as_deref(),
+                        bbox,
+                        surface,
+                        path_mask,
+                        clip,
+                        opacity,
+                        mode,
+                        smask,
+                    );
                     vb = Some(c);
                     vc = Some(v);
+                    tri_count += 1;
                 }
             }
             _ => break,
@@ -1271,11 +1458,12 @@ fn paint_type5(
     let func = sh
         .dict_get(b"Function")
         .and_then(|o| ShadingFunc::from_obj(doc, o).ok());
+    let func_lut = func.as_ref().map(|f| build_mesh_func_lut(f, cs, &decode));
     let ncomp = if func.is_some() { 1 } else { cs.num_components().max(1) };
 
     let raw = doc.decode_stream(st, 256 * 1024 * 1024)?;
 
-    // Fast path for byte-aligned Type 5 lattice meshes (like `malla` 3000×3000 = 36M triangles!):
+    // Fast path for byte-aligned Type 5 lattice meshes (like `malla` 3000×3000 = 18M triangles!):
     // Decode vertices directly into compact `f32` grid, then rasterize in parallel across horizontal bands
     // preserving 100% exact painter's order!
     let is_fast_rgb = func.is_none()
@@ -1290,8 +1478,11 @@ fn paint_type5(
     if is_fast_rgb {
         let coord_bytes = bpc / 8;
         let v_stride = coord_bytes * 2 + 3;
-        let row_bytes = vpr * v_stride;
-        nrows = raw.len() / row_bytes;
+        let row_bytes = vpr.saturating_mul(v_stride);
+        if row_bytes == 0 {
+            return Ok(());
+        }
+        nrows = (raw.len() / row_bytes).min(MAX_MESH_VERTS / vpr);
         if nrows < 2 {
             return Ok(());
         }
@@ -1337,9 +1528,13 @@ fn paint_type5(
             p += v_stride;
         }
     } else {
+        // ISO 32000-1 §8.7.4.5.6: Type 5 vertices are bit-packed continuously without inter-vertex padding.
+        // Strictly cap total vertices at `MAX_MESH_VERTS` to stop multi-GB 1-bit mesh bombs!
+        let has_func = func_lut.is_some();
         let mut br = MeshBits::new(&raw);
         let mut nr = 0usize;
-        loop {
+        let max_rows = MAX_MESH_VERTS / vpr;
+        while nr < max_rows {
             let start_len = verts.len();
             for _ in 0..vpr {
                 let Some((x, y)) =
@@ -1347,11 +1542,10 @@ fn paint_type5(
                 else {
                     break;
                 };
-                let Some(rgb) = read_mesh_color(&mut br, bpcomp, ncomp, &decode, cs, func.as_ref())
+                let Some(rgb) = read_mesh_color(&mut br, bpcomp, ncomp, &decode, cs, has_func)
                 else {
                     break;
                 };
-                br.align_byte();
                 let (dx, dy) = ctm.transform(x, y);
                 verts.push([dx as f32, dy as f32, rgb[0], rgb[1], rgb[2]]);
             }
@@ -1393,6 +1587,7 @@ fn paint_type5(
     let mut mesh_buf = vec![[0.0f32; 4]; bw * bh];
     let verts_ref = &verts;
     let rbounds_ref = &row_y_bounds;
+    let func_lut_ref = func_lut.as_deref();
 
     crate::pool::parallel_chunks_mut(&mut mesh_buf, rows_per * bw, |tid, chunk| {
         let band_y0 = by0 + tid * rows_per;
@@ -1427,8 +1622,8 @@ fn paint_type5(
                         if q_xmax < bx0_f || q_xmin >= bx1_f {
                             continue;
                         }
-                        raster_tri_band(a, b, c, bx0, bw, band_y0, band_y1, chunk);
-                        raster_tri_band(b, d, c, bx0, bw, band_y0, band_y1, chunk);
+                        raster_tri_band(a, b, c, func_lut_ref, bx0, bw, band_y0, band_y1, chunk);
+                        raster_tri_band(b, d, c, func_lut_ref, bx0, bw, band_y0, band_y1, chunk);
                     }
                 }
         }
@@ -1462,6 +1657,7 @@ fn raster_tri_band(
     v0: [f32; 5],
     v1: [f32; 5],
     v2: [f32; 5],
+    func_lut: Option<&[[f32; 3]]>,
     bx0: usize,
     bw: usize,
     band_y0: usize,
@@ -1478,31 +1674,46 @@ fn raster_tri_band(
     let max_y = v0[1].max(v1[1]).max(v2[1]);
 
     // Pixel centers are at `px + 0.5, py + 0.5`: only integers with `px + 0.5 in [min_x, max_x]` can be hit!
-    let x0 = ((min_x - 0.5).ceil().max(bx0 as f32) as usize).min(bx0 + bw);
-    let x1 = ((max_x - 0.5).floor() + 1.0).max(0.0) as usize;
-    let x1 = x1.min(bx0 + bw);
+    let tri_x0 = ((min_x - 0.5).ceil().max(bx0 as f32) as usize).min(bx0 + bw);
+    let tri_x1 = (((max_x - 0.5).floor() + 1.0).max(0.0) as usize).min(bx0 + bw);
     let y0 = ((min_y - 0.5).ceil().max(band_y0 as f32) as usize).min(band_y1);
-    let y1 = ((max_y - 0.5).floor() + 1.0).max(0.0) as usize;
-    let y1 = y1.min(band_y1);
-    if x0 >= x1 || y0 >= y1 {
+    let y1 = (((max_y - 0.5).floor() + 1.0).max(0.0) as usize).min(band_y1);
+    if tri_x0 >= tri_x1 || y0 >= y1 {
         return;
     }
 
     let inv_area = 1.0 / area;
-    let e0_dx = v1[1] - v2[1];
-    let e0_dy = v2[0] - v1[0];
-    let e1_dx = v2[1] - v0[1];
-    let e1_dy = v0[0] - v2[0];
+    let dw0 = (v1[1] - v2[1]) * inv_area;
+    let dw1 = (v2[1] - v0[1]) * inv_area;
+    let use_scanline_clip = (tri_x1 - tri_x0) > 8 && (y1 - y0) > 4;
 
     for py in y0..y1 {
         let fy = py as f32 + 0.5;
+        let (x0, x1) = if use_scanline_clip {
+            let Some((sx_lo, sx_hi)) = tri_scanline_x_range(
+                v0[0] as f64,
+                v0[1] as f64,
+                v1[0] as f64,
+                v1[1] as f64,
+                v2[0] as f64,
+                v2[1] as f64,
+                fy as f64,
+            ) else {
+                continue;
+            };
+            let lx0 = ((sx_lo - 1.0).floor().max(0.0) as usize).max(tri_x0).min(tri_x1);
+            let lx1 = ((sx_hi + 1.0).ceil().max(0.0) as usize).min(tri_x1);
+            if lx0 >= lx1 {
+                continue;
+            }
+            (lx0, lx1)
+        } else {
+            (tri_x0, tri_x1)
+        };
         let row = (py - band_y0) * bw;
         let fx0 = x0 as f32 + 0.5;
         let mut w0 = ((v1[0] - fx0) * (v2[1] - fy) - (v2[0] - fx0) * (v1[1] - fy)) * inv_area;
         let mut w1 = ((v2[0] - fx0) * (v0[1] - fy) - (v0[0] - fx0) * (v2[1] - fy)) * inv_area;
-        let dw0 = e0_dx * inv_area;
-        let dw1 = e1_dx * inv_area;
-        let _ = (e0_dy, e1_dy);
 
         for px in x0..x1 {
             let w2 = 1.0 - w0 - w1;
@@ -1510,12 +1721,17 @@ fn raster_tri_band(
                 let f0 = w0.clamp(0.0, 1.0);
                 let f1 = w1.clamp(0.0, 1.0);
                 let f2 = w2.clamp(0.0, 1.0);
-                band[row + (px - bx0)] = [
-                    (f0 * v0[2] + f1 * v1[2] + f2 * v2[2]).clamp(0.0, 1.0),
-                    (f0 * v0[3] + f1 * v1[3] + f2 * v2[3]).clamp(0.0, 1.0),
-                    (f0 * v0[4] + f1 * v1[4] + f2 * v2[4]).clamp(0.0, 1.0),
-                    1.0,
-                ];
+                let rgb = if let Some(lut) = func_lut {
+                    let u = f0 * v0[2] + f1 * v1[2] + f2 * v2[2];
+                    sample_mesh_lut(lut, u)
+                } else {
+                    [
+                        (f0 * v0[2] + f1 * v1[2] + f2 * v2[2]).clamp(0.0, 1.0),
+                        (f0 * v0[3] + f1 * v1[3] + f2 * v2[3]).clamp(0.0, 1.0),
+                        (f0 * v0[4] + f1 * v1[4] + f2 * v2[4]).clamp(0.0, 1.0),
+                    ]
+                };
+                band[row + (px - bx0)] = [rgb[0], rgb[1], rgb[2], 1.0];
             }
             w0 += dw0;
             w1 += dw1;
@@ -1560,6 +1776,8 @@ fn paint_type6_or_7(
     let func = sh
         .dict_get(b"Function")
         .and_then(|o| ShadingFunc::from_obj(doc, o).ok());
+    let func_lut = func.as_ref().map(|f| build_mesh_func_lut(f, cs, &decode));
+    let has_func = func_lut.is_some();
     let ncomp = if func.is_some() { 1 } else { cs.num_components().max(1) };
 
     let raw = doc.decode_stream(st, 256 * 1024 * 1024)?;
@@ -1569,8 +1787,14 @@ fn paint_type6_or_7(
     let mut prev_grid = [[(0.0f64, 0.0f64); 4]; 4];
     let mut prev_colors = [[0.0f32; 3]; 4];
     let mut has_prev = false;
+    let mut patch_count = 0usize;
 
+    // ISO 32000-1 §8.7.4.5.7/8: Type 6/7 patches are bit-packed continuously without inter-patch padding.
     while let Some(flag) = br.read_bits(bpf) {
+        if patch_count >= MAX_TYPE67_PATCHES {
+            break;
+        }
+        patch_count += 1;
         let mut p = [[(0.0f64, 0.0f64); 4]; 4];
         let mut c = [[0.0f32; 3]; 4];
 
@@ -1598,7 +1822,7 @@ fn paint_type6_or_7(
         }
         let mut cols = Vec::with_capacity(ncolors);
         for _ in 0..ncolors {
-            if let Some(rgb) = read_mesh_color(&mut br, bpcomp, ncomp, &decode, cs, func.as_ref()) {
+            if let Some(rgb) = read_mesh_color(&mut br, bpcomp, ncomp, &decode, cs, has_func) {
                 cols.push(rgb);
             } else {
                 ok = false;
@@ -1608,7 +1832,6 @@ fn paint_type6_or_7(
         if !ok {
             break;
         }
-        br.align_byte();
 
         if flag == 0 {
             // Map boundary points in PDF Type 6/7 order onto 4×4 tensor grid
@@ -1733,6 +1956,7 @@ fn paint_type6_or_7(
                     grid[iu][iv],
                     grid[iu + 1][iv],
                     grid[iu][iv + 1],
+                    func_lut.as_deref(),
                     bbox,
                     surface,
                     path_mask,
@@ -1745,6 +1969,7 @@ fn paint_type6_or_7(
                     grid[iu + 1][iv],
                     grid[iu + 1][iv + 1],
                     grid[iu][iv + 1],
+                    func_lut.as_deref(),
                     bbox,
                     surface,
                     path_mask,

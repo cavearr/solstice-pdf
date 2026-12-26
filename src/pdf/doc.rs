@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::error::{PdfError, Result};
@@ -15,6 +16,51 @@ use crate::pdf::xref::{XRefEntry, XRefTable};
 
 const MAX_RESOLVE_DEPTH: usize = 64;
 const MAX_PAGE_TREE_STEPS: usize = 2_500_000;
+const MAX_OBJSTM_CACHE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_OBJ_CACHE_BYTES: usize = 128 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PRELOAD_OBJSTM_BYTES: usize = 128 * 1024 * 1024;
+
+fn estimate_obj_bytes(obj: &PdfObj, depth: usize) -> usize {
+    if depth >= 12 {
+        return 32;
+    }
+    match obj {
+        PdfObj::Null | PdfObj::Bool(_) | PdfObj::Int(_) | PdfObj::Real(_) | PdfObj::Ref(_, _) => 24,
+        PdfObj::Name(v) | PdfObj::Str(v) => 32 + v.len(),
+        PdfObj::Array(arr) => {
+            let mut sum = 32usize;
+            for item in arr.iter().take(1024) {
+                sum = sum.saturating_add(estimate_obj_bytes(item, depth + 1));
+            }
+            if arr.len() > 1024 {
+                sum = sum.saturating_add((arr.len() - 1024).saturating_mul(32));
+            }
+            sum
+        }
+        PdfObj::Dict(entries) => {
+            let mut sum = 32usize;
+            for (k, v) in entries.iter().take(1024) {
+                sum = sum
+                    .saturating_add(32 + k.len())
+                    .saturating_add(estimate_obj_bytes(v, depth + 1));
+            }
+            if entries.len() > 1024 {
+                sum = sum.saturating_add((entries.len() - 1024).saturating_mul(64));
+            }
+            sum
+        }
+        PdfObj::Stream(st) => {
+            let mut sum = 64usize;
+            for (k, v) in st.dict.iter().take(256) {
+                sum = sum
+                    .saturating_add(32 + k.len())
+                    .saturating_add(estimate_obj_bytes(v, depth + 1));
+            }
+            sum
+        }
+    }
+}
 
 struct ObjStmCache {
     /// Decoded byte buffer of the object stream.
@@ -34,6 +80,24 @@ pub struct PageInfo {
     pub resources: PdfObj,
 }
 
+/// Zero-copy borrowed-or-shared resolved PDF object (0 heap allocations for inline dicts/arrays
+/// and O(1) `Arc::clone` for indirect references!).
+pub enum ResolvedObj<'a> {
+    Borrowed(&'a PdfObj),
+    Shared(Arc<PdfObj>),
+}
+
+impl std::ops::Deref for ResolvedObj<'_> {
+    type Target = PdfObj;
+    #[inline(always)]
+    fn deref(&self) -> &PdfObj {
+        match self {
+            ResolvedObj::Borrowed(r) => r,
+            ResolvedObj::Shared(a) => a,
+        }
+    }
+}
+
 pub struct Document {
     pub backing: FileBacking,
     pub xref: XRefTable,
@@ -46,7 +110,16 @@ pub struct Document {
     pub ocg_default_on: bool,
     pub ocg_on: HashSet<u32>,
     objstm_cache: RwLock<HashMap<u32, Arc<ObjStmCache>>>,
+    objstm_cache_bytes: AtomicUsize,
     obj_cache: RwLock<HashMap<u32, Arc<PdfObj>>>,
+    obj_cache_bytes: AtomicUsize,
+    /// Negative cache of object numbers that failed parsing/limits (prevents O(N) re-parse DoS).
+    failed_objs: RwLock<HashSet<u32>>,
+    /// Cached OCG/OCMD visibility evaluations by object number (prevents O(N × M) OCMD loops).
+    oc_visible_cache: RwLock<HashMap<u32, bool>>,
+    /// Cached parsed `PdfFunction`s by indirect object number (`Arc`-backed O(1) clone).
+    fn_cache: RwLock<HashMap<u32, crate::function::PdfFunction>>,
+    fn_cache_bytes: AtomicUsize,
 }
 
 impl Document {
@@ -74,7 +147,13 @@ impl Document {
             ocg_default_on: true,
             ocg_on: HashSet::new(),
             objstm_cache: RwLock::new(HashMap::new()),
+            objstm_cache_bytes: AtomicUsize::new(0),
             obj_cache: RwLock::new(HashMap::new()),
+            obj_cache_bytes: AtomicUsize::new(0),
+            failed_objs: RwLock::new(HashSet::new()),
+            oc_visible_cache: RwLock::new(HashMap::new()),
+            fn_cache: RwLock::new(HashMap::new()),
+            fn_cache_bytes: AtomicUsize::new(0),
         };
 
         // Initialize security handler if /Encrypt is present
@@ -95,10 +174,12 @@ impl Document {
                     }
                     None => Vec::new(),
                 };
+                let enc_dict = doc.resolve_encrypt_dict(&enc_dict);
                 let sec = SecurityHandler::from_encrypt_dict(&enc_dict, &file_id_0, enc_obj_num)?;
                 doc.security = Some(sec);
                 // Clear any objects cached before decryption was initialized
                 doc.obj_cache.write().unwrap().clear();
+                doc.obj_cache_bytes.store(0, Ordering::Relaxed);
             }
         }
 
@@ -219,19 +300,74 @@ impl Document {
     /// Evaluate whether an OCG or OCMD dictionary (or indirect reference to one) is visible.
     pub fn is_oc_visible(&self, obj: &PdfObj) -> bool {
         if let Some((n, _)) = obj.as_ref() {
+            if let Some(&cached) = self.oc_visible_cache.read().unwrap().get(&n) {
+                return cached;
+            }
             let Ok(resolved) = self.get_object(n) else {
                 return true;
             };
             let typ = resolved.dict_get(b"Type").and_then(|o| o.as_name());
-            if typ == Some(b"OCMD") {
-                return self.eval_ocmd(&resolved);
+            let vis = if typ == Some(b"OCMD") {
+                self.eval_ocmd(&resolved)
+            } else {
+                self.is_ocg_visible(n)
+            };
+            let mut cache = self.oc_visible_cache.write().unwrap();
+            if cache.len() < 65_536 {
+                cache.insert(n, vis);
             }
-            return self.is_ocg_visible(n);
+            return vis;
         }
         if obj.dict_get(b"Type").and_then(|o| o.as_name()) == Some(b"OCMD") {
             return self.eval_ocmd(obj);
         }
         true
+    }
+
+    #[inline]
+    pub fn get_cached_function(&self, obj_num: u32) -> Option<crate::function::PdfFunction> {
+        self.fn_cache.read().unwrap().get(&obj_num).cloned()
+    }
+
+    pub fn put_cached_function(&self, obj_num: u32, func: crate::function::PdfFunction, bytes: usize) {
+        const MAX_FN_CACHE_BYTES: usize = 96 * 1024 * 1024;
+        if bytes > MAX_FN_CACHE_BYTES {
+            return;
+        }
+        let mut cache = self.fn_cache.write().unwrap();
+        let cur = self.fn_cache_bytes.load(Ordering::Relaxed);
+        if cache.len() >= 1024 || cur.saturating_add(bytes) > MAX_FN_CACHE_BYTES {
+            cache.clear();
+            self.fn_cache_bytes.store(0, Ordering::Relaxed);
+        }
+        if cache.insert(obj_num, func).is_none() {
+            self.fn_cache_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// Zero-copy indirect resolution: borrows inline objects directly (0 bytes copied!) and
+    /// returns `Arc<PdfObj>` for indirect references (O(1), 0 deep clones of huge `/Resources` dicts!).
+    pub fn resolve_arc<'a>(&self, obj: &'a PdfObj) -> Result<ResolvedObj<'a>> {
+        if !matches!(obj, PdfObj::Ref(_, _)) {
+            return Ok(ResolvedObj::Borrowed(obj));
+        }
+        let mut cur_arc: Option<Arc<PdfObj>> = None;
+        let mut seen = HashSet::new();
+        for _ in 0..=MAX_RESOLVE_DEPTH {
+            let cur_ref: &PdfObj = match &cur_arc {
+                Some(a) => a,
+                None => obj,
+            };
+            if let PdfObj::Ref(n, _) = *cur_ref {
+                if !seen.insert(n) {
+                    return Err(PdfError::Syntax("circular indirect reference".into()));
+                }
+                cur_arc = Some(self.get_object_inner(n, &mut seen)?);
+            } else {
+                return Ok(ResolvedObj::Shared(cur_arc.unwrap()));
+            }
+        }
+        Err(PdfError::Limit("indirect reference depth exceeded".into()))
     }
 
     fn eval_ocmd(&self, dict: &PdfObj) -> bool {
@@ -317,33 +453,39 @@ impl Document {
         if let Some(cached) = self.obj_cache.read().unwrap().get(&obj_num) {
             return Ok(Arc::clone(cached));
         }
+        if self.failed_objs.read().unwrap().contains(&obj_num) {
+            return Err(PdfError::Syntax("cached invalid object".into()));
+        }
 
         let entry = self.xref.get(obj_num);
-        let obj = match entry {
-            XRefEntry::Free => PdfObj::Null,
+        let parsed_res: Result<PdfObj> = match entry {
+            XRefEntry::Free => Ok(PdfObj::Null),
             XRefEntry::InUse { offset, gen_num: _ } => {
                 let off = offset as usize;
                 let data = self.backing.as_slice();
                 if off >= data.len() {
-                    return Err(PdfError::Syntax("object offset out of bounds".into()));
+                    Err(PdfError::Syntax("object offset out of bounds".into()))
+                } else {
+                    let mut lex = Lexer::new(data, off);
+                    lex.parse_indirect_obj(|rn, _rg| {
+                        if rn == obj_num || seen.contains(&rn) || seen.len() >= MAX_RESOLVE_DEPTH {
+                            return None;
+                        }
+                        let mut sub_seen = seen.clone();
+                        sub_seen.insert(obj_num);
+                        self.get_object_inner(rn, &mut sub_seen)
+                            .ok()
+                            .and_then(|obj| obj.as_i64())
+                    })
+                    .map(|(parsed_num, parsed_gen, mut o)| {
+                        if let Some(sec) = &self.security {
+                            sec.decrypt_obj(&mut o, parsed_num, parsed_gen);
+                        }
+                        o
+                    })
                 }
-                let mut lex = Lexer::new(data, off);
-                let (parsed_num, parsed_gen, mut o) = lex.parse_indirect_obj(|rn, _rg| {
-                    if rn == obj_num || seen.contains(&rn) || seen.len() >= MAX_RESOLVE_DEPTH {
-                        return None;
-                    }
-                    let mut sub_seen = seen.clone();
-                    sub_seen.insert(obj_num);
-                    self.get_object_inner(rn, &mut sub_seen)
-                        .ok()
-                        .and_then(|obj| obj.as_i64())
-                })?;
-                if let Some(sec) = &self.security {
-                    sec.decrypt_obj(&mut o, parsed_num, parsed_gen);
-                }
-                o
             }
-            XRefEntry::Compressed { objstm, index } => {
+            XRefEntry::Compressed { objstm, index } => (|| -> Result<PdfObj> {
                 let stm = self.load_objstm(objstm, seen)?;
                 let idx = index as usize;
                 let off_in_stm = if idx < stm.offsets.len() && stm.offsets[idx].0 == obj_num {
@@ -359,18 +501,33 @@ impl Document {
                     return Err(PdfError::Syntax("ObjStm object offset out of bounds".into()));
                 }
                 let mut lex = Lexer::new(&stm.data, off_in_stm);
-                lex.parse_obj()?
+                lex.parse_obj()
+            })(),
+        };
+        let obj = match parsed_res {
+            Ok(o) => o,
+            Err(e) => {
+                let mut failed = self.failed_objs.write().unwrap();
+                if failed.len() < 65_536 {
+                    failed.insert(obj_num);
+                }
+                return Err(e);
             }
         };
 
         let arc = Arc::new(obj);
-        // Keep object cache bounded for huge documents with millions of objects
-        {
+        // Keep object cache bounded by BOTH entry count and estimated heap bytes!
+        let est_bytes = estimate_obj_bytes(&arc, 0);
+        if est_bytes <= MAX_OBJ_CACHE_BYTES / 4 {
             let mut cache = self.obj_cache.write().unwrap();
-            if cache.len() > 65536 {
+            let cur_bytes = self.obj_cache_bytes.load(Ordering::Relaxed);
+            if cache.len() > 65536 || cur_bytes.saturating_add(est_bytes) > MAX_OBJ_CACHE_BYTES {
                 cache.clear();
+                self.obj_cache_bytes.store(0, Ordering::Relaxed);
             }
-            cache.insert(obj_num, Arc::clone(&arc));
+            if cache.insert(obj_num, Arc::clone(&arc)).is_none() {
+                self.obj_cache_bytes.fetch_add(est_bytes, Ordering::Relaxed);
+            }
         }
         Ok(arc)
     }
@@ -435,18 +592,66 @@ impl Document {
             }
         }
 
+        let stm_bytes = decoded.len().saturating_add(offsets.len().saturating_mul(16));
         let arc = Arc::new(ObjStmCache {
             data: decoded,
             offsets,
         });
-        {
+        if stm_bytes <= MAX_OBJSTM_CACHE_BYTES {
             let mut cache = self.objstm_cache.write().unwrap();
-            if cache.len() > 8192 {
+            let cur_bytes = self.objstm_cache_bytes.load(Ordering::Relaxed);
+            if cache.len() > 8192 || cur_bytes.saturating_add(stm_bytes) > MAX_OBJSTM_CACHE_BYTES {
                 cache.clear();
+                self.objstm_cache_bytes.store(0, Ordering::Relaxed);
             }
-            cache.insert(objstm_num, Arc::clone(&arc));
+            if cache.insert(objstm_num, Arc::clone(&arc)).is_none() {
+                self.objstm_cache_bytes.fetch_add(stm_bytes, Ordering::Relaxed);
+            }
         }
         Ok(arc)
+    }
+
+    /// Resolve indirect `/CF`, `/StdCF` (and any other named crypt filters), `/StmF`, `/StrF`,
+    /// `/O`, `/U`, `/OE`, `/UE` inside `/Encrypt` so `SecurityHandler::from_encrypt_dict` works
+    /// even when AES `/CF` dictionaries are stored as indirect objects (ISO 32000-1 §7.6.5).
+    fn resolve_encrypt_dict(&self, enc: &PdfObj) -> PdfObj {
+        let Some(entries) = enc.as_dict() else {
+            return enc.clone();
+        };
+        let mut out = Vec::with_capacity(entries.len());
+        for (k, v) in entries {
+            let resolved_v = if k == b"CF" {
+                match self.resolve(v) {
+                    Ok(PdfObj::Dict(cf_entries)) => {
+                        let mut cf_out = Vec::with_capacity(cf_entries.len());
+                        for (ck, cv) in cf_entries {
+                            let resolved_cf = match self.resolve(&cv) {
+                                Ok(PdfObj::Dict(sub_entries)) => {
+                                    let mut sub_out = Vec::with_capacity(sub_entries.len());
+                                    for (sk, sv) in sub_entries {
+                                        let rsv = self.resolve(&sv).unwrap_or(sv);
+                                        sub_out.push((sk, rsv));
+                                    }
+                                    PdfObj::Dict(sub_out)
+                                }
+                                Ok(other) => other,
+                                Err(_) => cv,
+                            };
+                            cf_out.push((ck, resolved_cf));
+                        }
+                        PdfObj::Dict(cf_out)
+                    }
+                    Ok(other) => other,
+                    Err(_) => v.clone(),
+                }
+            } else if matches!(v, PdfObj::Ref(_, _)) {
+                self.resolve(v).unwrap_or_else(|_| v.clone())
+            } else {
+                v.clone()
+            };
+            out.push((k.clone(), resolved_v));
+        }
+        PdfObj::Dict(out)
     }
 
     /// Pre-decompress all ObjStms referenced by XRef in parallel across CPU cores
@@ -477,8 +682,9 @@ impl Document {
         let data = self.backing.as_slice();
         let n_threads = crate::pool::available_threads().min(ids.len());
         let chunk_sz = (ids.len() + n_threads - 1) / n_threads;
+        let preload_budget = AtomicUsize::new(0);
 
-        let mut results: Vec<Vec<(u32, Arc<ObjStmCache>)>> = vec![Vec::new(); n_threads];
+        let mut results: Vec<Vec<(u32, Arc<ObjStmCache>, usize)>> = vec![Vec::new(); n_threads];
         std::thread::scope(|scope| {
             for (tid, out_vec) in results.iter_mut().enumerate() {
                 let start = tid * chunk_sz;
@@ -488,8 +694,13 @@ impl Document {
                 }
                 let slice = &ids[start..end];
                 let xref = &self.xref;
+                let budget_ref = &preload_budget;
                 scope.spawn(move || {
                     for &objstm_num in slice {
+                        let used = budget_ref.load(Ordering::Relaxed);
+                        if used >= MAX_PRELOAD_OBJSTM_BYTES {
+                            break;
+                        }
                         let XRefEntry::InUse { offset, .. } = xref.get(objstm_num) else {
                             continue;
                         };
@@ -514,11 +725,17 @@ impl Document {
                             .max(0) as usize;
                         let raw_s = &data[st.data_offset.min(data.len())
                             ..st.data_offset.saturating_add(st.data_len).min(data.len())];
+                        let remaining = MAX_PRELOAD_OBJSTM_BYTES
+                            .saturating_sub(budget_ref.load(Ordering::Relaxed))
+                            .min(64 * 1024 * 1024);
+                        if remaining == 0 {
+                            break;
+                        }
                         let Ok(decoded) = filter::decode_filters(
                             raw_s,
                             dict_get(&st.dict, b"Filter"),
                             dict_get(&st.dict, b"DecodeParms"),
-                            64 * 1024 * 1024,
+                            remaining,
                         ) else {
                             continue;
                         };
@@ -543,12 +760,18 @@ impl Document {
                                 }
                             }
                         }
+                        let stm_bytes = decoded.len().saturating_add(offsets.len().saturating_mul(16));
+                        let prev = budget_ref.fetch_add(stm_bytes, Ordering::Relaxed);
+                        if prev.saturating_add(stm_bytes) > MAX_PRELOAD_OBJSTM_BYTES {
+                            break;
+                        }
                         out_vec.push((
                             objstm_num,
                             Arc::new(ObjStmCache {
                                 data: decoded,
                                 offsets,
                             }),
+                            stm_bytes,
                         ));
                     }
                 });
@@ -557,8 +780,14 @@ impl Document {
 
         let mut cache = self.objstm_cache.write().unwrap();
         for vec in results {
-            for (k, v) in vec {
-                cache.insert(k, v);
+            for (k, v, sz) in vec {
+                let cur = self.objstm_cache_bytes.load(Ordering::Relaxed);
+                if cache.len() >= 8192 || cur.saturating_add(sz) > MAX_OBJSTM_CACHE_BYTES {
+                    break;
+                }
+                if cache.insert(k, v).is_none() {
+                    self.objstm_cache_bytes.fetch_add(sz, Ordering::Relaxed);
+                }
             }
         }
         }
@@ -619,7 +848,17 @@ impl Document {
         };
 
         let filter_obj = match dict_get(&st.dict, b"Filter") {
-            Some(f) => Some(self.resolve(f)?),
+            Some(f) => {
+                let mut resolved = self.resolve(f)?;
+                if let PdfObj::Array(ref mut arr) = resolved {
+                    for item in arr.iter_mut() {
+                        if matches!(item, PdfObj::Ref(_, _)) {
+                            *item = self.resolve(item)?;
+                        }
+                    }
+                }
+                Some(resolved)
+            }
             None => None,
         };
         let mut parms_obj = match dict_get(&st.dict, b"DecodeParms") {
@@ -910,18 +1149,40 @@ impl Document {
     /// Return page content stream parts without copying giant streams (> 16 MB) when each preceding
     /// part terminates cleanly on whitespace after a top-level operator (saves 541 MB copy on `abismo`!).
     /// Resolve `/Contents` into its ordered list of `PdfStream`s (without decompressing yet).
+    /// Strips extraneous non-decoding keys from bloated stream dicts (`> 16` entries) to avoid
+    /// multi-GB deep-copy amplification when `/Contents` repeats the same stream thousands of times.
     pub fn page_content_streams(&self, page: &PageInfo) -> Result<Vec<PdfStream>> {
         let Some(contents_raw) = page.dict.dict_get(b"Contents") else {
             return Ok(Vec::new());
         };
-        let contents = self.resolve(contents_raw)?;
-        match contents {
-            PdfObj::Stream(st) => Ok(vec![st]),
+        let contents = self.resolve_arc(contents_raw)?;
+        let slim_stream = |st: &PdfStream| -> PdfStream {
+            if st.dict.len() <= 16 {
+                return st.clone();
+            }
+            let mut slim = Vec::with_capacity(4);
+            for key in [b"Filter".as_slice(), b"DecodeParms".as_slice(), b"Length".as_slice()] {
+                if let Some(v) = dict_get(&st.dict, key) {
+                    slim.push((key.to_vec(), v.clone()));
+                }
+            }
+            PdfStream {
+                dict: slim,
+                data_offset: st.data_offset,
+                data_len: st.data_len,
+                obj_num: st.obj_num,
+                gen_num: st.gen_num,
+            }
+        };
+        match &*contents {
+            PdfObj::Stream(st) => Ok(vec![slim_stream(st)]),
             PdfObj::Array(arr) => {
-                let mut out = Vec::with_capacity(arr.len());
+                let mut out = Vec::with_capacity(arr.len().min(65_536));
                 for item in arr {
-                    if let Ok(PdfObj::Stream(st)) = self.resolve(&item) {
-                        out.push(st);
+                    if let Ok(resolved) = self.resolve_arc(item) {
+                        if let Some(st) = resolved.as_stream() {
+                            out.push(slim_stream(st));
+                        }
                     }
                 }
                 Ok(out)
@@ -1324,6 +1585,9 @@ fn scan_pages_dict_raw(data: &[u8]) -> Option<FastPageNode> {
         while i < len && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0x00) {
             i += 1;
         }
+        if i >= len {
+            return None;
+        }
         if i + 1 < len && data[i] == b'>' && data[i + 1] == b'>' {
             return if saw_type { Some(node) } else { None };
         }
@@ -1335,7 +1599,8 @@ fn scan_pages_dict_raw(data: &[u8]) -> Option<FastPageNode> {
         while i < len && !matches!(data[i], b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0x00 | b'/' | b'<' | b'>' | b'[' | b']' | b'(' | b')' | b'%') {
             i += 1;
         }
-        let key = &data[ks..i];
+        let mut key_buf = [0u8; 32];
+        let key = decode_raw_name(&data[ks..i], &mut key_buf)?;
         while i < len && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0x00) {
             i += 1;
         }
@@ -1352,7 +1617,8 @@ fn scan_pages_dict_raw(data: &[u8]) -> Option<FastPageNode> {
                 while i < len && !matches!(data[i], b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0x00 | b'/' | b'<' | b'>' | b'[' | b']' | b'(' | b')' | b'%') {
                     i += 1;
                 }
-                let val = &data[vs..i];
+                let mut val_buf = [0u8; 32];
+                let val = decode_raw_name(&data[vs..i], &mut val_buf)?;
                 if val == b"Page" {
                     node.is_page = true;
                     saw_type = true;
@@ -1478,6 +1744,42 @@ fn scan_pages_dict_raw(data: &[u8]) -> Option<FastPageNode> {
         }
     }
     None
+}
+
+fn decode_raw_name<'a>(raw: &'a [u8], buf: &'a mut [u8; 32]) -> Option<&'a [u8]> {
+    if !raw.contains(&b'#') {
+        return Some(raw);
+    }
+    let hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out_len = 0usize;
+    let mut j = 0usize;
+    while j < raw.len() {
+        if out_len >= buf.len() {
+            return None;
+        }
+        if raw[j] == b'#' {
+            if j + 2 >= raw.len() {
+                return None;
+            }
+            let hi = hex(raw[j + 1])?;
+            let lo = hex(raw[j + 2])?;
+            buf[out_len] = (hi << 4) | lo;
+            out_len += 1;
+            j += 3;
+        } else {
+            buf[out_len] = raw[j];
+            out_len += 1;
+            j += 1;
+        }
+    }
+    Some(&buf[..out_len])
 }
 
 fn intersect_boxes(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {

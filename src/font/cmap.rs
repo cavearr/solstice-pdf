@@ -30,6 +30,23 @@ pub struct CMap {
     pub codespaces: Vec<CodeSpaceRange>,
     pub cid_chars: HashMap<(usize, u32), u32>,
     pub cid_ranges: Vec<CidRange>,
+    /// Optional parent CMap name referenced via `/Name usecmap` (ISO 32000-1 §9.7.5.2).
+    pub use_cmap: Option<String>,
+}
+
+/// Decode a UTF-16BE hex value from a ToUnicode `bfchar`/`bfrange` destination:
+/// if it is a 4-byte surrogate pair (`0xD800..=0xDBFF` + `0xDC00..=0xDFFF`), decode to
+/// its Unicode scalar value (`0x10000..=0x10FFFF`); otherwise return raw `val`.
+#[inline]
+fn decode_utf16be_hex(nbytes: usize, val: u32) -> u32 {
+    if nbytes == 4 {
+        let hi = (val >> 16) & 0xFFFF;
+        let lo = val & 0xFFFF;
+        if (0xD800..=0xDBFF).contains(&hi) && (0xDC00..=0xDFFF).contains(&lo) {
+            return 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+        }
+    }
+    val
 }
 
 impl CMap {
@@ -44,6 +61,7 @@ impl CMap {
             }],
             cid_chars: HashMap::new(),
             cid_ranges: Vec::new(),
+            use_cmap: None,
         }
     }
 
@@ -58,6 +76,7 @@ impl CMap {
             }],
             cid_chars: HashMap::new(),
             cid_ranges: Vec::new(),
+            use_cmap: None,
         }
     }
 
@@ -108,13 +127,16 @@ impl CMap {
             // Keep cid_ranges ordered after cid_chars overrides (decode_cids checks cid_chars first!)
             cid_ranges.push(CidRange { len: 1, lo: 0x00, hi: 0x1F, start_cid: 0 });
         }
-        Self {
+        let mut cm = Self {
             wmode: if vertical { 1 } else { 0 },
             is_identity: false,
             codespaces,
             cid_chars,
             cid_ranges,
-        }
+            use_cmap: None,
+        };
+        cm.finalize_ranges();
+        cm
     }
 
     pub fn parse(data: &[u8]) -> Self {
@@ -124,6 +146,7 @@ impl CMap {
             codespaces: Vec::new(),
             cid_chars: HashMap::new(),
             cid_ranges: Vec::new(),
+            use_cmap: None,
         };
 
         // Iterative flat tokenizer (ZERO recursion -> immune to `cmap_enorme`!)
@@ -220,6 +243,17 @@ impl CMap {
         let mut p = 0usize;
         while p < toks.len() {
             match &toks[p] {
+                CMapTok::Word(w) if w == "usecmap" => {
+                    if p > 0 {
+                        if let CMapTok::Word(prev) = &toks[p - 1] {
+                            let name = prev.strip_prefix('/').unwrap_or(prev);
+                            if !name.is_empty() {
+                                cmap.use_cmap = Some(name.to_string());
+                            }
+                        }
+                    }
+                    p += 1;
+                }
                 CMapTok::Word(w) if w == "/WMode" => {
                     if let Some(CMapTok::Int(m)) = toks.get(p + 1) {
                         cmap.wmode = (*m).min(1) as u8;
@@ -253,9 +287,9 @@ impl CMap {
                             p += 1;
                             break;
                         }
-                        if let (CMapTok::Hex(l, code), CMapTok::Hex(_, uni)) = (&toks[p], &toks[p + 1])
+                        if let (CMapTok::Hex(l, code), CMapTok::Hex(ul, uni)) = (&toks[p], &toks[p + 1])
                         {
-                            cmap.cid_chars.insert((*l, *code), *uni);
+                            cmap.cid_chars.insert((*l, *code), decode_utf16be_hex(*ul, *uni));
                             p += 2;
                         } else {
                             p += 1;
@@ -269,14 +303,14 @@ impl CMap {
                             p += 1;
                             break;
                         }
-                        if let (CMapTok::Hex(l, lo), CMapTok::Hex(_, hi), CMapTok::Hex(_, uni)) =
+                        if let (CMapTok::Hex(l, lo), CMapTok::Hex(_, hi), CMapTok::Hex(ul, uni)) =
                             (&toks[p], &toks[p + 1], &toks[p + 2])
                         {
                             cmap.cid_ranges.push(CidRange {
                                 len: *l,
                                 lo: *lo,
                                 hi: *hi,
-                                start_cid: *uni,
+                                start_cid: decode_utf16be_hex(*ul, *uni),
                             });
                             p += 3;
                         } else if let (CMapTok::Hex(l, lo), CMapTok::Hex(_, hi), CMapTok::LBracket) =
@@ -291,9 +325,10 @@ impl CMap {
                                     p += 1;
                                     break;
                                 }
-                                if let CMapTok::Hex(_, uni) = &toks[p] {
+                                if let CMapTok::Hex(ul, uni) = &toks[p] {
                                     if cur <= end {
-                                        cmap.cid_chars.insert((len_b, cur), *uni);
+                                        cmap.cid_chars
+                                            .insert((len_b, cur), decode_utf16be_hex(*ul, *uni));
                                         cur = cur.saturating_add(1);
                                     }
                                 }
@@ -346,14 +381,77 @@ impl CMap {
             }
         }
 
-        if cmap.codespaces.is_empty() {
+        if cmap.codespaces.is_empty() && cmap.use_cmap.is_none() {
             cmap.codespaces.push(CodeSpaceRange {
                 len: 2,
                 lo: 0,
                 hi: 0xffff,
             });
         }
+        cmap.finalize_ranges();
         cmap
+    }
+
+    /// Inherit codespaces, character mappings and ranges from a parent CMap (`/UseCMap` / `usecmap`),
+    /// preserving any child overrides.
+    pub fn merge_base(&mut self, base: CMap) {
+        if self.codespaces.is_empty() {
+            self.codespaces = base.codespaces;
+        } else {
+            self.codespaces.extend(base.codespaces);
+        }
+        for (k, v) in base.cid_chars {
+            self.cid_chars.entry(k).or_insert(v);
+        }
+        if base.is_identity && self.cid_chars.is_empty() && self.cid_ranges.is_empty() {
+            self.is_identity = true;
+        } else {
+            if base.is_identity {
+                // Identity base covers 2-byte codes 0x0000..=0xFFFF -> CID == code
+                self.cid_ranges.push(CidRange {
+                    len: 2,
+                    lo: 0,
+                    hi: 0xffff,
+                    start_cid: 0,
+                });
+            }
+            self.cid_ranges.extend(base.cid_ranges);
+        }
+        if self.codespaces.is_empty() {
+            self.codespaces.push(CodeSpaceRange {
+                len: 2,
+                lo: 0,
+                hi: 0xffff,
+            });
+        }
+        self.finalize_ranges();
+    }
+
+    pub fn finalize_ranges(&mut self) {
+        self.cid_ranges.sort_by_key(|r| (r.len, r.lo));
+    }
+
+    #[inline]
+    fn lookup_range(&self, nbytes: usize, code: u32) -> Option<u32> {
+        // Binary search on `(len, lo)` to find the last range with `(r.len, r.lo) <= (nbytes, code)`!
+        let idx = self
+            .cid_ranges
+            .partition_point(|r| (r.len, r.lo) <= (nbytes, code));
+        // Scan backwards slightly in case overlapping ranges exist (common in `/UseCMap` inheritance)
+        let mut j = idx;
+        let mut checked = 0usize;
+        while j > 0 && checked < 16 {
+            j -= 1;
+            let r = &self.cid_ranges[j];
+            if r.len != nbytes {
+                break;
+            }
+            if code >= r.lo && code <= r.hi {
+                return Some(r.start_cid.wrapping_add(code - r.lo));
+            }
+            checked += 1;
+        }
+        None
     }
 
     /// Map a single character code to its mapped value (CID or Unicode for ToUnicode CMaps).
@@ -362,12 +460,8 @@ impl CMap {
             if let Some(&v) = self.cid_chars.get(&(nbytes, code)) {
                 return Some(v);
             }
-            if let Some(r) = self
-                .cid_ranges
-                .iter()
-                .find(|r| r.len == nbytes && code >= r.lo && code <= r.hi)
-            {
-                return Some(r.start_cid + (code - r.lo));
+            if let Some(v) = self.lookup_range(nbytes, code) {
+                return Some(v);
             }
         }
         None
@@ -411,12 +505,8 @@ impl CMap {
 
             let cid = if let Some(&c) = self.cid_chars.get(&(nbytes, code)) {
                 c
-            } else if let Some(r) = self
-                .cid_ranges
-                .iter()
-                .find(|r| r.len == nbytes && code >= r.lo && code <= r.hi)
-            {
-                r.start_cid + (code - r.lo)
+            } else if let Some(c) = self.lookup_range(nbytes, code) {
+                c
             } else {
                 0
             };

@@ -4,13 +4,33 @@
 pub mod metal;
 pub mod ps4_compiler;
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use crate::error::{PdfError, Result};
 use crate::pdf::doc::Document;
 use crate::pdf::lexer::{is_whitespace, parse_f64_pdf};
 use crate::pdf::object::PdfObj;
 
+/// Total clamp that never panics when `a > b` or `x` is `NaN` (protects against inverted
+/// `/Domain`, `/Range`, `/Lab` intervals while preserving `(a, b)` for interpolation!).
+#[inline(always)]
+pub fn clamp_unordered(x: f64, a: f64, b: f64) -> f64 {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    if x.is_nan() {
+        lo
+    } else if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
 /// PDF Functions (ISO 32000 §7.10): Type 0 (Sampled), Type 2 (Exponential),
 /// Type 3 (Stitching), Type 4 (PostScript Calculator).
+/// Heavy payloads are `Arc`-wrapped so DAG sharing (`Stitching`) and `GraphicsState::clone` are O(1).
 
 #[derive(Debug, Clone)]
 pub enum PdfFunction {
@@ -22,7 +42,7 @@ pub enum PdfFunction {
         bps: usize,
         encode: Vec<(f64, f64)>,
         decode: Vec<(f64, f64)>,
-        samples: Vec<u8>,
+        samples: Arc<[u8]>,
     },
     Exponential {
         domain: (f64, f64),
@@ -34,14 +54,14 @@ pub enum PdfFunction {
     Stitching {
         domain: (f64, f64),
         range: Option<Vec<(f64, f64)>>,
-        functions: Vec<PdfFunction>,
+        functions: Arc<[PdfFunction]>,
         bounds: Vec<f64>,
         encode: Vec<(f64, f64)>,
     },
     PostScript {
         domain: Vec<(f64, f64)>,
         range: Vec<(f64, f64)>,
-        ops: Vec<PsOp>,
+        ops: Arc<[PsOp]>,
     },
 }
 
@@ -104,9 +124,35 @@ impl PdfFunction {
     }
 
     pub fn from_obj(doc: &Document, obj: &PdfObj) -> Result<Self> {
+        let cache_num = match obj {
+            PdfObj::Ref(n, _) => Some(*n),
+            PdfObj::Stream(st) if st.obj_num != 0 => Some(st.obj_num),
+            _ => None,
+        };
+        if let Some(n) = cache_num {
+            if let Some(hit) = doc.get_cached_function(n) {
+                return Ok(hit);
+            }
+        }
         let mut visiting = Vec::new();
+        let mut memo: HashMap<u32, PdfFunction> = HashMap::new();
         let mut budget = 8192usize;
-        Self::from_obj_depth(doc, obj, 0, &mut visiting, &mut budget)
+        let mut byte_budget = 64 * 1024 * 1024usize;
+        let start_budget = byte_budget;
+        let res = Self::from_obj_depth(
+            doc,
+            obj,
+            0,
+            &mut visiting,
+            &mut memo,
+            &mut budget,
+            &mut byte_budget,
+        )?;
+        if let Some(n) = cache_num {
+            let used_bytes = start_budget.saturating_sub(byte_budget).max(128);
+            doc.put_cached_function(n, res.clone(), used_bytes);
+        }
+        Ok(res)
     }
 
     fn from_obj_depth(
@@ -114,7 +160,9 @@ impl PdfFunction {
         obj: &PdfObj,
         depth: usize,
         visiting: &mut Vec<u32>,
+        memo: &mut HashMap<u32, PdfFunction>,
         budget: &mut usize,
+        byte_budget: &mut usize,
     ) -> Result<Self> {
         if depth > 16 || *budget == 0 {
             return Err(PdfError::Limit("function nesting or complexity limit exceeded".into()));
@@ -128,11 +176,20 @@ impl PdfFunction {
             if visiting.contains(&n) {
                 return Err(PdfError::Limit("cyclic function reference".into()));
             }
+            // Memoize shared DAG nodes (`Arc`-backed O(1) clone prevents `O(2^N)` OOM!)
+            if let Some(cached) = memo.get(&n) {
+                return Ok(cached.clone());
+            }
             visiting.push(n);
         }
-        let res = Self::from_obj_inner(doc, obj, depth, visiting, budget);
-        if ref_num.is_some() {
+        let res = Self::from_obj_inner(doc, obj, depth, visiting, memo, budget, byte_budget);
+        if let Some(n) = ref_num {
             visiting.pop();
+            if let Ok(ref f) = res {
+                if memo.len() < 4096 {
+                    memo.insert(n, f.clone());
+                }
+            }
         }
         res
     }
@@ -142,7 +199,9 @@ impl PdfFunction {
         obj: &PdfObj,
         depth: usize,
         visiting: &mut Vec<u32>,
+        memo: &mut HashMap<u32, PdfFunction>,
         budget: &mut usize,
+        byte_budget: &mut usize,
     ) -> Result<Self> {
         let resolved = doc.resolve(obj)?;
         if let Some(name) = resolved.as_name() {
@@ -152,6 +211,7 @@ impl PdfFunction {
         }
         let ftype = resolved
             .dict_get(b"FunctionType")
+            .and_then(|o| doc.resolve(o).ok())
             .and_then(|o| o.as_i64())
             .ok_or_else(|| PdfError::Syntax("missing /FunctionType".into()))?;
         let domain = read_pairs(doc, &resolved, b"Domain")?;
@@ -174,10 +234,11 @@ impl PdfFunction {
                     .unwrap_or_default();
                 let size: Vec<usize> = size_arr
                     .iter()
-                    .map(|o| o.as_i64().unwrap_or(1).clamp(1, 65536) as usize)
+                    .map(|o| doc.resolve(o).ok().and_then(|r| r.as_i64()).unwrap_or(1).clamp(1, 65536) as usize)
                     .collect();
                 let bps = resolved
                     .dict_get(b"BitsPerSample")
+                    .and_then(|o| doc.resolve(o).ok())
                     .and_then(|o| o.as_i64())
                     .unwrap_or(8)
                     .clamp(1, 32) as usize;
@@ -191,7 +252,9 @@ impl PdfFunction {
                 } else {
                     range.clone()
                 };
-                let samples = doc.decode_stream(st, 32 * 1024 * 1024)?;
+                let cap = (*byte_budget).min(32 * 1024 * 1024);
+                let samples = doc.decode_stream(st, cap)?;
+                *byte_budget = byte_budget.saturating_sub(samples.len());
                 Ok(PdfFunction::Sampled {
                     domain,
                     range,
@@ -199,7 +262,7 @@ impl PdfFunction {
                     bps,
                     encode,
                     decode,
-                    samples,
+                    samples: Arc::from(samples),
                 })
             }
             2 => {
@@ -207,7 +270,7 @@ impl PdfFunction {
                 let c1 = read_f64_vec(doc, &resolved, b"C1").unwrap_or_else(|| vec![1.0]);
                 let n = resolved
                     .dict_get(b"N")
-                    .and_then(|o| o.as_f64())
+                    .and_then(|o| doc.resolve_f64(o))
                     .unwrap_or(1.0);
                 let dom = domain.first().copied().unwrap_or((0.0, 1.0));
                 Ok(PdfFunction::Exponential {
@@ -228,7 +291,7 @@ impl PdfFunction {
                     .ok_or_else(|| PdfError::Syntax("Type 3 /Functions not array".into()))?;
                 let mut functions = Vec::with_capacity(arr.len().min(*budget));
                 for f in arr {
-                    functions.push(Self::from_obj_depth(doc, f, depth + 1, visiting, budget)?);
+                    functions.push(Self::from_obj_depth(doc, f, depth + 1, visiting, memo, budget, byte_budget)?);
                 }
                 let bounds = read_f64_vec(doc, &resolved, b"Bounds").unwrap_or_default();
                 let encode = read_pairs(doc, &resolved, b"Encode")?;
@@ -236,7 +299,7 @@ impl PdfFunction {
                 Ok(PdfFunction::Stitching {
                     domain: dom,
                     range: range_opt,
-                    functions,
+                    functions: Arc::from(functions),
                     bounds,
                     encode,
                 })
@@ -245,10 +308,12 @@ impl PdfFunction {
                 let st = resolved
                     .as_stream()
                     .ok_or_else(|| PdfError::Syntax("Type 4 function must be a stream".into()))?;
-                let raw = doc.decode_stream(st, 64 * 1024 * 1024)?;
+                let cap = (*byte_budget).min(64 * 1024 * 1024);
+                let raw = doc.decode_stream(st, cap)?;
+                *byte_budget = byte_budget.saturating_sub(raw.len());
                 let ops = parse_ps4(&raw)?;
                 let range = range_opt.unwrap_or_default();
-                Ok(PdfFunction::PostScript { domain, range, ops })
+                Ok(PdfFunction::PostScript { domain, range, ops: Arc::from(ops) })
             }
             _ => Err(PdfError::Unsupported(format!("FunctionType {ftype}"))),
         }
@@ -284,14 +349,14 @@ impl PdfFunction {
                 c1,
                 n,
             } => {
-                let x = input.first().copied().unwrap_or(0.0).clamp(domain.0, domain.1);
+                let x = clamp_unordered(input.first().copied().unwrap_or(0.0), domain.0, domain.1);
                 let xn = x.powf(*n);
                 let m = c0.len().min(c1.len()).min(out.len());
                 for i in 0..m {
                     let mut v = c0[i] + xn * (c1[i] - c0[i]);
                     if let Some(r) = range {
                         if let Some(&(lo, hi)) = r.get(i) {
-                            v = v.clamp(lo, hi);
+                            v = clamp_unordered(v, lo, hi);
                         }
                     }
                     out[i] = v;
@@ -308,7 +373,7 @@ impl PdfFunction {
                 if functions.is_empty() {
                     return 0;
                 }
-                let x = input.first().copied().unwrap_or(0.0).clamp(domain.0, domain.1);
+                let x = clamp_unordered(input.first().copied().unwrap_or(0.0), domain.0, domain.1);
                 let mut idx = 0usize;
                 while idx < bounds.len() && x >= bounds[idx] {
                     idx += 1;
@@ -330,7 +395,7 @@ impl PdfFunction {
                 if let Some(r) = range {
                     for i in 0..m {
                         if let Some(&(lo, hi)) = r.get(i) {
-                            out[i] = out[i].clamp(lo, hi);
+                            out[i] = clamp_unordered(out[i], lo, hi);
                         }
                     }
                 }
@@ -361,7 +426,7 @@ impl PdfFunction {
                 for i in 0..m {
                     let s_i = size[i].max(1);
                     let (d0, d1) = domain[i];
-                    let x = input.get(i).copied().unwrap_or(0.0).clamp(d0, d1);
+                    let x = clamp_unordered(input.get(i).copied().unwrap_or(0.0), d0, d1);
                     let (e0, e1) = encode.get(i).copied().unwrap_or((0.0, (s_i - 1) as f64));
                     let e = if (d1 - d0).abs() > 1e-12 {
                         e0 + (x - d0) * (e1 - e0) / (d1 - d0)
@@ -421,7 +486,7 @@ impl PdfFunction {
                     }
                 }
                 for j in 0..n {
-                    out[j] = out[j].clamp(range[j].0, range[j].1);
+                    out[j] = clamp_unordered(out[j], range[j].0, range[j].1);
                 }
                 n
             }
@@ -429,7 +494,7 @@ impl PdfFunction {
                 let mut stack = [0.0f64; 1024];
                 let mut sp = 0usize;
                 for (i, &(d0, d1)) in domain.iter().enumerate() {
-                    let x = input.get(i).copied().unwrap_or(0.0).clamp(d0, d1);
+                    let x = clamp_unordered(input.get(i).copied().unwrap_or(0.0), d0, d1);
                     if sp < stack.len() {
                         stack[sp] = x;
                         sp += 1;
@@ -441,7 +506,7 @@ impl PdfFunction {
                 for i in 0..n {
                     let v = if base + i < sp { stack[base + i] } else { 0.0 };
                     let v = if v.is_finite() { v } else { 0.0 };
-                    out[i] = v.clamp(range[i].0, range[i].1);
+                    out[i] = clamp_unordered(v, range[i].0, range[i].1);
                 }
                 n
             }
@@ -476,8 +541,8 @@ fn read_pairs(doc: &Document, dict: &PdfObj, key: &[u8]) -> Result<Vec<(f64, f64
     let mut out = Vec::with_capacity(arr.len() / 2);
     let mut i = 0;
     while i + 1 < arr.len() {
-        let a = arr[i].as_f64().unwrap_or(0.0);
-        let b = arr[i + 1].as_f64().unwrap_or(1.0);
+        let a = doc.resolve_f64(&arr[i]).unwrap_or(0.0);
+        let b = doc.resolve_f64(&arr[i + 1]).unwrap_or(1.0);
         out.push((a, b));
         i += 2;
     }
@@ -488,7 +553,7 @@ fn read_f64_vec(doc: &Document, dict: &PdfObj, key: &[u8]) -> Option<Vec<f64>> {
     let raw = dict.dict_get(key)?;
     let res = doc.resolve(raw).ok()?;
     let arr = res.as_array()?;
-    Some(arr.iter().map(|o| o.as_f64().unwrap_or(0.0)).collect())
+    Some(arr.iter().map(|o| doc.resolve_f64(o).unwrap_or(0.0)).collect())
 }
 
 // -----------------------------------------------------------------------------
@@ -724,13 +789,13 @@ fn eval_ps4_ops(ops: &[PsOp], stack: &mut [f64; 1024], sp: &mut usize) {
                 *sp -= 1;
                 let a = stack[*sp - 1].trunc() as i64;
                 let b = stack[*sp].trunc() as i64;
-                stack[*sp - 1] = if b != 0 { (a / b) as f64 } else { 0.0 };
+                stack[*sp - 1] = if b != 0 { a.wrapping_div(b) as f64 } else { 0.0 };
             }
             PsOp::Mod if *sp >= 2 => {
                 *sp -= 1;
                 let a = stack[*sp - 1].trunc() as i64;
                 let b = stack[*sp].trunc() as i64;
-                stack[*sp - 1] = if b != 0 { (a % b) as f64 } else { 0.0 };
+                stack[*sp - 1] = if b != 0 { a.wrapping_rem(b) as f64 } else { 0.0 };
             }
             PsOp::Neg if *sp >= 1 => stack[*sp - 1] = -stack[*sp - 1],
             PsOp::Ceiling if *sp >= 1 => stack[*sp - 1] = stack[*sp - 1].ceil(),

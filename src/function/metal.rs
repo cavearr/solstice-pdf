@@ -232,48 +232,82 @@ mod imp {
                 }
 
                 // MTLResourceStorageModeShared = 0 (Apple Silicon unified memory: zero copy!)
+                // Pad short `params_bytes` (< 16 B) into a safe stack buffer to prevent FFI OOB read.
+                let mut params_pad = [0u8; 16];
+                let (p_ptr, p_len) = if params_bytes.len() < 16 {
+                    params_pad[..params_bytes.len()].copy_from_slice(params_bytes);
+                    (params_pad.as_ptr() as *const c_void, 16usize)
+                } else {
+                    (params_bytes.as_ptr() as *const c_void, params_bytes.len())
+                };
+                let Some(out_len) = width
+                    .checked_mul(height)
+                    .and_then(|n| n.checked_mul(std::mem::size_of::<[f32; 4]>()))
+                    .filter(|&b| b > 0 && b <= 256 * 1024 * 1024)
+                else {
+                    msg0_void(pipe, sel(b"release\0"));
+                    return Err(PdfError::Limit("metal: output buffer size exceeds limit".into()));
+                };
+
+                struct MtlRelease(Id);
+                impl Drop for MtlRelease {
+                    fn drop(&mut self) {
+                        if !self.0.is_null() {
+                            unsafe {
+                                msg0_void(self.0, sel(b"release\0"));
+                            }
+                        }
+                    }
+                }
+                let _pipe_guard = MtlRelease(pipe);
+
                 let params_buf = msg3_buf_bytes(
                     ctx.device,
                     sel(b"newBufferWithBytes:length:options:\0"),
-                    params_bytes.as_ptr() as *const c_void,
-                    params_bytes.len().max(16),
+                    p_ptr,
+                    p_len,
                     0,
                 );
-                let out_len = n_pixels * std::mem::size_of::<[f32; 4]>();
+                let _params_guard = MtlRelease(params_buf);
                 let out_buf = msg2_buf_len(
                     ctx.device,
                     sel(b"newBufferWithLength:options:\0"),
                     out_len,
                     0,
                 );
+                let _out_guard = MtlRelease(out_buf);
                 let tbl_buf = if !table_bytes.is_empty() {
+                    let mut tbl_pad = [0u8; 16];
+                    let (t_ptr, t_len) = if table_bytes.len() < 16 {
+                        tbl_pad[..table_bytes.len()].copy_from_slice(table_bytes);
+                        (tbl_pad.as_ptr() as *const c_void, 16usize)
+                    } else {
+                        (table_bytes.as_ptr() as *const c_void, table_bytes.len())
+                    };
                     msg3_buf_bytes(
                         ctx.device,
                         sel(b"newBufferWithBytes:length:options:\0"),
-                        table_bytes.as_ptr() as *const c_void,
-                        table_bytes.len(),
+                        t_ptr,
+                        t_len,
                         0,
                     )
                 } else {
                     msg2_buf_len(ctx.device, sel(b"newBufferWithLength:options:\0"), 16, 0)
                 };
+                let _tbl_guard = MtlRelease(tbl_buf);
 
                 if params_buf.is_null() || out_buf.is_null() || tbl_buf.is_null() {
-                    if !params_buf.is_null() {
-                        msg0_void(params_buf, sel(b"release\0"));
-                    }
-                    if !out_buf.is_null() {
-                        msg0_void(out_buf, sel(b"release\0"));
-                    }
-                    if !tbl_buf.is_null() {
-                        msg0_void(tbl_buf, sel(b"release\0"));
-                    }
-                    msg0_void(pipe, sel(b"release\0"));
                     return Err(PdfError::Unsupported("metal: buffer allocation failed".into()));
                 }
 
                 let cmd = msg0(ctx.queue, sel(b"commandBuffer\0"));
+                if cmd.is_null() {
+                    return Err(PdfError::Unsupported("metal: commandBuffer returned null".into()));
+                }
                 let enc = msg0(cmd, sel(b"computeCommandEncoder\0"));
+                if enc.is_null() {
+                    return Err(PdfError::Unsupported("metal: computeCommandEncoder returned null".into()));
+                }
                 msg1_void_id(enc, sel(b"setComputePipelineState:\0"), pipe);
                 let set_buf_sel = sel(b"setBuffer:offset:atIndex:\0");
                 msg3_set_buf(enc, set_buf_sel, params_buf, 0, 0);
@@ -295,18 +329,21 @@ mod imp {
                 msg0_void(cmd, sel(b"commit\0"));
                 msg0_void(cmd, sel(b"waitUntilCompleted\0"));
 
-                // Read back output pixels directly from shared unified memory
-                let ptr = msg0(out_buf, sel(b"contents\0")) as *const [f32; 4];
-                let mut out = vec![[0.0f32; 4]; n_pixels];
-                if !ptr.is_null() {
-                    let slice = std::slice::from_raw_parts(ptr, n_pixels);
-                    out.copy_from_slice(slice);
+                // Verify MTLCommandBufferStatusCompleted (4); fall back to CPU on GPU watchdog/error!
+                let status = msg0(cmd, sel(b"status\0")) as usize;
+                if status != 4 {
+                    return Err(PdfError::Unsupported(format!("metal: command buffer status {status}")));
                 }
 
-                msg0_void(params_buf, sel(b"release\0"));
-                msg0_void(out_buf, sel(b"release\0"));
-                msg0_void(tbl_buf, sel(b"release\0"));
-                msg0_void(pipe, sel(b"release\0"));
+                // Read back output pixels directly from shared unified memory
+                let ptr = msg0(out_buf, sel(b"contents\0")) as *const [f32; 4];
+                if ptr.is_null() {
+                    return Err(PdfError::Unsupported("metal: output contents null".into()));
+                }
+                let mut out = vec![[0.0f32; 4]; n_pixels];
+                let slice = std::slice::from_raw_parts(ptr, n_pixels);
+                out.copy_from_slice(slice);
+
                 Ok(out)
             })();
             objc_autoreleasePoolPop(pool);

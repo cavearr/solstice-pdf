@@ -1321,6 +1321,7 @@ pub fn flush_clip_pending_fill(
     }
 
     surface.promote_to_f32();
+    let premul = surface.premul;
 
     for y in y0..y1 {
         let row = y * w;
@@ -1353,19 +1354,7 @@ pub fn flush_clip_pending_fill(
             let sr = (pr / pa).clamp(0.0, 1.0);
             let sg = (pg / pa).clamp(0.0, 1.0);
             let sb = (pb / pa).clamp(0.0, 1.0);
-            let p = &mut surface.pixels[idx];
-            if a_s >= 0.99999 {
-                *p = [sr, sg, sb, 1.0];
-            } else {
-                let a_b = p[3];
-                let a_r = a_b + a_s - a_b * a_s;
-                let inv = 1.0 / a_r;
-                let kb = a_b * (1.0 - a_s);
-                p[0] = (kb * p[0] + a_s * sr) * inv;
-                p[1] = (kb * p[1] + a_s * sg) * inv;
-                p[2] = (kb * p[2] + a_s * sb) * inv;
-                p[3] = a_r;
-            }
+            blend_f32_pixel(&mut surface.pixels[idx], [sr, sg, sb], a_s, premul);
         }
     }
 }
@@ -3762,9 +3751,36 @@ impl DeferredDashLayer {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        surface.promote_to_f32();
         let w = surface.width;
         let rgb = self.rgb;
+        // Zero-promotion Direct RGB8 path: never promotes a `@4000` page from 48 MB to 256 MB `f32`!
+        if surface.rgb8.is_some() {
+            surface.ensure_bg();
+            if let Some(ref mut rgb8) = surface.rgb8 {
+                for y in y0..y1 {
+                    let row = y * w;
+                    for x in x0..x1 {
+                        let idx = row + x;
+                        let entry = self.acc[idx];
+                        if entry[1] <= 1e-6 {
+                            continue;
+                        }
+                        self.acc[idx] = [0.0, 0.0];
+                        let mut a_s = entry[1].clamp(0.0, 1.0);
+                        if let Some(cl) = clip {
+                            a_s *= cl.alpha_at(x, y);
+                            if a_s <= 1e-6 {
+                                continue;
+                            }
+                        }
+                        blend_rgb8_pixel(&mut rgb8[idx * 3..idx * 3 + 3], rgb[0], rgb[1], rgb[2], a_s);
+                    }
+                }
+                return;
+            }
+        }
+        surface.promote_to_f32();
+        let premul = surface.premul;
         for y in y0..y1 {
             let row = y * w;
             for x in x0..x1 {
@@ -3781,19 +3797,7 @@ impl DeferredDashLayer {
                         continue;
                     }
                 }
-                let p = &mut surface.pixels[idx];
-                if a_s >= 0.99999 {
-                    *p = [rgb[0], rgb[1], rgb[2], 1.0];
-                } else {
-                    let a_b = p[3];
-                    let a_r = a_b + a_s - a_b * a_s;
-                    let inv = 1.0 / a_r;
-                    let kb = a_b * (1.0 - a_s);
-                    p[0] = (kb * p[0] + a_s * rgb[0]) * inv;
-                    p[1] = (kb * p[1] + a_s * rgb[1]) * inv;
-                    p[2] = (kb * p[2] + a_s * rgb[2]) * inv;
-                    p[3] = a_r;
-                }
+                blend_f32_pixel(&mut surface.pixels[idx], rgb, a_s, premul);
             }
         }
     }

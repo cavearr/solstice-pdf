@@ -90,6 +90,9 @@ pub enum Stmt {
 }
 
 const PARAM_BASE: u16 = 0x8000;
+/// ISO 32000-1 §7.10.5 safe stack cap during abstract lowering (prevents `O(2^N)` `copy` blowup
+/// and register collision with `PARAM_BASE`).
+const MAX_PS4_STACK: usize = 1024;
 
 /// Compiled IR representation of a PostScript Type 4 function.
 pub struct CompiledPs4 {
@@ -141,7 +144,12 @@ pub fn compile_ps4(
     }
 
     // Run general loop reroller (exact loops + parameterized skeleton-table loops!)
-    let stmts = reroll_loops(stmts);
+    let stmts = reroll_loops(stmts, domain);
+    // If the program did not compress into loops/tables and still has thousands of distinct
+    // straight-line statements, bail out cleanly so the caller uses its bounded fallback.
+    if stmts.len() > 2048 {
+        return None;
+    }
 
     Some(CompiledPs4 {
         num_inputs: n_in,
@@ -152,6 +160,24 @@ pub fn compile_ps4(
         stmts,
         out_regs,
     })
+}
+
+/// Check whether an AST expression has at least `limit` nodes (O(`limit`) bounded traversal).
+/// Prevents exponential AST blowup on `dup mul` chains without disturbing small `Repeat`/`TableLoop` bodies!
+fn expr_exceeds_nodes(e: &Expr, limit: usize) -> bool {
+    fn count(e: &Expr, rem: &mut usize) -> bool {
+        if *rem == 0 {
+            return true;
+        }
+        *rem -= 1;
+        match e {
+            Expr::Const(_) | Expr::Reg(_) => false,
+            Expr::Unary(_, a) => count(a, rem),
+            Expr::Binary(_, a, b) => count(a, rem) || count(b, rem),
+        }
+    }
+    let mut rem = limit;
+    count(e, &mut rem)
 }
 
 /// Flush all non-trivial expressions currently on the abstract stack into canonical stack-slot registers
@@ -185,11 +211,25 @@ fn lower_range(
     let mut pc = start;
     while pc < end {
         match &ops[pc] {
-            PsOp::Push(v) => stack.push(Expr::Const(*v)),
+            PsOp::Push(v) => {
+                if stack.len() >= MAX_PS4_STACK {
+                    return None;
+                }
+                stack.push(Expr::Const(*v));
+            }
             PsOp::Pop => {
                 stack.pop()?;
             }
             PsOp::Dup => {
+                if stack.len() >= MAX_PS4_STACK {
+                    return None;
+                }
+                if expr_exceeds_nodes(stack.last()?, 16) {
+                    if stack.len() > 64 || stmts.len() > 250_000 {
+                        return None;
+                    }
+                    flush_stack(stack, max_regs, stmts);
+                }
                 let top = stack.last()?.clone();
                 stack.push(top);
             }
@@ -205,8 +245,15 @@ fn lower_range(
                     return None;
                 };
                 let ki = k as isize;
-                if ki < 0 || (ki as usize) >= stack.len() {
+                if ki < 0 || (ki as usize) >= stack.len() || stack.len() >= MAX_PS4_STACK {
                     return None;
+                }
+                let idx = stack.len() - 1 - (ki as usize);
+                if expr_exceeds_nodes(&stack[idx], 16) {
+                    if stack.len() > 64 || stmts.len() > 250_000 {
+                        return None;
+                    }
+                    flush_stack(stack, max_regs, stmts);
                 }
                 let val = stack[stack.len() - 1 - (ki as usize)].clone();
                 stack.push(val);
@@ -215,9 +262,19 @@ fn lower_range(
                 let Expr::Const(k) = stack.pop()? else {
                     return None;
                 };
-                let ku = k as usize;
-                if k < 0.0 || ku > stack.len() {
+                if k < 0.0 || !k.is_finite() {
                     return None;
+                }
+                let ku = k as usize;
+                if ku > stack.len() || stack.len().saturating_add(ku) > MAX_PS4_STACK {
+                    return None;
+                }
+                let base = stack.len() - ku;
+                if stack[base..].iter().any(|e| expr_exceeds_nodes(e, 16)) {
+                    if stack.len() > 64 || stmts.len() > 250_000 {
+                        return None;
+                    }
+                    flush_stack(stack, max_regs, stmts);
                 }
                 let base = stack.len() - ku;
                 for i in 0..ku {
@@ -511,7 +568,7 @@ fn make_bin(op: BinOp, a: Expr, b: Expr) -> Expr {
 // General Loop Reroller: (A) Exact Repeated Periods & (B) Parameterized Skeleton Tables
 // -----------------------------------------------------------------------------
 
-fn reroll_loops(stmts: Vec<Stmt>) -> Vec<Stmt> {
+fn reroll_loops(stmts: Vec<Stmt>, domain: &[(f64, f64)]) -> Vec<Stmt> {
     // Pass A: Exact period-k repetition (k = 1..=4, catches `oraculo` period=1 & `firmamento` period=2!)
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -545,7 +602,7 @@ fn reroll_loops(stmts: Vec<Stmt>) -> Vec<Stmt> {
 
     // Pass B: Parameterized Skeleton-Table Reroller for long runs of `Stmt::Assign`
     // (catches `enigma` 100,000 Feistel rounds with arbitrary mixed linear/quadratic shapes & keys!)
-    reroll_skeleton_tables(out)
+    reroll_skeleton_tables(out, domain)
 }
 
 /// Extract structural skeleton of an `Assign` statement by replacing integer constants
@@ -600,13 +657,25 @@ fn abstract_consts(e: &Expr, params: &mut Vec<i32>, keep_const: bool) -> Option<
     }
 }
 
-fn is_integer_only_expr(e: &Expr) -> bool {
+/// Upper bound for provably overflow-free `u32` arithmetic in `TableLoop`:
+/// `32768 * 32768 = 1_073_741_824 < u32::MAX / 4`, leaving 4x headroom for additions/XORs.
+const UINT_SAFE_BOUND: f64 = 32_768.0;
+const UINT_SAFE_BOUND_I32: i32 = 32_768;
+
+fn is_small_nonneg_const(c: f64) -> bool {
+    c.is_finite() && c.fract() == 0.0 && c >= 0.0 && c <= UINT_SAFE_BOUND
+}
+
+fn is_pos_small_const(c: f64) -> bool {
+    c.is_finite() && c.fract() == 0.0 && c >= 1.0 && c <= UINT_SAFE_BOUND
+}
+
+fn expr_produces_int(e: &Expr, int_regs: &std::collections::HashSet<u16>) -> bool {
     match e {
-        Expr::Reg(_) => true,
         Expr::Const(c) => c.is_finite() && c.fract() == 0.0 && c.abs() < 16_000_000.0,
-        Expr::Unary(UnOp::Abs | UnOp::Neg | UnOp::Trunc | UnOp::Floor | UnOp::Ceil, a) => {
-            is_integer_only_expr(a)
-        }
+        Expr::Reg(r) => *r >= PARAM_BASE || int_regs.contains(r),
+        Expr::Unary(UnOp::Trunc | UnOp::Floor | UnOp::Ceil | UnOp::Round, _) => true,
+        Expr::Unary(UnOp::Abs | UnOp::Neg, a) => expr_produces_int(a, int_regs),
         Expr::Binary(
             BinOp::Add
             | BinOp::Sub
@@ -619,19 +688,206 @@ fn is_integer_only_expr(e: &Expr) -> bool {
             | BinOp::Bitshift,
             a,
             b,
-        ) => is_integer_only_expr(a) && is_integer_only_expr(b),
+        ) => expr_produces_int(a, int_regs) && expr_produces_int(b, int_regs),
         _ => false,
     }
 }
 
-fn reroll_skeleton_tables(stmts: Vec<Stmt>) -> Vec<Stmt> {
+fn expr_produces_nonneg(e: &Expr, nonneg_regs: &std::collections::HashSet<u16>) -> bool {
+    match e {
+        Expr::Const(c) => c.is_finite() && *c >= 0.0,
+        Expr::Reg(r) => *r >= PARAM_BASE || nonneg_regs.contains(r),
+        Expr::Unary(UnOp::Abs, _) => true,
+        Expr::Unary(UnOp::Trunc | UnOp::Floor | UnOp::Ceil | UnOp::Round | UnOp::Sqrt, a) => {
+            expr_produces_nonneg(a, nonneg_regs)
+        }
+        Expr::Binary(
+            BinOp::Add | BinOp::Mul | BinOp::Mod | BinOp::Idiv | BinOp::And | BinOp::Or | BinOp::Xor,
+            a,
+            b,
+        ) => expr_produces_nonneg(a, nonneg_regs) && expr_produces_nonneg(b, nonneg_regs),
+        _ => false,
+    }
+}
+
+fn expr_produces_small_nonneg(
+    e: &Expr,
+    small_regs: &std::collections::HashSet<u16>,
+    nonneg_regs: &std::collections::HashSet<u16>,
+) -> bool {
+    match e {
+        Expr::Const(c) => is_small_nonneg_const(*c),
+        Expr::Reg(r) => *r >= PARAM_BASE || small_regs.contains(r),
+        Expr::Unary(UnOp::Trunc | UnOp::Floor | UnOp::Ceil | UnOp::Round, a) => {
+            expr_produces_small_nonneg(a, small_regs, nonneg_regs)
+        }
+        Expr::Binary(BinOp::Mod, a, b) => {
+            expr_produces_nonneg(a, nonneg_regs)
+                && matches!(b.as_ref(), Expr::Const(m) if is_pos_small_const(*m))
+        }
+        Expr::Binary(BinOp::And, a, b) => {
+            (expr_produces_nonneg(a, nonneg_regs)
+                && matches!(b.as_ref(), Expr::Const(m) if is_small_nonneg_const(*m)))
+                || (expr_produces_nonneg(b, nonneg_regs)
+                    && matches!(a.as_ref(), Expr::Const(m) if is_small_nonneg_const(*m)))
+        }
+        _ => false,
+    }
+}
+
+/// Returns true iff `e` evaluates using exact, provably non-overflowing `u32` arithmetic
+/// assuming all live registers and row parameters are in `[0, UINT_SAFE_BOUND]`,
+/// with at most `mul_budget` multiplications on any root-to-leaf path (1 mul -> `<= 2^30`).
+fn is_uint_safe_subexpr(
+    e: &Expr,
+    allowed_regs: &std::collections::HashSet<u16>,
+    mul_budget: u8,
+    depth: u8,
+) -> bool {
+    if depth > 12 {
+        return false;
+    }
+    match e {
+        Expr::Reg(r) => *r >= PARAM_BASE || allowed_regs.contains(r),
+        Expr::Const(c) => is_small_nonneg_const(*c),
+        Expr::Unary(UnOp::Abs | UnOp::Trunc | UnOp::Floor | UnOp::Ceil, a) => {
+            is_uint_safe_subexpr(a, allowed_regs, mul_budget, depth + 1)
+        }
+        Expr::Binary(BinOp::Mul, a, b) => {
+            mul_budget > 0
+                && is_uint_safe_subexpr(a, allowed_regs, mul_budget - 1, depth + 1)
+                && is_uint_safe_subexpr(b, allowed_regs, mul_budget - 1, depth + 1)
+        }
+        Expr::Binary(BinOp::Add | BinOp::And | BinOp::Or | BinOp::Xor, a, b) => {
+            is_uint_safe_subexpr(a, allowed_regs, mul_budget, depth + 1)
+                && is_uint_safe_subexpr(b, allowed_regs, mul_budget, depth + 1)
+        }
+        Expr::Binary(BinOp::Mod, a, b) => {
+            is_uint_safe_subexpr(a, allowed_regs, mul_budget, depth + 1)
+                && matches!(b.as_ref(), Expr::Const(m) if is_pos_small_const(*m))
+        }
+        _ => false,
+    }
+}
+
+/// Each assignment in an `integer_mode` skeleton must keep its output register in `[0, UINT_SAFE_BOUND]`
+/// so the loop invariant holds across arbitrarily many iterations without ever overflowing `u32`.
+fn is_uint_safe_assign_rhs(e: &Expr, allowed_regs: &std::collections::HashSet<u16>) -> bool {
+    match e {
+        Expr::Reg(r) => *r >= PARAM_BASE || allowed_regs.contains(r),
+        Expr::Const(c) => is_small_nonneg_const(*c),
+        Expr::Binary(BinOp::Mod, a, b) => {
+            matches!(b.as_ref(), Expr::Const(m) if is_pos_small_const(*m))
+                && is_uint_safe_subexpr(a, allowed_regs, 1, 0)
+        }
+        Expr::Binary(BinOp::And, a, b) => {
+            (matches!(b.as_ref(), Expr::Const(m) if is_small_nonneg_const(*m))
+                && is_uint_safe_subexpr(a, allowed_regs, 1, 0))
+                || (matches!(a.as_ref(), Expr::Const(m) if is_small_nonneg_const(*m))
+                    && is_uint_safe_subexpr(b, allowed_regs, 1, 0))
+        }
+        _ => false,
+    }
+}
+
+fn update_assign_facts(
+    assigns: &[(u16, Expr)],
+    int_regs: &mut std::collections::HashSet<u16>,
+    nonneg_regs: &mut std::collections::HashSet<u16>,
+    small_regs: &mut std::collections::HashSet<u16>,
+) {
+    // Evaluate simultaneously using pre-assignment facts
+    let updates: Vec<(u16, bool, bool, bool)> = assigns
+        .iter()
+        .map(|(r, e)| {
+            let is_i = expr_produces_int(e, int_regs);
+            let is_nn = expr_produces_nonneg(e, nonneg_regs);
+            let is_sm = expr_produces_small_nonneg(e, small_regs, nonneg_regs);
+            (*r, is_i, is_nn, is_sm)
+        })
+        .collect();
+    for (r, is_i, is_nn, is_sm) in updates {
+        if is_i {
+            int_regs.insert(r);
+        } else {
+            int_regs.remove(&r);
+        }
+        if is_nn {
+            nonneg_regs.insert(r);
+        } else {
+            nonneg_regs.remove(&r);
+        }
+        if is_sm {
+            small_regs.insert(r);
+        } else {
+            small_regs.remove(&r);
+        }
+    }
+}
+
+fn skeletons_qualify_uint(
+    skeletons: &[Vec<(u16, Expr)>],
+    rows: &[[i32; 4]],
+    int_regs: &std::collections::HashSet<u16>,
+    small_regs: &std::collections::HashSet<u16>,
+) -> bool {
+    if !rows.iter().all(|r| {
+        (0..=UINT_SAFE_BOUND_I32).contains(&r[1])
+            && (0..=UINT_SAFE_BOUND_I32).contains(&r[2])
+            && (0..=UINT_SAFE_BOUND_I32).contains(&r[3])
+    }) {
+        return false;
+    }
+    let allowed: std::collections::HashSet<u16> =
+        int_regs.intersection(small_regs).copied().collect();
+    // Every register read or written inside the loop must stay in `[0, UINT_SAFE_BOUND]` as exact uint.
+    let mut written = std::collections::HashSet::new();
+    for sk in skeletons {
+        for (r, _) in sk {
+            written.insert(*r);
+        }
+    }
+    // Any register read on iteration 0 must already be in `allowed`.
+    let mut read_regs = Vec::new();
+    for sk in skeletons {
+        for (_, e) in sk {
+            collect_regs(e, &mut read_regs);
+        }
+    }
+    if !read_regs.iter().all(|r| allowed.contains(r)) {
+        return false;
+    }
+    let mut loop_allowed = allowed;
+    loop_allowed.extend(written.iter().copied());
+    skeletons
+        .iter()
+        .all(|sk| sk.iter().all(|(_, e)| is_uint_safe_assign_rhs(e, &loop_allowed)))
+}
+
+fn reroll_skeleton_tables(stmts: Vec<Stmt>, domain: &[(f64, f64)]) -> Vec<Stmt> {
+    let mut int_regs: std::collections::HashSet<u16> = std::collections::HashSet::new();
+    let mut nonneg_regs: std::collections::HashSet<u16> = std::collections::HashSet::new();
+    let mut small_regs: std::collections::HashSet<u16> = std::collections::HashSet::new();
+    for (idx, &(d0, d1)) in domain.iter().enumerate() {
+        if d0.is_finite() && d1.is_finite() {
+            let lo = d0.min(d1);
+            let hi = d0.max(d1);
+            if lo >= 0.0 {
+                nonneg_regs.insert(idx as u16);
+                if hi <= UINT_SAFE_BOUND {
+                    small_regs.insert(idx as u16);
+                }
+            }
+        }
+    }
+
     let mut out = Vec::new();
     let mut i = 0usize;
     let n = stmts.len();
 
     while i < n {
         // Look for a contiguous run of >= 32 `Stmt::Assign` with <= 64 distinct skeletons
-        if matches!(&stmts[i], Stmt::Assign(_)) {
+        if let Stmt::Assign(ref first_assigns) = stmts[i] {
             let mut skeletons: Vec<Vec<(u16, Expr)>> = Vec::new();
             let mut rows: Vec<[i32; 4]> = Vec::new();
             let mut j = i;
@@ -658,9 +914,44 @@ fn reroll_skeleton_tables(stmts: Vec<Stmt>) -> Vec<Stmt> {
                 j += 1;
             }
             if rows.len() >= 32 {
-                let integer_mode = skeletons
-                    .iter()
-                    .all(|sk| sk.iter().all(|(_, e)| is_integer_only_expr(e)));
+                let integer_mode = skeletons_qualify_uint(&skeletons, &rows, &int_regs, &small_regs);
+                if !integer_mode && rows.len() >= 33 {
+                    // If `stmts[i]` is a preamble step that establishes exact bounded-integer
+                    // registers (e.g., `cvi`/`floor` on domain inputs), peel it off so the
+                    // remaining `>= 32` iterations can run in provably-sound `uint` mode!
+                    let mut next_int = int_regs.clone();
+                    let mut next_nn = nonneg_regs.clone();
+                    let mut next_sm = small_regs.clone();
+                    update_assign_facts(first_assigns, &mut next_int, &mut next_nn, &mut next_sm);
+                    let prev_ready = int_regs.intersection(&small_regs).count();
+                    let next_ready = next_int.intersection(&next_sm).count();
+                    if next_ready > prev_ready {
+                        int_regs = next_int;
+                        nonneg_regs = next_nn;
+                        small_regs = next_sm;
+                        out.push(stmts[i].clone());
+                        i += 1;
+                        continue;
+                    }
+                }
+                if !integer_mode {
+                    // Conservatively clear facts for registers written by a float TableLoop
+                    for sk in &skeletons {
+                        for (r, _) in sk {
+                            int_regs.remove(r);
+                            nonneg_regs.remove(r);
+                            small_regs.remove(r);
+                        }
+                    }
+                } else {
+                    for sk in &skeletons {
+                        for (r, _) in sk {
+                            int_regs.insert(*r);
+                            nonneg_regs.insert(*r);
+                            small_regs.insert(*r);
+                        }
+                    }
+                }
                 out.push(Stmt::TableLoop {
                     skeletons,
                     rows,
@@ -668,6 +959,16 @@ fn reroll_skeleton_tables(stmts: Vec<Stmt>) -> Vec<Stmt> {
                 });
                 i = j;
                 continue;
+            }
+        }
+        match &stmts[i] {
+            Stmt::Assign(assigns) => {
+                update_assign_facts(assigns, &mut int_regs, &mut nonneg_regs, &mut small_regs);
+            }
+            _ => {
+                int_regs.clear();
+                nonneg_regs.clear();
+                small_regs.clear();
             }
         }
         out.push(stmts[i].clone());
@@ -1036,6 +1337,7 @@ impl CompiledPs4 {
         s.push_str("  float R[96]; for (uint k = 0; k < 96; ++k) R[k] = 0.0f;\n");
         s.push_str("  R[0] = dx; R[1] = dy;\n");
         s.push_str("  uint pc = 0;\n");
+        s.push_str("  bool finished = false;\n");
         s.push_str("  for (uint step = 0; step < 4000000u; ++step) {\n");
         s.push_str("    int4 ins = CODE[pc++];\n");
         s.push_str("    uint h = uint(ins.x);\n");
@@ -1059,10 +1361,10 @@ impl CompiledPs4 {
         s.push_str("      case 31u: R[d] = R[a] - R[b]; break;\n");
         s.push_str("      case 32u: R[d] = R[a] * R[b]; break;\n");
         s.push_str("      case 33u: R[d] = R[a] / R[b]; break;\n");
-        s.push_str("      case 34u: { int bi = int(R[b]); R[d] = bi != 0 ? float(int(R[a]) / bi) : 0.0f; break; }\n");
-        s.push_str("      case 35u: { int bi = int(R[b]); R[d] = bi != 0 ? float(int(R[a]) % bi) : 0.0f; break; }\n");
+        s.push_str("      case 34u: { int ai = int(R[a]), bi = int(R[b]); R[d] = (bi != 0 && !(ai == INT_MIN && bi == -1)) ? float(ai / bi) : 0.0f; break; }\n");
+        s.push_str("      case 35u: { int ai = int(R[a]), bi = int(R[b]); R[d] = (bi != 0 && !(ai == INT_MIN && bi == -1)) ? float(ai % bi) : 0.0f; break; }\n");
         s.push_str("      case 36u: R[d] = pow(R[a], R[b]); break;\n");
-        s.push_str("      case 37u: R[d] = atan2(R[a], R[b]) * 57.2957795f; break;\n");
+        s.push_str("      case 37u: { float ang = atan2(R[a], R[b]) * 57.2957795f; R[d] = ang < 0.0f ? ang + 360.0f : ang; break; }\n");
         s.push_str("      case 38u: R[d] = (R[a] == R[b]) ? 1.0f : 0.0f; break;\n");
         s.push_str("      case 39u: R[d] = (R[a] != R[b]) ? 1.0f : 0.0f; break;\n");
         s.push_str("      case 40u: R[d] = (R[a] < R[b]) ? 1.0f : 0.0f; break;\n");
@@ -1072,13 +1374,15 @@ impl CompiledPs4 {
         s.push_str("      case 44u: R[d] = float(int(R[a]) & int(R[b])); break;\n");
         s.push_str("      case 45u: R[d] = float(int(R[a]) | int(R[b])); break;\n");
         s.push_str("      case 46u: R[d] = float(int(R[a]) ^ int(R[b])); break;\n");
-        s.push_str("      case 47u: { int sh = int(R[b]); R[d] = sh >= 0 ? float(int(R[a]) << sh) : float(int(uint(int(R[a])) >> uint(-sh))); break; }\n");
+        s.push_str("      case 47u: { int sh = int(R[b]); R[d] = (sh >= 0 && sh < 32) ? float(int(uint(int(R[a])) << uint(sh))) : ((sh < 0 && sh > -32) ? float(int(uint(int(R[a])) >> uint(-sh))) : 0.0f); break; }\n");
         s.push_str("      case 60u: if (R[a] == 0.0f) pc = uint(ins.y); break;\n");
         s.push_str("      case 61u: pc = uint(ins.y); break;\n");
-        s.push_str("      default: step = 4000000u; break;\n");
+        s.push_str("      default: finished = true; step = 4000000u; break;\n");
         s.push_str("    }\n  }\n");
+        s.push_str("  if (!finished) { OUT[idx] = float4(0.0f, 0.0f, 0.0f, 0.0f); return; }\n");
         for (i, &or) in self.out_regs.iter().enumerate() {
-            let (lo, hi) = self.range.get(i).copied().unwrap_or((0.0, 1.0));
+            let (r0, r1) = self.range.get(i).copied().unwrap_or((0.0, 1.0));
+            let (lo, hi) = if r0 <= r1 { (r0, r1) } else { (r1, r0) };
             let _ = writeln!(s, "  float o{i} = clamp(R[{or}], {lo:.9}f, {hi:.9}f);");
         }
         for i in self.out_regs.len()..3 {
@@ -1106,8 +1410,10 @@ impl CompiledPs4 {
         s.push_str("};\n");
         s.push_str("inline float ps_sin(float deg) { return sin(deg * 0.017453292519943295f); }\n");
         s.push_str("inline float ps_cos(float deg) { return cos(deg * 0.017453292519943295f); }\n");
-        s.push_str("inline float ps_mod(float a, float b) { int bi = int(b); return bi != 0 ? float(int(a) % bi) : 0.0f; }\n");
-        s.push_str("inline float ps_idiv(float a, float b) { int bi = int(b); return bi != 0 ? float(int(a) / bi) : 0.0f; }\n");
+        s.push_str("inline float ps_atan(float y, float x) { float a = atan2(y, x) * 57.2957795f; return a < 0.0f ? a + 360.0f : a; }\n");
+        s.push_str("inline float ps_mod(float a, float b) { int ai = int(a), bi = int(b); return (bi != 0 && !(ai == INT_MIN && bi == -1)) ? float(ai % bi) : 0.0f; }\n");
+        s.push_str("inline float ps_idiv(float a, float b) { int ai = int(a), bi = int(b); return (bi != 0 && !(ai == INT_MIN && bi == -1)) ? float(ai / bi) : 0.0f; }\n");
+        s.push_str("inline float ps_bitshift(float a, float b) { int sh = int(b); return (sh >= 0 && sh < 32) ? float(int(uint(int(a)) << uint(sh))) : ((sh < 0 && sh > -32) ? float(int(uint(int(a)) >> uint(-sh))) : 0.0f); }\n");
         s.push_str("kernel void ps4_shade(\n");
         s.push_str("  constant Params& P [[buffer(0)]],\n");
         s.push_str("  device float4* OUT [[buffer(1)]],\n");
@@ -1134,7 +1440,8 @@ impl CompiledPs4 {
         }
 
         for (i, &or) in self.out_regs.iter().enumerate() {
-            let (lo, hi) = self.range.get(i).copied().unwrap_or((0.0, 1.0));
+            let (r0, r1) = self.range.get(i).copied().unwrap_or((0.0, 1.0));
+            let (lo, hi) = if r0 <= r1 { (r0, r1) } else { (r1, r0) };
             let _ = writeln!(s, "  float o{i} = clamp(r{or}, {lo:.9}f, {hi:.9}f);");
         }
         for i in self.out_regs.len()..3 {
@@ -1211,7 +1518,8 @@ impl CompiledPs4 {
             emit_msl_df_stmt(st, &mut s, &mut loop_id, "  ")?;
         }
         for (i, &or) in self.out_regs.iter().enumerate() {
-            let (lo, hi) = self.range.get(i).copied().unwrap_or((0.0, 1.0));
+            let (r0, r1) = self.range.get(i).copied().unwrap_or((0.0, 1.0));
+            let (lo, hi) = if r0 <= r1 { (r0, r1) } else { (r1, r0) };
             let _ = writeln!(s, "  float o{i} = clamp(r{or}.x + r{or}.y, {lo:.9}f, {hi:.9}f);");
         }
         for i in self.out_regs.len()..3 {
@@ -1300,7 +1608,7 @@ impl CompiledPs4 {
                                     let (lo, hi) = self.range.get(i).copied().unwrap_or((0.0, 1.0));
                                     let v = regs[or as usize][l];
                                     res[i] = if v.is_finite() {
-                                        v.clamp(lo, hi) as f32
+                                        crate::function::clamp_unordered(v, lo, hi) as f32
                                     } else {
                                         0.0
                                     };
@@ -1320,6 +1628,7 @@ impl CompiledPs4 {
             let row_count = chunk.len() / bw;
             {
                     let mut regs = vec![0.0f64; self.num_regs.max(4)];
+                    let mut tmp = vec![0.0f64; self.num_regs.max(32)];
                     for dy_i in 0..row_count {
                         let py = (y0 + row_start + dy_i) as f64 + 0.5;
                         for dx_i in 0..bw {
@@ -1337,13 +1646,13 @@ impl CompiledPs4 {
                             for r in 2..regs.len() {
                                 regs[r] = 0.0;
                             }
-                            exec_stmts_cpu(&self.stmts, &mut regs);
+                            exec_stmts_cpu(&self.stmts, &mut regs, &mut tmp);
                             let mut res = [0.0f32, 0.0, 0.0, 1.0];
                             for (i, &or) in self.out_regs.iter().enumerate().take(3) {
                                 let (lo, hi) = self.range.get(i).copied().unwrap_or((0.0, 1.0));
                                 let v = regs[or as usize];
                                 res[i] = if v.is_finite() {
-                                    v.clamp(lo, hi) as f32
+                                    crate::function::clamp_unordered(v, lo, hi) as f32
                                 } else {
                                     0.0
                                 };
@@ -2269,11 +2578,7 @@ fn eval_flat_ops_n(ops: &[FlatOp], regs: &mut [[f64; FLAT_W]], n: usize) {
                     let pb = (*base.add(b as usize)).as_ptr();
                     let pd = (*base.add(dst as usize)).as_mut_ptr();
                     for l in 0..n {
-                        *pd.add(l) = if *pa.add(l) != 0.0 && *pb.add(l) != 0.0 {
-                            1.0
-                        } else {
-                            0.0
-                        };
+                        *pd.add(l) = ((*pa.add(l) as i64) & (*pb.add(l) as i64)) as f64;
                     }
                 }
                 FlatOp::Or { dst, a, b } => {
@@ -2281,11 +2586,7 @@ fn eval_flat_ops_n(ops: &[FlatOp], regs: &mut [[f64; FLAT_W]], n: usize) {
                     let pb = (*base.add(b as usize)).as_ptr();
                     let pd = (*base.add(dst as usize)).as_mut_ptr();
                     for l in 0..n {
-                        *pd.add(l) = if *pa.add(l) != 0.0 || *pb.add(l) != 0.0 {
-                            1.0
-                        } else {
-                            0.0
-                        };
+                        *pd.add(l) = ((*pa.add(l) as i64) | (*pb.add(l) as i64)) as f64;
                     }
                 }
                 FlatOp::Not { dst, a } => {
@@ -3201,15 +3502,15 @@ fn emit_msl_df_expr(e: &Expr) -> Option<String> {
                 BinOp::Mul => format!("df_mul({sa}, {sb})"),
                 BinOp::Div => format!("df_div({sa}, {sb})"),
                 BinOp::Exp => format!("df_from(pow(({sa}).x, ({sb}).x))"),
-                BinOp::Atan => format!("df_from(atan2(({sa}).x, ({sb}).x) * 57.2957795f)"),
+                BinOp::Atan => format!("df_from((atan2(({sa}).x, ({sb}).x) * 57.2957795f < 0.0f ? atan2(({sa}).x, ({sb}).x) * 57.2957795f + 360.0f : atan2(({sa}).x, ({sb}).x) * 57.2957795f))"),
                 BinOp::Eq => format!("df_from(df_cmp_val({sa}, {sb}) == 0.0f ? 1.0f : 0.0f)"),
                 BinOp::Ne => format!("df_from(df_cmp_val({sa}, {sb}) != 0.0f ? 1.0f : 0.0f)"),
                 BinOp::Lt => format!("df_from(df_cmp_val({sa}, {sb}) < 0.0f ? 1.0f : 0.0f)"),
                 BinOp::Le => format!("df_from(df_cmp_val({sa}, {sb}) <= 0.0f ? 1.0f : 0.0f)"),
                 BinOp::Gt => format!("df_from(df_cmp_val({sa}, {sb}) > 0.0f ? 1.0f : 0.0f)"),
                 BinOp::Ge => format!("df_from(df_cmp_val({sa}, {sb}) >= 0.0f ? 1.0f : 0.0f)"),
-                BinOp::And => format!("df_from((({sa}).x != 0.0f && ({sb}).x != 0.0f) ? 1.0f : 0.0f)"),
-                BinOp::Or => format!("df_from((({sa}).x != 0.0f || ({sb}).x != 0.0f) ? 1.0f : 0.0f)"),
+                BinOp::And => format!("df_from(float(int(({sa}).x) & int(({sb}).x)))"),
+                BinOp::Or => format!("df_from(float(int(({sa}).x) | int(({sb}).x)))"),
                 _ => return None,
             })
         }
@@ -3274,16 +3575,29 @@ fn emit_msl_expr(e: &Expr, int_mode: bool) -> Option<String> {
             let sa = emit_msl_expr(a, int_mode)?;
             let sb = emit_msl_expr(b, int_mode)?;
             if int_mode {
+                let const_pos_b = matches!(b.as_ref(), Expr::Const(c) if *c >= 1.0 && c.fract() == 0.0);
                 return Some(match op {
                     BinOp::Add => format!("({sa} + {sb})"),
                     BinOp::Sub => format!("({sa} - {sb})"),
                     BinOp::Mul => format!("({sa} * {sb})"),
-                    BinOp::Mod => format!("({sa} % {sb})"),
-                    BinOp::Idiv => format!("({sa} / {sb})"),
+                    BinOp::Mod => {
+                        if const_pos_b {
+                            format!("({sa} % {sb})")
+                        } else {
+                            format!("(({sb}) != 0u ? ({sa} % {sb}) : 0u)")
+                        }
+                    }
+                    BinOp::Idiv => {
+                        if const_pos_b {
+                            format!("({sa} / {sb})")
+                        } else {
+                            format!("(({sb}) != 0u ? ({sa} / {sb}) : 0u)")
+                        }
+                    }
                     BinOp::And => format!("({sa} & {sb})"),
                     BinOp::Or => format!("({sa} | {sb})"),
                     BinOp::Xor => format!("({sa} ^ {sb})"),
-                    BinOp::Bitshift => format!("(int({sb}) >= 0 ? ({sa} << uint({sb})) : ({sa} >> uint(-int({sb}))))"),
+                    BinOp::Bitshift => format!("(int({sb}) >= 0 ? (int({sb}) >= 32 ? 0u : ({sa} << uint({sb}))) : (-int({sb}) >= 32 ? 0u : ({sa} >> uint(-int({sb})))))"),
                     _ => return None,
                 });
             }
@@ -3295,7 +3609,7 @@ fn emit_msl_expr(e: &Expr, int_mode: bool) -> Option<String> {
                 BinOp::Idiv => format!("ps_idiv({sa}, {sb})"),
                 BinOp::Mod => format!("ps_mod({sa}, {sb})"),
                 BinOp::Exp => format!("pow({sa}, {sb})"),
-                BinOp::Atan => format!("(atan2({sa}, {sb}) * 57.2957795f)"),
+                BinOp::Atan => format!("ps_atan({sa}, {sb})"),
                 BinOp::Eq => format!("(({sa}) == ({sb}) ? 1.0f : 0.0f)"),
                 BinOp::Ne => format!("(({sa}) != ({sb}) ? 1.0f : 0.0f)"),
                 BinOp::Lt => format!("(({sa}) < ({sb}) ? 1.0f : 0.0f)"),
@@ -3305,17 +3619,19 @@ fn emit_msl_expr(e: &Expr, int_mode: bool) -> Option<String> {
                 BinOp::And => format!("float(int({sa}) & int({sb}))"),
                 BinOp::Or => format!("float(int({sa}) | int({sb}))"),
                 BinOp::Xor => format!("float(int({sa}) ^ int({sb}))"),
-                BinOp::Bitshift => format!("float(int({sa}) << int({sb}))"),
+                BinOp::Bitshift => format!("ps_bitshift({sa}, {sb})"),
             })
         }
     }
 }
 
-fn exec_stmts_cpu(stmts: &[Stmt], regs: &mut [f64]) {
-    let mut tmp = [0.0f64; 32];
+fn exec_stmts_cpu(stmts: &[Stmt], regs: &mut [f64], tmp: &mut Vec<f64>) {
     for st in stmts {
         match st {
             Stmt::Assign(assigns) => {
+                if tmp.len() < assigns.len() {
+                    tmp.resize(assigns.len(), 0.0);
+                }
                 for (k, (_, e)) in assigns.iter().enumerate() {
                     tmp[k] = eval_expr_cpu(e, regs, &[0; 4]);
                 }
@@ -3329,9 +3645,9 @@ fn exec_stmts_cpu(stmts: &[Stmt], regs: &mut [f64]) {
                 else_body,
             } => {
                 if eval_expr_cpu(cond, regs, &[0; 4]) != 0.0 {
-                    exec_stmts_cpu(then_body, regs);
+                    exec_stmts_cpu(then_body, regs, tmp);
                 } else if !else_body.is_empty() {
-                    exec_stmts_cpu(else_body, regs);
+                    exec_stmts_cpu(else_body, regs, tmp);
                 }
             }
             Stmt::Repeat { count, body } => {
@@ -3346,7 +3662,7 @@ fn exec_stmts_cpu(stmts: &[Stmt], regs: &mut [f64]) {
                             if let Stmt::If { cond, then_body, .. } = s {
                                 if eval_expr_cpu(cond, regs, &[0; 4]) != 0.0 {
                                     changed = true;
-                                    exec_stmts_cpu(then_body, regs);
+                                    exec_stmts_cpu(then_body, regs, tmp);
                                 }
                             }
                         }
@@ -3356,7 +3672,7 @@ fn exec_stmts_cpu(stmts: &[Stmt], regs: &mut [f64]) {
                     }
                 } else {
                     for _ in 0..*count {
-                        exec_stmts_cpu(body, regs);
+                        exec_stmts_cpu(body, regs, tmp);
                     }
                 }
             }
@@ -3365,6 +3681,9 @@ fn exec_stmts_cpu(stmts: &[Stmt], regs: &mut [f64]) {
             } => {
                 for row in rows {
                     let sk = &skeletons[row[0] as usize];
+                    if tmp.len() < sk.len() {
+                        tmp.resize(sk.len(), 0.0);
+                    }
                     for (k, (_, e)) in sk.iter().enumerate() {
                         tmp[k] = eval_expr_cpu(e, regs, row);
                     }
@@ -3411,11 +3730,11 @@ fn eval_expr_cpu(e: &Expr, regs: &[f64], row: &[i32; 4]) -> f64 {
                 BinOp::Div => if y != 0.0 { x / y } else { 0.0 },
                 BinOp::Idiv => {
                     let yi = y.trunc() as i64;
-                    if yi != 0 { (x.trunc() as i64 / yi) as f64 } else { 0.0 }
+                    if yi != 0 { (x.trunc() as i64).wrapping_div(yi) as f64 } else { 0.0 }
                 }
                 BinOp::Mod => {
                     let yi = y.trunc() as i64;
-                    if yi != 0 { (x.trunc() as i64 % yi) as f64 } else { 0.0 }
+                    if yi != 0 { (x.trunc() as i64).wrapping_rem(yi) as f64 } else { 0.0 }
                 }
                 BinOp::Exp => x.powf(y),
                 BinOp::Atan => {

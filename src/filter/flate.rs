@@ -1122,8 +1122,9 @@ fn inflate_raw_serial_into(
 }
 
 /// Streaming zlib/raw-deflate decompressor using a fixed 64 KB sliding ring buffer.
-/// Emits decoded bytes to `on_chunk` without ever materializing multi-gigabyte streams in RAM!
-pub fn inflate_zlib_streaming<F>(input: &[u8], on_chunk: F) -> Result<()>
+/// Emits decoded bytes to `on_chunk` without ever materializing multi-gigabyte streams in RAM,
+/// enforcing a strict `max_out` byte ceiling to prevent unbounded decompression bombs!
+pub fn inflate_zlib_streaming<F>(input: &[u8], max_out: u64, on_chunk: F) -> Result<()>
 where
     F: FnMut(&[u8]) -> Result<()>,
 {
@@ -1153,13 +1154,13 @@ where
             .map(|t| t.get())
             .unwrap_or(1);
         if n_threads >= 2 {
-            return inflate_raw_streaming_parallel(payload, n_threads, on_chunk);
+            return inflate_raw_streaming_parallel(payload, n_threads, max_out, on_chunk);
         }
     }
-    inflate_raw_streaming_serial(payload, on_chunk)
+    inflate_raw_streaming_serial(payload, max_out, on_chunk)
 }
 
-fn inflate_raw_streaming_serial<F>(payload: &[u8], mut on_chunk: F) -> Result<()>
+fn inflate_raw_streaming_serial<F>(payload: &[u8], max_out: u64, mut on_chunk: F) -> Result<()>
 where
     F: FnMut(&[u8]) -> Result<()>,
 {
@@ -1168,11 +1169,14 @@ where
     let mut win = vec![0u8; 65536];
     let mut wpos = 0usize; // position in win [0..65536)
     let mut emitted_up_to = 0usize;
-    let mut total_written = 0usize;
+    let mut total_written = 0u64;
     let mut fixed_tables: Option<(HuffTable, HuffTable)> = None;
 
     macro_rules! flush_if_needed {
         () => {
+            if total_written > max_out {
+                return Err(PdfError::Limit("flate: streaming output exceeds limit".into()));
+            }
             if wpos >= 32768 && emitted_up_to == 0 {
                 on_chunk(&win[0..32768])?;
                 emitted_up_to = 32768;
@@ -1249,7 +1253,7 @@ where
                         }
                         let dist = DIST_BASE[dsym] as usize
                             + br.read_bits(DIST_EXTRA[dsym] as u32)? as usize;
-                        if dist == 0 || dist > total_written || dist > 32768 {
+                        if dist == 0 || (dist as u64) > total_written || dist > 32768 {
                             return Err(PdfError::Syntax("flate: distance out of range".into()));
                         }
                         let mut src = (wpos.wrapping_sub(dist)) & 0xffff;
@@ -3695,6 +3699,7 @@ where
 fn inflate_raw_streaming_parallel<F>(
     payload: &[u8],
     n_threads: usize,
+    max_out: u64,
     mut on_chunk: F,
 ) -> Result<()>
 where
@@ -3711,6 +3716,7 @@ where
     let mut cur_bit = 0usize;
     let mut finished = false;
     let mut seg_idx = 0usize;
+    let mut total_emitted = 0u64;
 
     while !finished && seg_idx < total_segs {
         let batch_n = n_threads.min(total_segs - seg_idx);
@@ -3752,6 +3758,8 @@ where
         let k = starts.len();
 
         // Decode all `k` segments in this batch in parallel!
+        let rem_budget = max_out.saturating_sub(total_emitted);
+        let per_seg_cap = (rem_budget.min(512 * 1024 * 1024) as usize).max(1);
         let mut results: Vec<Result<SpecChunk>> = Vec::with_capacity(k);
         std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(k);
@@ -3760,7 +3768,7 @@ where
                 let sp = if i + 1 < k { starts[i + 1] } else { next_batch_stop };
                 let has_pre = i > 0 || cur_bit > 0;
                 handles.push(s.spawn(move || {
-                    decode_chunk_speculative(payload, st, sp, has_pre, 512 * 1024 * 1024)
+                    decode_chunk_speculative(payload, st, sp, has_pre, per_seg_cap)
                 }));
             }
             for h in handles {
@@ -3786,6 +3794,10 @@ where
                         }
                     }
                     if !sc.data.is_empty() {
+                        total_emitted = total_emitted.saturating_add(sc.data.len() as u64);
+                        if total_emitted > max_out {
+                            return Err(PdfError::Limit("flate: streaming output exceeds limit".into()));
+                        }
                         push_window(&mut win, &mut win_len, &sc.data);
                         on_chunk(&sc.data)?;
                     }
@@ -3797,15 +3809,20 @@ where
             }
             // Serial catchup to next boundary
             let target_stop = if i + 1 < k { starts[i + 1] } else { next_batch_stop };
+            let serial_cap = max_out.saturating_sub(total_emitted).min(512 * 1024 * 1024) as usize;
             let (buf, eb, hs, hbf) = decode_serial_with_window(
                 payload,
                 prev_end_bit,
                 target_stop,
                 &win,
                 win_len,
-                512 * 1024 * 1024,
+                serial_cap,
             )?;
             if !buf.is_empty() {
+                total_emitted = total_emitted.saturating_add(buf.len() as u64);
+                if total_emitted > max_out {
+                    return Err(PdfError::Limit("flate: streaming output exceeds limit".into()));
+                }
                 push_window(&mut win, &mut win_len, &buf);
                 on_chunk(&buf)?;
             }
@@ -3819,15 +3836,20 @@ where
     }
 
     if !finished {
+        let serial_cap = max_out.saturating_sub(total_emitted).min(512 * 1024 * 1024) as usize;
         let (buf, _, _, _) = decode_serial_with_window(
             payload,
             cur_bit,
             usize::MAX,
             &win,
             win_len,
-            512 * 1024 * 1024,
+            serial_cap,
         )?;
         if !buf.is_empty() {
+            total_emitted = total_emitted.saturating_add(buf.len() as u64);
+            if total_emitted > max_out {
+                return Err(PdfError::Limit("flate: streaming output exceeds limit".into()));
+            }
             on_chunk(&buf)?;
         }
     }
@@ -3862,7 +3884,7 @@ pub fn apply_predictor(
     }
 
     if predictor == 2 {
-        // TIFF Predictor 2 (horizontal differencing)
+        // TIFF Predictor 2 (horizontal differencing, ISO 32000-1 §7.4.4.4)
         let mut out = data;
         if bpc == 8 {
             for row in out.chunks_mut(row_bytes) {
@@ -3882,17 +3904,35 @@ pub fn apply_predictor(
                     i += 2;
                 }
             }
+        } else if bpc == 1 || bpc == 2 || bpc == 4 {
+            let mask = (1u8 << bpc) - 1;
+            let mut prev = vec![0u8; colors];
+            for row in out.chunks_mut(row_bytes) {
+                prev.fill(0);
+                let total_bits = row.len() * 8;
+                let max_cols = columns.min(total_bits / bits_per_pixel);
+                let mut bit_pos = 0usize;
+                for _col in 0..max_cols {
+                    for c in 0..colors {
+                        let byte_i = bit_pos >> 3;
+                        let shift = 8 - bpc - (bit_pos & 7);
+                        let diff = (row[byte_i] >> shift) & mask;
+                        let val = diff.wrapping_add(prev[c]) & mask;
+                        prev[c] = val;
+                        row[byte_i] = (row[byte_i] & !(mask << shift)) | (val << shift);
+                        bit_pos += bpc;
+                    }
+                }
+            }
         }
         return Ok(out);
     }
 
     if (10..=15).contains(&predictor) {
         // PNG predictors: each scanline starts with a 1-byte filter type.
-        // Zero-copy direct output buffer (no intermediate `cur_row`/`prev_row` copies!),
-        // hoist `i < bpp` out of inner loops, and register-carried `bpp == 3` fast-paths!
-        let stride = row_bytes + 1;
-        let nrows = (data.len() + stride - 1) / stride;
-        let mut out = vec![0u8; nrows.saturating_mul(row_bytes)];
+        // Capacity is bounded strictly by `data.len()` (never `nrows * row_bytes`, which could
+        // allocate gigabytes for a tiny stream with a huge `/Columns` header!).
+        let mut out = Vec::with_capacity(data.len());
 
         let mut offset = 0usize;
         let mut out_len = 0usize;

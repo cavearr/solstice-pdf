@@ -64,7 +64,7 @@ impl Type1Font {
             }
             if len1 >= after_eexec && len1 < data.len() {
                 let e2 = if len2 > 0 {
-                    (len1 + len2).min(data.len())
+                    len1.saturating_add(len2).min(data.len())
                 } else {
                     data.len()
                 };
@@ -74,7 +74,7 @@ impl Type1Font {
             }
         } else if len1 > 0 && len1 < data.len() {
             let e2 = if len2 > 0 {
-                (len1 + len2).min(data.len())
+                len1.saturating_add(len2).min(data.len())
             } else {
                 data.len()
             };
@@ -105,6 +105,32 @@ impl Type1Font {
     }
 
     pub fn glyph_outline_1000(&self, name: &str) -> (Path, f64) {
+        let (raw_path, raw_w) = self.glyph_outline_unscaled(name, 0);
+        let fm = self.font_matrix;
+        let is_std_1000 = (fm[0] - 0.001).abs() < 1e-9
+            && fm[1].abs() < 1e-9
+            && fm[2].abs() < 1e-9
+            && (fm[3] - 0.001).abs() < 1e-9
+            && fm[4].abs() < 1e-9
+            && fm[5].abs() < 1e-9;
+        if is_std_1000 {
+            (raw_path, raw_w)
+        } else {
+            let m = crate::render::state::Matrix([
+                fm[0] * 1000.0,
+                fm[1] * 1000.0,
+                fm[2] * 1000.0,
+                fm[3] * 1000.0,
+                fm[4] * 1000.0,
+                fm[5] * 1000.0,
+            ]);
+            let mut scaled = Path::new();
+            scaled.extend_transformed(&raw_path, m);
+            (scaled, raw_w * fm[0] * 1000.0)
+        }
+    }
+
+    fn glyph_outline_unscaled(&self, name: &str, seac_depth: usize) -> (Path, f64) {
         let Some(cs) = self.charstrings.get(name) else {
             return (Path::new(), 500.0);
         };
@@ -118,31 +144,11 @@ impl Type1Font {
             width: 500.0,
             in_flex: false,
             flex_pts: Vec::new(),
+            seac_depth,
             steps: 0,
         };
         runner.exec(cs, 0);
-        let fm = self.font_matrix;
-        let is_std_1000 = (fm[0] - 0.001).abs() < 1e-9
-            && fm[1].abs() < 1e-9
-            && fm[2].abs() < 1e-9
-            && (fm[3] - 0.001).abs() < 1e-9
-            && fm[4].abs() < 1e-9
-            && fm[5].abs() < 1e-9;
-        if is_std_1000 {
-            (runner.path, runner.width)
-        } else {
-            let m = crate::render::state::Matrix([
-                fm[0] * 1000.0,
-                fm[1] * 1000.0,
-                fm[2] * 1000.0,
-                fm[3] * 1000.0,
-                fm[4] * 1000.0,
-                fm[5] * 1000.0,
-            ]);
-            let mut scaled = Path::new();
-            scaled.extend_transformed(&runner.path, m);
-            (scaled, runner.width * fm[0] * 1000.0)
-        }
+        (runner.path, runner.width)
     }
 }
 
@@ -278,8 +284,9 @@ fn parse_t1_subrs(data: &[u8], len_iv: usize) -> Vec<Vec<u8>> {
             }
             let blen: usize = std::str::from_utf8(&data[s2..pos])
                 .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&b| b <= data.len())
+                .unwrap_or(usize::MAX);
             // Skip RD or -| and single space
             while pos < end_limit && data[pos].is_ascii_whitespace() {
                 pos += 1;
@@ -290,16 +297,18 @@ fn parse_t1_subrs(data: &[u8], len_iv: usize) -> Vec<Vec<u8>> {
             if pos < end_limit {
                 pos += 1;
             }
-            if idx < 4096 && pos + blen <= end_limit {
-                if idx >= subrs.len() {
-                    subrs.resize(idx + 1, Vec::new());
+            if idx < 4096 {
+                if let Some(slice_end) = pos.checked_add(blen).filter(|&e| e <= end_limit) {
+                    if idx >= subrs.len() {
+                        subrs.resize(idx + 1, Vec::new());
+                    }
+                    let dec = t1_decrypt(&data[pos..slice_end], 4330, len_iv);
+                    // Preserve first/hi-res subr definition if a font defines a second low-res `/Subrs` block
+                    if subrs[idx].is_empty() || dec.len() > subrs[idx].len() {
+                        subrs[idx] = dec;
+                    }
+                    pos = slice_end;
                 }
-                let dec = t1_decrypt(&data[pos..pos + blen], 4330, len_iv);
-                // Preserve first/hi-res subr definition if a font defines a second low-res `/Subrs` block
-                if subrs[idx].is_empty() || dec.len() > subrs[idx].len() {
-                    subrs[idx] = dec;
-                }
-                pos += blen;
             }
         } else {
             pos += 1;
@@ -357,10 +366,10 @@ fn parse_t1_charstrings(data: &[u8], len_iv: usize) -> HashMap<String, Vec<u8>> 
         if pos < data.len() {
             pos += 1;
         }
-        if pos + blen <= data.len() {
-            let dec = t1_decrypt(&data[pos..pos + blen], 4330, len_iv);
+        if let Some(slice_end) = pos.checked_add(blen).filter(|&e| e <= data.len()) {
+            let dec = t1_decrypt(&data[pos..slice_end], 4330, len_iv);
             map.insert(name, dec);
-            pos += blen;
+            pos = slice_end;
         } else {
             break;
         }
@@ -378,6 +387,7 @@ struct Type1Runner<'a> {
     width: f64,
     in_flex: bool,
     flex_pts: Vec<(f64, f64)>,
+    seac_depth: usize,
     steps: usize,
 }
 
@@ -456,10 +466,12 @@ impl<'a> Type1Runner<'a> {
                 10 => {
                     // callsubr
                     if let Some(v) = self.stack.pop() {
-                        let idx = v as usize;
-                        if idx < self.font.subrs.len() {
-                            let sub = &self.font.subrs[idx];
-                            self.exec(sub, depth + 1);
+                        if v >= 0.0 && v.is_finite() {
+                            let idx = v as usize;
+                            if idx < self.font.subrs.len() {
+                                let sub = &self.font.subrs[idx];
+                                self.exec(sub, depth + 1);
+                            }
                         }
                     }
                 }
@@ -472,6 +484,46 @@ impl<'a> Type1Runner<'a> {
                     i += 1;
                     match esc {
                         0 | 1 | 2 => self.stack.clear(), // dotsection / vstem3 / hstem3
+                        6 => {
+                            // seac (Adobe Type 1 Black Book §6.3): asb adx ady bchar achar seac
+                            if self.stack.len() >= 5 && self.seac_depth < 2 {
+                                let asb = self.stack[0];
+                                let adx = self.stack[1];
+                                let ady = self.stack[2];
+                                let bchar = self.stack[3].clamp(0.0, 255.0) as u8;
+                                let achar = self.stack[4].clamp(0.0, 255.0) as u8;
+                                if let Some(bname) = crate::font::cff::std_encoding_name(bchar) {
+                                    let (bp, bw) = self
+                                        .font
+                                        .glyph_outline_unscaled(bname, self.seac_depth + 1);
+                                    self.path.extend_transformed(
+                                        &bp,
+                                        crate::render::state::Matrix::IDENTITY,
+                                    );
+                                    if self.width == 500.0 && bw != 500.0 {
+                                        self.width = bw;
+                                    }
+                                }
+                                if let Some(aname) = crate::font::cff::std_encoding_name(achar) {
+                                    let (ap, _) = self
+                                        .font
+                                        .glyph_outline_unscaled(aname, self.seac_depth + 1);
+                                    self.path.extend_transformed(
+                                        &ap,
+                                        crate::render::state::Matrix([
+                                            1.0,
+                                            0.0,
+                                            0.0,
+                                            1.0,
+                                            adx - asb,
+                                            ady,
+                                        ]),
+                                    );
+                                }
+                            }
+                            self.stack.clear();
+                            return;
+                        }
                         7 => {
                             // sbw
                             if self.stack.len() >= 4 {

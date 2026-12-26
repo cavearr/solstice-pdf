@@ -175,6 +175,9 @@ pub fn flatten_ops_into(ops: &[PathOp], ctm: Matrix, tol: f64, out: &mut Vec<Sub
         idx
     };
 
+    const MAX_FLATTEN_PTS: usize = 4_000_000;
+    let mut total_pts = 0usize;
+
     for &op in ops {
         match op {
             PathOp::MoveTo(x, y) => {
@@ -186,6 +189,7 @@ pub fn flatten_ops_into(ops: &[PathOp], ctm: Matrix, tol: f64, out: &mut Vec<Sub
                 let p = ctm.transform(x, y);
                 let idx = ensure_subpath(out, &mut used);
                 out[idx].pts.push(p);
+                total_pts += 1;
                 active = Some(idx);
             }
             PathOp::LineTo(x, y) => {
@@ -199,13 +203,21 @@ pub fn flatten_ops_into(ops: &[PathOp], ctm: Matrix, tol: f64, out: &mut Vec<Sub
                     }
                 };
                 out[idx].pts.push(p);
+                total_pts += 1;
             }
             PathOp::QuadTo(x1, y1, x2, y2) => {
                 let p1 = ctm.transform(x1, y1);
                 let p2 = ctm.transform(x2, y2);
                 if let Some(ai) = active {
-                    let p0 = *out[ai].pts.last().unwrap_or(&p1);
-                    flatten_quad(p0, p1, p2, tol2, 0, &mut out[ai].pts);
+                    if total_pts >= MAX_FLATTEN_PTS {
+                        out[ai].pts.push(p2);
+                        total_pts += 1;
+                    } else {
+                        let before = out[ai].pts.len();
+                        let p0 = *out[ai].pts.last().unwrap_or(&p1);
+                        flatten_quad(p0, p1, p2, tol2, 0, &mut out[ai].pts);
+                        total_pts += out[ai].pts.len() - before;
+                    }
                 }
             }
             PathOp::CubicTo(x1, y1, x2, y2, x3, y3) => {
@@ -213,8 +225,15 @@ pub fn flatten_ops_into(ops: &[PathOp], ctm: Matrix, tol: f64, out: &mut Vec<Sub
                 let p2 = ctm.transform(x2, y2);
                 let p3 = ctm.transform(x3, y3);
                 if let Some(ai) = active {
-                    let p0 = *out[ai].pts.last().unwrap_or(&p1);
-                    flatten_cubic(p0, p1, p2, p3, tol2, 0, &mut out[ai].pts);
+                    if total_pts >= MAX_FLATTEN_PTS {
+                        out[ai].pts.push(p3);
+                        total_pts += 1;
+                    } else {
+                        let before = out[ai].pts.len();
+                        let p0 = *out[ai].pts.last().unwrap_or(&p1);
+                        flatten_cubic(p0, p1, p2, p3, tol2, 0, &mut out[ai].pts);
+                        total_pts += out[ai].pts.len() - before;
+                    }
                 }
             }
             PathOp::Close => {
@@ -269,13 +288,32 @@ fn flatten_cubic(
     depth: u32,
     out: &mut Vec<(f64, f64)>,
 ) {
+    // Guard against extreme coordinates (> 1e12) or non-finite values whose squared error overflows
+    // to `+Inf`/`NaN` and would otherwise force 2^12 = 4096 subdivisions per curve.
+    let max_coord = p0.0.abs().max(p0.1.abs()).max(p1.0.abs()).max(p1.1.abs())
+        .max(p2.0.abs()).max(p2.1.abs()).max(p3.0.abs()).max(p3.1.abs());
+    let max_depth = if max_coord > 1e6 { 3 } else { 12 };
+    if depth >= max_depth
+        || !p0.0.is_finite()
+        || !p0.1.is_finite()
+        || !p1.0.is_finite()
+        || !p1.1.is_finite()
+        || !p2.0.is_finite()
+        || !p2.1.is_finite()
+        || !p3.0.is_finite()
+        || !p3.1.is_finite()
+        || max_coord > 1e12
+    {
+        out.push(p3);
+        return;
+    }
     // Wang's flatness metric: max(|p0 - 2p1 + p2|, |p1 - 2p2 + p3|)
     let d1x = 3.0 * p1.0 - 2.0 * p0.0 - p3.0;
     let d1y = 3.0 * p1.1 - 2.0 * p0.1 - p3.1;
     let d2x = 3.0 * p2.0 - p0.0 - 2.0 * p3.0;
     let d2y = 3.0 * p2.1 - p0.1 - 2.0 * p3.1;
     let err2 = (d1x * d1x + d1y * d1y).max(d2x * d2x + d2y * d2y);
-    if depth >= 12 || err2 <= 16.0 * tol2 {
+    if !err2.is_finite() || err2 <= 16.0 * tol2 {
         out.push(p3);
         return;
     }
@@ -486,12 +524,25 @@ pub fn dash_subpaths_into(
                 (0.0, 1.0)
             };
 
-            let inv_len = 1.0 / seg_len;
-            let ux = dx * inv_len;
-            let uy = dy * inv_len;
-
             let dist_start = t_start * seg_len;
-            let dist_end = t_end * seg_len;
+            // Re-anchor on clipped endpoints `(q0, q1)` with `local_dist` in `[0.0, vis_len]` so
+            // huge off-screen coordinates (e.g. `-1e18`) preserve full 53-bit IEEE-754 mantissa
+            // precision on screen and never stall when `step < 0.5 ULP(dist_start)`!
+            let q0 = (p0.0 + t_start * dx, p0.1 + t_start * dy);
+            let q1 = (p0.0 + t_end * dx, p0.1 + t_end * dy);
+            let vdx = q1.0 - q0.0;
+            let vdy = q1.1 - q0.1;
+            let vis_len = (vdx * vdx + vdy * vdy).sqrt();
+            if !vis_len.is_finite() {
+                arc_phase = (arc_phase + seg_len.rem_euclid(period)).rem_euclid(period);
+                continue;
+            }
+            let (ux, uy) = if vis_len > 1e-12 {
+                (vdx / vis_len, vdy / vis_len)
+            } else {
+                let inv_len = 1.0 / seg_len;
+                (dx * inv_len, dy * inv_len)
+            };
 
             // Skip off-screen prefix in O(1) while preserving exact dash phase
             if dist_start > 1e-12 {
@@ -499,22 +550,23 @@ pub fn dash_subpaths_into(
                     push_dash(&cur_pts, false, out, &mut used);
                     cur_pts.clear();
                 }
-                let st = locate_dash_state(pat, period, arc_phase + dist_start);
+                let phase_at_q0 = (arc_phase + dist_start.rem_euclid(period)).rem_euclid(period);
+                let st = locate_dash_state(pat, period, phase_at_q0);
                 idx = st.0;
                 dash_rem = st.1;
                 is_on = st.2;
             }
 
-            let mut dist = dist_start;
-            while dist < dist_end - 1e-12 && used < MAX_DASHES {
+            let mut local_dist = 0.0f64;
+            while local_dist < vis_len - 1e-12 && used < MAX_DASHES {
                 if is_on && dash_rem <= 1e-12 {
                     // ISO 32000 §8.4.3.6: zero-length ON dash (e.g. `[0 gap] phase d` with round cap `1 J`)
-                    // emits a degenerate zero-length subpath `[pt, pt]` at `dist`.
+                    // emits a degenerate zero-length subpath `[pt, pt]` at `local_dist`.
                     if !cur_pts.is_empty() {
                         push_dash(&cur_pts, false, out, &mut used);
                         cur_pts.clear();
                     }
-                    let pt = (p0.0 + ux * dist, p0.1 + uy * dist);
+                    let pt = (q0.0 + ux * local_dist, q0.1 + uy * local_dist);
                     push_dash(&[pt, pt], false, out, &mut used);
                     idx = (idx + 1) % pat.len();
                     is_on = (idx % 2) == 0;
@@ -528,17 +580,21 @@ pub fn dash_subpaths_into(
                     }
                     continue;
                 }
-                let left = dist_end - dist;
+                let left = vis_len - local_dist;
                 let step = left.min(dash_rem);
-                let a = (p0.0 + ux * dist, p0.1 + uy * dist);
-                let b = (p0.0 + ux * (dist + step), p0.1 + uy * (dist + step));
+                let next_dist = local_dist + step;
+                if next_dist <= local_dist {
+                    break;
+                }
+                let a = (q0.0 + ux * local_dist, q0.1 + uy * local_dist);
+                let b = (q0.0 + ux * next_dist, q0.1 + uy * next_dist);
                 if is_on {
                     if cur_pts.is_empty() {
                         cur_pts.push(a);
                     }
                     cur_pts.push(b);
                 }
-                dist += step;
+                local_dist = next_dist;
                 dash_rem -= step;
                 if dash_rem <= 1e-12 {
                     if is_on && !cur_pts.is_empty() {
@@ -573,7 +629,7 @@ pub fn dash_subpaths_into(
             }
 
             // Advance exact phase to end of full unclipped segment in O(1)
-            arc_phase = (arc_phase + seg_len).rem_euclid(period);
+            arc_phase = (arc_phase + seg_len.rem_euclid(period)).rem_euclid(period);
             if t_end < 1.0 - 1e-12 {
                 if !cur_pts.is_empty() {
                     push_dash(&cur_pts, false, out, &mut used);
@@ -732,111 +788,95 @@ pub fn stroke_subpaths_into_edges<F>(
             continue;
         }
 
-        if sp.closed {
-            left.clear();
-            right.clear();
-            for i in 0..n {
-                let prev_s = (i + n - 1) % n;
-                let next_s = i;
-                let p = pts[i];
-                let n0 = normals[prev_s];
-                let n1 = normals[next_s];
-                let t0 = tangents[prev_s];
-                let t1 = tangents[next_s];
-                let cross = t0.0 * t1.1 - t0.1 * t1.0;
+        // Emit positively-oriented (CCW) convex quads per segment + CCW join fans + CCW end caps.
+        // Guarantees NonZero winding >= +1 everywhere covered by the pen — immune to self-intersection
+        // winding cancellation on thick strokes, sharp turns, and 180° foldbacks!
+        let _ = &mut right;
+        for i in 0..seg_count {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            let nm = normals[i];
+            let q0 = (a.0 - nm.0 * hw, a.1 - nm.1 * hw);
+            let q1 = (b.0 - nm.0 * hw, b.1 - nm.1 * hw);
+            let q2 = (b.0 + nm.0 * hw, b.1 + nm.1 * hw);
+            let q3 = (a.0 + nm.0 * hw, a.1 + nm.1 * hw);
+            on_edge(q0.0, q0.1, q1.0, q1.1);
+            on_edge(q1.0, q1.1, q2.0, q2.1);
+            on_edge(q2.0, q2.1, q3.0, q3.1);
+            on_edge(q3.0, q3.1, q0.0, q0.1);
+        }
 
-                if cross < 0.0 {
-                    add_join(&mut left, p, n0, n1, hw, line_join, miter_limit, false);
-                    right.push((p.0 - n0.0 * hw, p.1 - n0.1 * hw));
-                    right.push((p.0 - n1.0 * hw, p.1 - n1.1 * hw));
+        let join_range = if sp.closed { 0..n } else { 1..(n - 1) };
+        for i in join_range {
+            let prev_s = (i + n - 1) % n;
+            let next_s = i;
+            let p = pts[i];
+            let n0 = normals[prev_s];
+            let n1 = normals[next_s];
+            let t0 = tangents[prev_s];
+            let t1 = tangents[next_s];
+            let cross = t0.0 * t1.1 - t0.1 * t1.0;
+            left.clear();
+            if cross.abs() < 1e-12 {
+                let dot = t0.0 * t1.0 + t0.1 * t1.1;
+                if dot < -0.5 && line_join == 1 {
+                    let steps =
+                        ((hw * 0.8).ceil() as usize).clamp(if hw < 0.5 { 3 } else { 6 }, 24);
+                    let a0 = (-n0.1).atan2(-n0.0);
+                    left.push(p);
+                    for k in 0..=steps {
+                        let a = a0 + std::f64::consts::PI * (k as f64 / steps as f64);
+                        left.push((p.0 + a.cos() * hw, p.1 + a.sin() * hw));
+                    }
                 } else {
-                    left.push((p.0 + n0.0 * hw, p.1 + n0.1 * hw));
-                    left.push((p.0 + n1.0 * hw, p.1 + n1.1 * hw));
-                    add_join(
-                        &mut right,
-                        p,
-                        (-n0.0, -n0.1),
-                        (-n1.0, -n1.1),
-                        hw,
-                        line_join,
-                        miter_limit,
-                        true,
-                    );
+                    continue;
                 }
+            } else {
+                let (u0, u1) = if cross < 0.0 {
+                    (n1, n0)
+                } else {
+                    ((-n0.0, -n0.1), (-n1.0, -n1.1))
+                };
+                left.push(p);
+                add_join(&mut left, p, u0, u1, hw, line_join, miter_limit, true);
             }
             let nl = left.len();
-            if nl >= 2 {
-                for i in 0..nl {
-                    let a = left[i];
-                    let b = left[(i + 1) % nl];
+            if nl >= 3 {
+                for k in 0..nl {
+                    let a = left[k];
+                    let b = left[(k + 1) % nl];
                     on_edge(a.0, a.1, b.0, b.1);
                 }
             }
-            let nr = right.len();
-            if nr >= 2 {
-                // Reversed contour: emit edges in reverse order without reversing Vec!
-                for i in 0..nr {
-                    let a = right[nr - 1 - i];
-                    let b = right[if i + 1 == nr { nr - 1 } else { nr - 2 - i }];
-                    on_edge(a.0, a.1, b.0, b.1);
-                }
-            }
-        } else {
+        }
+
+        if !sp.closed && line_cap != 0 {
+            // End cap at pts[n - 1] in direction +t_end
             left.clear();
-            let p_start = pts[0];
-            let n_start = normals[0];
-            let t_start = tangents[0];
-            left.push((p_start.0 + n_start.0 * hw, p_start.1 + n_start.1 * hw));
-
-            for i in 1..(n - 1) {
-                let p = pts[i];
-                let n0 = normals[i - 1];
-                let n1 = normals[i];
-                let t0 = tangents[i - 1];
-                let t1 = tangents[i];
-                let cross = t0.0 * t1.1 - t0.1 * t1.0;
-                if cross < 0.0 {
-                    add_join(&mut left, p, n0, n1, hw, line_join, miter_limit, false);
-                } else {
-                    left.push((p.0 + n0.0 * hw, p.1 + n0.1 * hw));
-                    left.push((p.0 + n1.0 * hw, p.1 + n1.1 * hw));
+            build_ccw_cap(&mut left, pts[n - 1], normals[n - 2], tangents[n - 2], hw, line_cap);
+            let nl = left.len();
+            if nl >= 3 {
+                for k in 0..nl {
+                    let a = left[k];
+                    let b = left[(k + 1) % nl];
+                    on_edge(a.0, a.1, b.0, b.1);
                 }
             }
-
-            let p_end = pts[n - 1];
-            let n_end = normals[n - 2];
-            let t_end = tangents[n - 2];
-            add_cap(&mut left, p_end, n_end, t_end, hw, line_cap);
-
-            for i in (1..(n - 1)).rev() {
-                let p = pts[i];
-                let n0 = (-normals[i].0, -normals[i].1);
-                let n1 = (-normals[i - 1].0, -normals[i - 1].1);
-                let t0 = (-tangents[i].0, -tangents[i].1);
-                let t1 = (-tangents[i - 1].0, -tangents[i - 1].1);
-                let cross = t0.0 * t1.1 - t0.1 * t1.0;
-                if cross < 0.0 {
-                    add_join(&mut left, p, n0, n1, hw, line_join, miter_limit, false);
-                } else {
-                    left.push((p.0 + n0.0 * hw, p.1 + n0.1 * hw));
-                    left.push((p.0 + n1.0 * hw, p.1 + n1.1 * hw));
-                }
-            }
-
-            add_cap(
+            // Start cap at pts[0] in direction -t_start
+            left.clear();
+            build_ccw_cap(
                 &mut left,
-                p_start,
-                (-n_start.0, -n_start.1),
-                (-t_start.0, -t_start.1),
+                pts[0],
+                (-normals[0].0, -normals[0].1),
+                (-tangents[0].0, -tangents[0].1),
                 hw,
                 line_cap,
             );
-
             let nl = left.len();
-            if nl >= 2 {
-                for i in 0..nl {
-                    let a = left[i];
-                    let b = left[(i + 1) % nl];
+            if nl >= 3 {
+                for k in 0..nl {
+                    let a = left[k];
+                    let b = left[(k + 1) % nl];
                     on_edge(a.0, a.1, b.0, b.1);
                 }
             }
@@ -907,141 +947,97 @@ pub fn stroke_to_polygons(
             normals.push((-ty, tx)); // left normal
         }
 
-        if sp.closed {
-            // Emit each segment as a positively-oriented convex quad and each outer vertex join as
-            // a positively-oriented convex polygon (NonZero union). Immune to inside-out offset
-            // holes when `line_width` exceeds the polygon's inradius!
-            for i in 0..n {
-                let a = pts[i];
-                let b = pts[(i + 1) % n];
-                let nm = normals[i];
-                polys.push(Subpath {
-                    pts: vec![
-                        (a.0 - nm.0 * hw, a.1 - nm.1 * hw),
-                        (b.0 - nm.0 * hw, b.1 - nm.1 * hw),
-                        (b.0 + nm.0 * hw, b.1 + nm.1 * hw),
-                        (a.0 + nm.0 * hw, a.1 + nm.1 * hw),
-                    ],
-                    closed: true,
-                });
-            }
-            for i in 0..n {
-                let prev_s = (i + n - 1) % n;
-                let next_s = i;
-                let p = pts[i];
-                let n0 = normals[prev_s];
-                let n1 = normals[next_s];
-                let t0 = tangents[prev_s];
-                let t1 = tangents[next_s];
-                let cross = t0.0 * t1.1 - t0.1 * t1.0;
-                if cross.abs() < 1e-12 {
-                    // 180° reversal (e.g. 2-point closed subpath `a m b l h`) with round join (`1 j`):
-                    // emit a CCW semicircle from `-n0` through `+t0` to `+n0` (area > 0, matching quads!).
-                    let dot = t0.0 * t1.0 + t0.1 * t1.1;
-                    if dot < -0.5 && line_join == 1 {
-                        let steps =
-                            ((hw * 0.8).ceil() as usize).clamp(if hw < 0.5 { 3 } else { 6 }, 24);
-                        let a0 = (-n0.1).atan2(-n0.0);
-                        let mut jp = Vec::with_capacity(steps + 2);
-                        jp.push(p);
-                        for k in 0..=steps {
-                            let a = a0 + std::f64::consts::PI * (k as f64 / steps as f64);
-                            jp.push((p.0 + a.cos() * hw, p.1 + a.sin() * hw));
-                        }
-                        polys.push(Subpath {
-                            pts: jp,
-                            closed: true,
-                        });
+        // Emit positively-oriented (CCW) convex quads per segment + CCW join fans + CCW end caps
+        // for BOTH closed and open polylines (NonZero union, immune to self-intersection holes!).
+        for i in 0..seg_count {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            let nm = normals[i];
+            polys.push(Subpath {
+                pts: vec![
+                    (a.0 - nm.0 * hw, a.1 - nm.1 * hw),
+                    (b.0 - nm.0 * hw, b.1 - nm.1 * hw),
+                    (b.0 + nm.0 * hw, b.1 + nm.1 * hw),
+                    (a.0 + nm.0 * hw, a.1 + nm.1 * hw),
+                ],
+                closed: true,
+            });
+        }
+        let join_range = if sp.closed { 0..n } else { 1..(n - 1) };
+        for i in join_range {
+            let prev_s = (i + n - 1) % n;
+            let next_s = i;
+            let p = pts[i];
+            let n0 = normals[prev_s];
+            let n1 = normals[next_s];
+            let t0 = tangents[prev_s];
+            let t1 = tangents[next_s];
+            let cross = t0.0 * t1.1 - t0.1 * t1.0;
+            if cross.abs() < 1e-12 {
+                let dot = t0.0 * t1.0 + t0.1 * t1.1;
+                if dot < -0.5 && line_join == 1 {
+                    let steps =
+                        ((hw * 0.8).ceil() as usize).clamp(if hw < 0.5 { 3 } else { 6 }, 24);
+                    let a0 = (-n0.1).atan2(-n0.0);
+                    let mut jp = Vec::with_capacity(steps + 2);
+                    jp.push(p);
+                    for k in 0..=steps {
+                        let a = a0 + std::f64::consts::PI * (k as f64 / steps as f64);
+                        jp.push((p.0 + a.cos() * hw, p.1 + a.sin() * hw));
                     }
-                    continue;
+                    polys.push(Subpath {
+                        pts: jp,
+                        closed: true,
+                    });
                 }
-                // Orient join fan CCW (positive signed area, matching segment quads!) from `u0` to `u1`.
-                let (u0, u1) = if cross < 0.0 {
-                    // Right turn: outer side is +n; n1 × n0 = -cross > 0 -> CCW from n1 to n0
-                    (n1, n0)
-                } else {
-                    // Left turn: outer side is -n; (-n0) × (-n1) = cross > 0 -> CCW from -n0 to -n1
-                    ((-n0.0, -n0.1), (-n1.0, -n1.1))
-                };
-                let mut jp = Vec::with_capacity(8);
-                jp.push(p);
-                add_join(&mut jp, p, u0, u1, hw, line_join, miter_limit, true);
+                continue;
+            }
+            let (u0, u1) = if cross < 0.0 {
+                (n1, n0)
+            } else {
+                ((-n0.0, -n0.1), (-n1.0, -n1.1))
+            };
+            let mut jp = Vec::with_capacity(8);
+            jp.push(p);
+            add_join(&mut jp, p, u0, u1, hw, line_join, miter_limit, true);
+            polys.push(Subpath {
+                pts: jp,
+                closed: true,
+            });
+        }
+        if !sp.closed && line_cap != 0 {
+            let mut c1 = Vec::with_capacity(16);
+            build_ccw_cap(&mut c1, pts[n - 1], normals[n - 2], tangents[n - 2], hw, line_cap);
+            if c1.len() >= 3 {
                 polys.push(Subpath {
-                    pts: jp,
+                    pts: c1,
                     closed: true,
                 });
             }
-        } else {
-            // Single closed outline polygon for an open polyline
-            let mut poly = Vec::with_capacity(n * 4 + 8);
-
-            // Forward along left side
-            let p_start = pts[0];
-            let n_start = normals[0];
-            let t_start = tangents[0];
-            poly.push((p_start.0 + n_start.0 * hw, p_start.1 + n_start.1 * hw));
-
-            for i in 1..(n - 1) {
-                let p = pts[i];
-                let n0 = normals[i - 1];
-                let n1 = normals[i];
-                let t0 = tangents[i - 1];
-                let t1 = tangents[i];
-                let cross = t0.0 * t1.1 - t0.1 * t1.0;
-                if cross < 0.0 {
-                    add_join(&mut poly, p, n0, n1, hw, line_join, miter_limit, false);
-                } else {
-                    poly.push((p.0 + n0.0 * hw, p.1 + n0.1 * hw));
-                    poly.push((p.0 + n1.0 * hw, p.1 + n1.1 * hw));
-                }
-            }
-
-            // End cap at pts[n-1]
-            let p_end = pts[n - 1];
-            let n_end = normals[n - 2];
-            let t_end = tangents[n - 2];
-            add_cap(&mut poly, p_end, n_end, t_end, hw, line_cap);
-
-            // Backward along right side
-            for i in (1..(n - 1)).rev() {
-                let p = pts[i];
-                let n0 = (-normals[i].0, -normals[i].1);
-                let n1 = (-normals[i - 1].0, -normals[i - 1].1);
-                let t0 = (-tangents[i].0, -tangents[i].1);
-                let t1 = (-tangents[i - 1].0, -tangents[i - 1].1);
-                let cross = t0.0 * t1.1 - t0.1 * t1.0;
-                if cross < 0.0 {
-                    add_join(&mut poly, p, n0, n1, hw, line_join, miter_limit, false);
-                } else {
-                    poly.push((p.0 + n0.0 * hw, p.1 + n0.1 * hw));
-                    poly.push((p.0 + n1.0 * hw, p.1 + n1.1 * hw));
-                }
-            }
-
-            // Start cap at pts[0]
-            add_cap(
-                &mut poly,
-                p_start,
-                (-n_start.0, -n_start.1),
-                (-t_start.0, -t_start.1),
+            let mut c0 = Vec::with_capacity(16);
+            build_ccw_cap(
+                &mut c0,
+                pts[0],
+                (-normals[0].0, -normals[0].1),
+                (-tangents[0].0, -tangents[0].1),
                 hw,
                 line_cap,
             );
-
-            // Reverse from CW (-1) to CCW (+1) so open polylines, closed quads, closed joins,
-            // and round-cap disks all share positive winding and union cleanly under NonZero!
-            poly.reverse();
-            polys.push(Subpath {
-                pts: poly,
-                closed: true,
-            });
+            if c0.len() >= 3 {
+                polys.push(Subpath {
+                    pts: c0,
+                    closed: true,
+                });
+            }
         }
     }
 
     polys
 }
 
-fn add_cap(
+/// Build a positively-oriented (CCW) convex end-cap polygon at `p` extending in direction `+t`
+/// with left normal `n` (butt cap `0` needs no extra polygon since the segment quad ends at `p`).
+fn build_ccw_cap(
     out: &mut Vec<(f64, f64)>,
     p: (f64, f64),
     n: (f64, f64),
@@ -1051,30 +1047,28 @@ fn add_cap(
 ) {
     match cap {
         1 => {
-            // Round cap: semicircle from +n through +t to -n (fast bevel/midpoint for sub-pixel hairlines!)
+            // Round cap: CCW semicircle from -n through +t to +n
             if hw < 0.15 {
-                out.push((p.0 + n.0 * hw, p.1 + n.1 * hw));
-                out.push((p.0 + t.0 * hw, p.1 + t.1 * hw));
                 out.push((p.0 - n.0 * hw, p.1 - n.1 * hw));
+                out.push((p.0 + t.0 * hw, p.1 + t.1 * hw));
+                out.push((p.0 + n.0 * hw, p.1 + n.1 * hw));
                 return;
             }
             let steps = ((hw * 0.8).ceil() as usize).clamp(if hw < 0.5 { 3 } else { 6 }, 24);
-            let a0 = n.1.atan2(n.0);
+            let a0 = (-n.1).atan2(-n.0);
             for i in 0..=steps {
-                let a = a0 - std::f64::consts::PI * (i as f64 / steps as f64);
+                let a = a0 + std::f64::consts::PI * (i as f64 / steps as f64);
                 out.push((p.0 + a.cos() * hw, p.1 + a.sin() * hw));
             }
         }
         2 => {
-            // Projecting square cap
-            out.push((p.0 + (n.0 + t.0) * hw, p.1 + (n.1 + t.1) * hw));
-            out.push((p.0 + (-n.0 + t.0) * hw, p.1 + (-n.1 + t.1) * hw));
-        }
-        _ => {
-            // Butt cap
-            out.push((p.0 + n.0 * hw, p.1 + n.1 * hw));
+            // Projecting square cap: CCW rectangle from p - n*hw -> p + (t-n)*hw -> p + (t+n)*hw -> p + n*hw
             out.push((p.0 - n.0 * hw, p.1 - n.1 * hw));
+            out.push((p.0 + (t.0 - n.0) * hw, p.1 + (t.1 - n.1) * hw));
+            out.push((p.0 + (t.0 + n.0) * hw, p.1 + (t.1 + n.1) * hw));
+            out.push((p.0 + n.0 * hw, p.1 + n.1 * hw));
         }
+        _ => {}
     }
 }
 

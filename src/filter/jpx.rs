@@ -898,7 +898,8 @@ fn decode_codeblock_core(
 
     let mut cur_mq: Option<J2kMq<'_>> = None;
     let mut cur_raw: Option<PktBitReader<'_>> = None;
-    let mut cur_bp: i32 = (num_bps as i32) - 1 - (cb.zero_bps as i32);
+    let clamped_bps = num_bps.min(31);
+    let mut cur_bp: i32 = ((clamped_bps as i32) - 1 - (cb.zero_bps as i32)).min(30);
     let mut lowest_bp: u32 = cur_bp.max(0) as u32;
     let mut pass_type: u8 = 0; // 0 = Cleanup, 1 = SigProp, 2 = MagRef
 
@@ -906,7 +907,7 @@ fn decode_codeblock_core(
         if cur_bp < 0 {
             break;
         }
-        let bp_u = cur_bp as u32;
+        let bp_u = (cur_bp as u32).min(30);
         lowest_bp = bp_u;
         let bit_val = 1u32 << bp_u;
         let raw_pass = is_raw_pass(pass_idx);
@@ -1103,7 +1104,7 @@ fn decode_codeblock_core(
         let mrow = y * cb_w;
         let frow = (y + 1) * fw + 1;
         for x in 0..cb_w {
-            let m = mag[mrow + x];
+            let m = mag[mrow + x] & 0x7FFF_FFFF;
             if m != 0 {
                 out[mrow + x] = if (flags[frow + x] & FLAG_SIGN) != 0 {
                     -(m as i32)
@@ -1505,6 +1506,10 @@ struct ResolutionGeom {
     precincts: Vec<PrecinctTrees>,
 }
 
+const MAX_JPX_PRECINCTS: usize = 262_144;
+const MAX_JPX_CODEBLOCKS: usize = 262_144;
+const MAX_JPX_WORK_BYTES: usize = 512 * 1024 * 1024;
+
 fn build_tile_component_resolutions(
     tcx0: u32,
     tcy0: u32,
@@ -1512,7 +1517,9 @@ fn build_tile_component_resolutions(
     tcy1: u32,
     cod: &CodingParams,
     qcd: &QuantParams,
-) -> Vec<ResolutionGeom> {
+    precinct_budget: &mut usize,
+    cb_budget: &mut usize,
+) -> Result<Vec<ResolutionGeom>> {
     let nl = cod.num_decomp;
     let mut res_list = Vec::with_capacity(nl + 1);
     let mut sb_idx = 0usize;
@@ -1534,6 +1541,13 @@ fn build_tile_component_resolutions(
             let py1 = ceil_div_pow2(ry1, ppy as usize);
             ((px1 - px0) as usize, (py1 - py0) as usize)
         };
+        let n_prec = npx
+            .checked_mul(npy)
+            .ok_or_else(|| PdfError::Limit("jpx: precinct count overflow".into()))?;
+        if n_prec > *precinct_budget {
+            return Err(PdfError::Limit("jpx: precinct count exceeds limit".into()));
+        }
+        *precinct_budget -= n_prec;
 
         // Effective codeblock exponents clipped to precinct exponents (ISO 15444-1 B.7)
         let xcb = if r == 0 {
@@ -1589,8 +1603,15 @@ fn build_tile_component_resolutions(
             };
             sb_idx += 1;
 
-            let mut cbs = Vec::with_capacity(ncbx * ncby);
-            for _ in 0..(ncbx * ncby) {
+            let n_cbs = ncbx
+                .checked_mul(ncby)
+                .ok_or_else(|| PdfError::Limit("jpx: codeblock count overflow".into()))?;
+            if n_cbs > *cb_budget {
+                return Err(PdfError::Limit("jpx: codeblock count exceeds limit".into()));
+            }
+            *cb_budget -= n_cbs;
+            let mut cbs = Vec::with_capacity(n_cbs);
+            for _ in 0..n_cbs {
                 cbs.push(CodeblockState::new());
             }
             subbands.push(SubbandGeom {
@@ -1671,7 +1692,7 @@ fn build_tile_component_resolutions(
             precincts,
         });
     }
-    res_list
+    Ok(res_list)
 }
 
 fn read_num_passes(br: &mut PktBitReader<'_>) -> Option<usize> {
@@ -2090,7 +2111,7 @@ fn decode_cb_to_i32(sb: &SubbandGeom, idx: usize, cb_style: u8, out_ptr: usize, 
         2 => 1,
         _ => 3,
     };
-    let num_bps = (sb.guard_bits as u32 + sb.step_exp as u32).saturating_sub(1);
+    let num_bps = (sb.guard_bits as u32 + sb.step_exp as u32).saturating_sub(1).min(31);
     let n = cw * ch;
     let mut stack_buf = [0i32; 4096];
     let mut heap_buf: Vec<i32> = Vec::new();
@@ -2143,7 +2164,7 @@ fn decode_cb_to_f32(sb: &SubbandGeom, idx: usize, cb_style: u8, bpc: u8, out_ptr
         1 | 2 => 1,
         _ => 2,
     };
-    let num_bps = (sb.guard_bits as u32 + sb.step_exp as u32).saturating_sub(1);
+    let num_bps = (sb.guard_bits as u32 + sb.step_exp as u32).saturating_sub(1).min(31);
     let delta = (2.0f64.powi(bpc as i32 + gain_log2 - sb.step_exp as i32)
         * (1.0 + sb.step_mant as f64 / 2048.0)) as f32;
     let n = cw * ch;
@@ -2901,6 +2922,23 @@ pub fn decode_jpx_image(
     }
 
     let ncomp = siz.comps.len();
+    let est_bpc = pdf_bpc.unwrap_or(siz.comps.first().map(|c| c.bpc as usize).unwrap_or(8)).clamp(1, 16);
+    let est_out_ncomp = pdf_ncomp.map(|pn| pn.min(ncomp).max(1)).unwrap_or(ncomp);
+    let est_row_bytes = (out_w.saturating_mul(est_out_ncomp).saturating_mul(est_bpc) + 7) / 8;
+    let est_total_bytes = est_row_bytes
+        .checked_mul(out_h)
+        .ok_or_else(|| PdfError::Limit("jpx: output size overflow".into()))?;
+    if est_total_bytes > max_out {
+        return Err(PdfError::Limit("jpx: output exceeds limit".into()));
+    }
+    let work_bytes = (out_w as u64)
+        .saturating_mul(out_h as u64)
+        .saturating_mul(ncomp as u64)
+        .saturating_mul(4);
+    if work_bytes > MAX_JPX_WORK_BYTES as u64 {
+        return Err(PdfError::Limit("jpx: working memory exceeds limit".into()));
+    }
+
     let ntx = siz.num_tiles_x();
     let nty = siz.num_tiles_y();
     let single_tile = ntx == 1 && nty == 1;
@@ -2911,6 +2949,8 @@ pub fn decode_jpx_image(
     };
     let ox_base = ceil_div_pow2(siz.xosiz, discard);
     let oy_base = ceil_div_pow2(siz.yosiz, discard);
+    let mut precinct_budget = MAX_JPX_PRECINCTS;
+    let mut cb_budget = MAX_JPX_CODEBLOCKS;
 
     for ty in 0..nty {
         for tx in 0..ntx {
@@ -2942,7 +2982,16 @@ pub fn decode_jpx_image(
                 let tcy0 = ceil_div_u32(ty0, siz.comps[c].yrsiz);
                 let tcx1 = ceil_div_u32(tx1, siz.comps[c].xrsiz);
                 let tcy1 = ceil_div_u32(ty1, siz.comps[c].yrsiz);
-                comps_res.push(build_tile_component_resolutions(tcx0, tcy0, tcx1, tcy1, &cp, qp));
+                comps_res.push(build_tile_component_resolutions(
+                    tcx0,
+                    tcy0,
+                    tcx1,
+                    tcy1,
+                    &cp,
+                    qp,
+                    &mut precinct_budget,
+                    &mut cb_budget,
+                )?);
                 cod_per_comp.push(cp);
             }
 

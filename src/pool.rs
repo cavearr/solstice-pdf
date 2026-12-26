@@ -22,6 +22,7 @@ struct PoolInner {
     cv_done: Condvar,
     n_threads: usize,
     busy: AtomicBool,
+    panic_payload: Mutex<Option<Box<dyn std::any::Any + Send>>>,
 }
 
 unsafe impl Send for PoolInner {}
@@ -90,6 +91,7 @@ fn get_pool() -> &'static PoolInner {
             cv_done: Condvar::new(),
             n_threads,
             busy: AtomicBool::new(false),
+            panic_payload: Mutex::new(None),
         };
         pool
     })
@@ -114,18 +116,26 @@ fn worker_loop(pool: &'static PoolInner) {
     let mut seen_gen = 0u64;
     loop {
         let job_ptr = {
-            let mut g = pool.mu.lock().unwrap();
+            let mut g = pool.mu.lock().unwrap_or_else(|e| e.into_inner());
             while g.0 == seen_gen {
-                g = pool.cv_work.wait(g).unwrap();
+                g = pool.cv_work.wait(g).unwrap_or_else(|e| e.into_inner());
             }
             seen_gen = g.0;
             g.1
         };
         if !job_ptr.is_null() {
             let job = unsafe { &*job_ptr };
-            run_tasks(job);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_tasks(job);
+            }));
+            if let Err(payload) = res {
+                let mut pg = pool.panic_payload.lock().unwrap_or_else(|e| e.into_inner());
+                if pg.is_none() {
+                    *pg = Some(payload);
+                }
+            }
             if job.remaining_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
-                let _g = pool.mu.lock().unwrap();
+                let _g = pool.mu.lock().unwrap_or_else(|e| e.into_inner());
                 pool.cv_done.notify_one();
             }
         }
@@ -150,6 +160,8 @@ pub fn num_threads() -> usize {
 
 /// Execute `f(task_idx)` for `task_idx in 0..count` across all worker threads with ~2 µs overhead!
 /// Safely falls back to inline execution if called recursively from inside another `parallel_for`.
+/// Panic-safe: catches worker & caller panics, drains all active workers before releasing the stack
+/// `Job` frame (zero UAF / zero deadlock), then re-raises the first panic on the calling thread.
 pub fn parallel_for<F>(count: usize, f: F)
 where
     F: Fn(usize) + Sync,
@@ -187,27 +199,52 @@ where
         remaining_workers: AtomicUsize::new(n_workers),
     };
 
+    // RAII guard ensures all workers drain and `g.1`/`busy` reset even on unwind!
+    struct JobGuard<'a> {
+        pool: &'static PoolInner,
+        job: &'a Job,
+    }
+    impl<'a> Drop for JobGuard<'a> {
+        fn drop(&mut self) {
+            if self.job.remaining_workers.load(Ordering::Acquire) > 0 {
+                let mut g = self.pool.mu.lock().unwrap_or_else(|e| e.into_inner());
+                while self.job.remaining_workers.load(Ordering::Acquire) > 0 {
+                    g = self.pool.cv_done.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                g.1 = std::ptr::null();
+            } else {
+                let mut g = self.pool.mu.lock().unwrap_or_else(|e| e.into_inner());
+                g.1 = std::ptr::null();
+            }
+            self.pool.busy.store(false, Ordering::Release);
+        }
+    }
+
     {
-        let mut g = pool.mu.lock().unwrap();
+        let mut pg = pool.panic_payload.lock().unwrap_or_else(|e| e.into_inner());
+        *pg = None;
+    }
+    {
+        let mut g = pool.mu.lock().unwrap_or_else(|e| e.into_inner());
         g.0 = g.0.wrapping_add(1);
         g.1 = &job as *const Job;
         pool.cv_work.notify_all();
     }
 
-    // Calling thread also participates!
-    run_tasks(&job);
+    let _guard = JobGuard { pool, job: &job };
 
-    // Wait for workers to finish
-    if job.remaining_workers.load(Ordering::Acquire) > 0 {
-        let mut g = pool.mu.lock().unwrap();
-        while job.remaining_workers.load(Ordering::Acquire) > 0 {
-            g = pool.cv_done.wait(g).unwrap();
-        }
-        g.1 = std::ptr::null();
-    } else {
-        let mut g = pool.mu.lock().unwrap();
-        g.1 = std::ptr::null();
+    // Calling thread also participates inside `catch_unwind` so `JobGuard::drop` always drains workers!
+    let caller_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_tasks(&job);
+    }));
+
+    drop(_guard);
+
+    if let Err(payload) = caller_res {
+        std::panic::resume_unwind(payload);
     }
-
-    pool.busy.store(false, Ordering::Release);
+    let worker_panic = pool.panic_payload.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(payload) = worker_panic {
+        std::panic::resume_unwind(payload);
+    }
 }

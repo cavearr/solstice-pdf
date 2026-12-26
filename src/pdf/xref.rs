@@ -30,6 +30,7 @@ pub struct XRefTable {
     dense: Vec<XRefEntry>,
     sparse: HashMap<u32, XRefEntry>,
     pub trailer: Vec<(Vec<u8>, PdfObj)>,
+    recovered_by_scan: bool,
 }
 
 impl XRefTable {
@@ -38,6 +39,7 @@ impl XRefTable {
             dense: Vec::new(),
             sparse: HashMap::new(),
             trailer: Vec::new(),
+            recovered_by_scan: false,
         }
     }
 
@@ -94,16 +96,26 @@ impl XRefTable {
             if matches!(self.dense[idx], XRefEntry::Free) {
                 self.dense[idx] = entry;
             }
-        } else {
+        } else if self.sparse.len() < 500_000 {
             self.sparse.entry(obj_num).or_insert(entry);
         }
     }
 
     /// Merge missing keys from an older trailer dictionary into `self.trailer`.
     fn merge_trailer(&mut self, dict: &[(Vec<u8>, PdfObj)]) {
-        for (k, v) in dict {
-            if dict_get(&self.trailer, k).is_none() {
-                self.trailer.push((k.clone(), v.clone()));
+        if self.trailer.len() + dict.len() > 32 {
+            let mut existing: HashSet<Vec<u8>> =
+                self.trailer.iter().map(|(k, _)| k.clone()).collect();
+            for (k, v) in dict {
+                if existing.insert(k.clone()) {
+                    self.trailer.push((k.clone(), v.clone()));
+                }
+            }
+        } else {
+            for (k, v) in dict {
+                if dict_get(&self.trailer, k).is_none() {
+                    self.trailer.push((k.clone(), v.clone()));
+                }
             }
         }
     }
@@ -203,6 +215,7 @@ fn parse_classic_xref(
     lex: &mut Lexer<'_>,
     table: &mut XRefTable,
 ) -> Result<(Option<usize>, Option<usize>)> {
+    let mut any_bad_offsets = false;
     loop {
         lex.skip_ws_and_comments();
         let saved = lex.pos;
@@ -237,7 +250,6 @@ fn parse_classic_xref(
             table.dense.resize(end_u, XRefEntry::Free);
         }
 
-        let mut bad_offsets = false;
         let mut base_first = first as u32;
         for i in 0..(count as u32) {
             lex.skip_ws_and_comments();
@@ -268,13 +280,14 @@ fn parse_classic_xref(
                         },
                     );
                 } else if off > 0 {
-                    bad_offsets = true;
+                    any_bad_offsets = true;
                 }
             }
         }
-        if bad_offsets {
-            recover_xref_scan(lex.data, table);
-        }
+    }
+    if any_bad_offsets && !table.recovered_by_scan {
+        table.recovered_by_scan = true;
+        recover_xref_scan(lex.data, table);
     }
 
     lex.skip_ws_and_comments();
@@ -493,15 +506,18 @@ fn recover_xref_scan(data: &[u8], table: &mut XRefTable) {
                                 gen_num: g as u16,
                             },
                         );
-                        // Also check if this object is the /Catalog
+                        // Also check if this object is the /Catalog (only while /Root is missing,
+                        // and strictly bounded to a 16 KB window so unclosed dicts never scan O(N^2) to EOF!)
                         let saved = lex.pos;
-                        if let Ok(obj) = lex.parse_obj() {
-                            if obj.dict_get(b"Type").and_then(|o| o.as_name()) == Some(b"Catalog")
-                                && dict_get(&table.trailer, b"Root").is_none()
-                            {
-                                table
-                                    .trailer
-                                    .push((b"Root".to_vec(), PdfObj::Ref(n as u32, g as u16)));
+                        if dict_get(&table.trailer, b"Root").is_none() {
+                            let win_end = (saved + 16_384).min(data.len());
+                            let mut sub_lex = Lexer::new(&data[..win_end], saved);
+                            if let Ok(obj) = sub_lex.parse_obj() {
+                                if obj.dict_get(b"Type").and_then(|o| o.as_name()) == Some(b"Catalog") {
+                                    table
+                                        .trailer
+                                        .push((b"Root".to_vec(), PdfObj::Ref(n as u32, g as u16)));
+                                }
                             }
                         }
                         i = saved.max(i + 1);

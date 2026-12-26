@@ -7,7 +7,15 @@ pub mod truetype;
 pub mod type1;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
+
+static NEXT_FONT_UID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_font_uid() -> u64 {
+    NEXT_FONT_UID.fetch_add(1, Ordering::Relaxed)
+}
 
 use crate::error::Result;
 use crate::font::cff::CffFont;
@@ -74,6 +82,8 @@ pub struct CachedGlyph {
 }
 
 pub struct PdfFont {
+    /// Monotonically increasing unique ID for cache keys (immune to pointer-address ABA!).
+    pub uid: u64,
     pub program: FontProgram,
     pub is_type0: bool,
     pub cmap: Option<CMap>,
@@ -109,6 +119,7 @@ pub struct PdfFont {
     cid_fast_cache: Box<[OnceLock<CachedGlyph>; 512]>,
     /// Overflow cache for Type0/CID fonts with CID >= 512.
     cid_cache: RwLock<HashMap<u32, Arc<CachedGlyph>>>,
+    cid_cache_bytes: AtomicUsize,
     /// Flat 4 KB L1D-resident subpixel metrics `(area_1000, adv_x, cx_g, cy_g)` for 1-byte simple fonts!
     subpixel_metrics: OnceLock<Box<[(f32, f32, f32, f32); 256]>>,
 }
@@ -220,6 +231,7 @@ impl PdfFont {
         }
 
         Ok(Self {
+            uid: next_font_uid(),
             program,
             is_type0: false,
             cmap: None,
@@ -240,6 +252,7 @@ impl PdfFont {
             simple_cache: Box::new(std::array::from_fn(|_| OnceLock::new())),
             cid_fast_cache: Box::new(std::array::from_fn(|_| OnceLock::new())),
             cid_cache: RwLock::new(HashMap::new()),
+            cid_cache_bytes: AtomicUsize::new(0),
             subpixel_metrics: OnceLock::new(),
         })
     }
@@ -247,38 +260,7 @@ impl PdfFont {
     fn parse_type0(doc: &Document, fd: &PdfObj) -> Result<Self> {
         let mut is_unicode_cjk_cmap = false;
         let cmap = match fd.dict_get(b"Encoding") {
-            Some(enc_raw) => {
-                let enc = doc.resolve(enc_raw)?;
-                match enc {
-                    PdfObj::Name(ref n) if n == b"Identity-V" => CMap::identity_v(),
-                    PdfObj::Name(ref n) => {
-                        let s = String::from_utf8_lossy(n);
-                        if s.starts_with("UniJIS-")
-                            || s.starts_with("UniKS-")
-                            || s.starts_with("UniGB-")
-                            || s.starts_with("UniCNS-")
-                        {
-                            is_unicode_cjk_cmap = true;
-                        }
-                        if s.contains("RKSJ") {
-                            CMap::rksj(s.ends_with("-V"))
-                        } else if s.ends_with("-V") {
-                            CMap::identity_v()
-                        } else {
-                            CMap::identity_h()
-                        }
-                    }
-                    PdfObj::Stream(ref st) => {
-                        let raw = doc.decode_stream(st, 8 * 1024 * 1024).unwrap_or_default();
-                        let mut cm = CMap::parse(&raw);
-                        if let Some(wm) = dict_get(&st.dict, b"WMode").and_then(|o| o.as_i64()) {
-                            cm.wmode = wm.clamp(0, 1) as u8;
-                        }
-                        cm
-                    }
-                    _ => CMap::identity_h(),
-                }
-            }
+            Some(enc_raw) => parse_cmap_obj(doc, enc_raw, &mut is_unicode_cjk_cmap, 0),
             None => CMap::identity_h(),
         };
 
@@ -377,6 +359,7 @@ impl PdfFont {
         }
 
         Ok(Self {
+            uid: next_font_uid(),
             program,
             is_type0: true,
             cmap: Some(cmap),
@@ -397,6 +380,7 @@ impl PdfFont {
             simple_cache: Box::new(std::array::from_fn(|_| OnceLock::new())),
             cid_fast_cache: Box::new(std::array::from_fn(|_| OnceLock::new())),
             cid_cache: RwLock::new(HashMap::new()),
+            cid_cache_bytes: AtomicUsize::new(0),
             subpixel_metrics: OnceLock::new(),
         })
     }
@@ -415,12 +399,12 @@ impl PdfFont {
             .filter(|a| a.len() >= 6)
             .map(|a| {
                 Matrix([
-                    a[0].as_f64().unwrap_or(0.001),
-                    a[1].as_f64().unwrap_or(0.0),
-                    a[2].as_f64().unwrap_or(0.0),
-                    a[3].as_f64().unwrap_or(0.001),
-                    a[4].as_f64().unwrap_or(0.0),
-                    a[5].as_f64().unwrap_or(0.0),
+                    doc.resolve_f64(&a[0]).unwrap_or(0.001),
+                    doc.resolve_f64(&a[1]).unwrap_or(0.0),
+                    doc.resolve_f64(&a[2]).unwrap_or(0.0),
+                    doc.resolve_f64(&a[3]).unwrap_or(0.001),
+                    doc.resolve_f64(&a[4]).unwrap_or(0.0),
+                    doc.resolve_f64(&a[5]).unwrap_or(0.0),
                 ])
             })
             .unwrap_or(Matrix([0.001, 0.0, 0.0, 0.001, 0.0, 0.0]));
@@ -447,6 +431,7 @@ impl PdfFont {
 
         let first_char = fd
             .dict_get(b"FirstChar")
+            .and_then(|o| doc.resolve(o).ok())
             .and_then(|o| o.as_i64())
             .unwrap_or(0)
             .clamp(0, 255) as usize;
@@ -454,10 +439,11 @@ impl PdfFont {
             .dict_get(b"Widths")
             .and_then(|o| doc.resolve(o).ok())
             .and_then(|o| o.as_array().map(|a| a.to_vec()))
-            .map(|a| a.iter().map(|o| o.as_f64().unwrap_or(0.0)).collect())
+            .map(|a| a.iter().map(|o| doc.resolve_f64(o).unwrap_or(0.0)).collect())
             .unwrap_or_default();
 
         Ok(Self {
+            uid: next_font_uid(),
             program: FontProgram::Type3 {
                 font_matrix,
                 char_procs,
@@ -482,6 +468,7 @@ impl PdfFont {
             simple_cache: Box::new(std::array::from_fn(|_| OnceLock::new())),
             cid_fast_cache: Box::new(std::array::from_fn(|_| OnceLock::new())),
             cid_cache: RwLock::new(HashMap::new()),
+            cid_cache_bytes: AtomicUsize::new(0),
             subpixel_metrics: OnceLock::new(),
         })
     }
@@ -682,7 +669,7 @@ impl PdfFont {
         }
     }
 
-    /// Cached glyph lookup for Type0/CID fonts keyed by CID!
+    /// Cached glyph lookup for Type0/CID fonts keyed by CID (memory-bounded at 32 MB per font!).
     pub fn get_cid_cached(&self, cid: u32) -> Arc<CachedGlyph> {
         if let Ok(guard) = self.cid_cache.read() {
             if let Some(g) = guard.get(&cid) {
@@ -690,8 +677,19 @@ impl PdfFont {
             }
         }
         let entry = Arc::new(self.build_cid_glyph(cid));
-        if let Ok(mut guard) = self.cid_cache.write() {
-            guard.insert(cid, Arc::clone(&entry));
+        let est_bytes = entry.path.ops.len().saturating_mul(32).saturating_add(128);
+        const MAX_CID_CACHE_BYTES: usize = 32 * 1024 * 1024;
+        if est_bytes <= MAX_CID_CACHE_BYTES / 4 {
+            if let Ok(mut guard) = self.cid_cache.write() {
+                let cur = self.cid_cache_bytes.load(Ordering::Relaxed);
+                if guard.len() >= 16_384 || cur.saturating_add(est_bytes) > MAX_CID_CACHE_BYTES {
+                    guard.clear();
+                    self.cid_cache_bytes.store(0, Ordering::Relaxed);
+                }
+                if guard.insert(cid, Arc::clone(&entry)).is_none() {
+                    self.cid_cache_bytes.fetch_add(est_bytes, Ordering::Relaxed);
+                }
+            }
         }
         entry
     }
@@ -701,6 +699,8 @@ impl PdfFont {
     }
 
     /// Decode a PDF text string into a sequence of renderable glyphs (path or Type3 stream + metrics).
+    /// Delegates to `get_cid_fast`/`get_cid_cached` and `get_simple_cached` so all caches and width
+    /// fallbacks stay 100% consistent!
     pub fn decode_glyphs(&self, bytes: &[u8]) -> Vec<GlyphRender> {
         let mut out = Vec::new();
         if self.is_type0 {
@@ -708,29 +708,21 @@ impl PdfFont {
                 Some(cm) => cm.decode_cids(bytes),
                 None => bytes.iter().map(|&b| (b as u32, b as u32)).collect(),
             };
-            let vertical = self.is_vertical();
             for (_code, cid) in pairs {
-                let gid = self.resolve_cid_to_gid(cid);
-                let (path, _prog_w) = self.outline_by_gid(gid);
-                let w0 = self.cid_width(cid);
-                if vertical {
-                    let (w1y, vx, vy) = self
-                        .cid_w2
-                        .get(&cid)
-                        .copied()
-                        .unwrap_or((self.dw2.1, w0 * 0.5, self.dw2.0));
+                if let Some(cg) = self.get_cid_fast(cid) {
                     out.push(GlyphRender {
-                        path: Some(path),
+                        path: Some(cg.path.clone()),
                         type3_stream: None,
-                        advance: (0.0, w1y),
-                        origin_offset: (-vx, -vy),
+                        advance: cg.advance,
+                        origin_offset: cg.origin_offset,
                     });
                 } else {
+                    let cg = self.get_cid_cached(cid);
                     out.push(GlyphRender {
-                        path: Some(path),
+                        path: Some(cg.path.clone()),
                         type3_stream: None,
-                        advance: (w0, 0.0),
-                        origin_offset: (0.0, 0.0),
+                        advance: cg.advance,
+                        origin_offset: cg.origin_offset,
                     });
                 }
             }
@@ -738,168 +730,47 @@ impl PdfFont {
         }
 
         // Simple 1-byte font
-        for &code in bytes {
-            let gname = self.code_to_name[code as usize].as_deref();
-            let pdf_w = if (code as usize) >= self.first_char
-                && (code as usize) - self.first_char < self.widths.len()
-            {
-                Some(self.widths[(code as usize) - self.first_char])
-            } else {
-                None
-            };
-
-            match &self.program {
-                FontProgram::Type3 {
-                    font_matrix,
-                    char_procs,
-                    resources,
-                } => {
-                    let st = gname.and_then(|n| char_procs.get(n)).cloned();
-                    // Type 3 widths are in glyph space (scaled by font_matrix.0[0] * 1000)
-                    let adv = pdf_w.unwrap_or(1000.0) * font_matrix.0[0] * 1000.0;
-                    out.push(GlyphRender {
-                        path: None,
-                        type3_stream: st.map(|s| (s, *font_matrix, resources.clone())),
-                        advance: (adv, 0.0),
-                        origin_offset: (0.0, 0.0),
-                    });
-                }
-                FontProgram::TrueType(tt) => {
-                    if self.is_system_fallback && gname == Some(".notdef") {
-                        let adv = pdf_w
-                            .or_else(|| {
-                                if code == 32 {
-                                    tt.gid_for_unicode(0x20)
-                                        .and_then(|g| tt.advance_width_1000(g))
-                                } else {
-                                    tt.advance_width_1000(0)
-                                }
-                            })
-                            .unwrap_or(250.0);
-                        out.push(GlyphRender {
-                            path: Some(Path::new()),
-                            type3_stream: None,
-                            advance: (adv, 0.0),
-                            origin_offset: (0.0, 0.0),
-                        });
-                    } else {
-                        let agl_cp = gname.and_then(glyph_name_to_unicode);
-                        let gid = if !tt.has_unicode_cmap() {
-                            gname
-                                .and_then(|n| tt.gid_for_name(n))
-                                .or_else(|| tt.gid_for_mac(code))
-                                .or_else(|| gname.and_then(|n| parse_gid_glyph_name(n, tt.num_glyphs)))
-                                .or_else(|| {
-                                    if (code as usize) < tt.num_glyphs {
-                                        Some(code as u16)
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .unwrap_or(0)
-                        } else {
-                            agl_cp
-                                .and_then(|u| tt.gid_for_unicode(u))
-                                .or_else(|| gname.and_then(|n| tt.gid_for_name(n)))
-                                .or_else(|| {
-                                    gname.and_then(|n| {
-                                        if agl_cp.is_none() {
-                                            parse_gid_glyph_name(n, tt.num_glyphs)
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                })
-                                .or_else(|| {
-                                    if agl_cp.is_none() && (gname.is_some() || self.is_system_fallback) {
-                                        self.to_unicode
-                                            .as_ref()
-                                            .and_then(|tu| tu.map_code(code as u32))
-                                            .and_then(|u| tt.gid_for_unicode(u))
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .or_else(|| tt.gid_for_unicode(code as u32))
-                                .or_else(|| tt.gid_for_mac(code))
-                                .or_else(|| {
-                                    if (code as usize) < tt.num_glyphs {
-                                        Some(code as u16)
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .unwrap_or(0)
-                        };
-                        let path = tt.glyph_outline_1000(gid);
-                        let adv = pdf_w
-                            .or_else(|| tt.advance_width_1000(gid))
-                            .unwrap_or(500.0);
-                        out.push(GlyphRender {
-                            path: Some(path),
-                            type3_stream: None,
-                            advance: (adv, 0.0),
-                            origin_offset: (0.0, 0.0),
-                        });
-                    }
-                }
-                FontProgram::OpenTypeCff(tt, cff) => {
-                    let agl_cp = gname.and_then(glyph_name_to_unicode);
-                    let gid = agl_cp
-                        .and_then(|u| tt.gid_for_unicode(u))
-                        .or_else(|| tt.gid_for_unicode(code as u32))
-                        .unwrap_or(0);
-                    let (path, w) = cff.glyph_outline_1000(gid as usize);
-                    let adv = pdf_w.or_else(|| tt.advance_width_1000(gid)).unwrap_or(w);
-                    out.push(GlyphRender {
-                        path: Some(path),
-                        type3_stream: None,
-                        advance: (adv, 0.0),
-                        origin_offset: (0.0, 0.0),
-                    });
-                }
-                FontProgram::Cff(cff) => {
-                    let use_builtin = !self.has_pdf_encoding && !self.diff_codes[code as usize];
-                    let gid = if use_builtin {
-                        cff.encoding
-                            .as_ref()
-                            .and_then(|enc| enc[code as usize])
-                            .or_else(|| gname.and_then(|n| cff.name_to_gid.get(n).copied()))
-                            .unwrap_or(0)
-                    } else {
-                        gname
-                            .and_then(|n| cff.name_to_gid.get(n).copied())
-                            .unwrap_or(0)
-                    };
-                    let (path, w) = cff.glyph_outline_1000(gid);
-                    let adv = pdf_w.unwrap_or(w);
-                    out.push(GlyphRender {
-                        path: Some(path),
-                        type3_stream: None,
-                        advance: (adv, 0.0),
-                        origin_offset: (0.0, 0.0),
-                    });
-                }
-                FontProgram::Type1(t1) => {
-                    let name = gname.unwrap_or(".notdef");
-                    let (path, w) = t1.glyph_outline_1000(name);
-                    let adv = pdf_w.unwrap_or(w);
-                    out.push(GlyphRender {
-                        path: Some(path),
-                        type3_stream: None,
-                        advance: (adv, 0.0),
-                        origin_offset: (0.0, 0.0),
-                    });
-                }
-                FontProgram::Empty => {
-                    out.push(GlyphRender {
-                        path: None,
-                        type3_stream: None,
-                        advance: (pdf_w.unwrap_or(500.0), 0.0),
-                        origin_offset: (0.0, 0.0),
-                    });
-                }
+        if let FontProgram::Type3 {
+            font_matrix,
+            char_procs,
+            resources,
+        } = &self.program
+        {
+            for &code in bytes {
+                let gname = self.code_to_name[code as usize].as_deref();
+                let pdf_w = if (code as usize) >= self.first_char
+                    && (code as usize) - self.first_char < self.widths.len()
+                {
+                    Some(self.widths[(code as usize) - self.first_char])
+                } else {
+                    None
+                };
+                let st = gname.and_then(|n| char_procs.get(n)).cloned();
+                // Type 3 widths are in glyph space (scaled by font_matrix.0[0] * 1000)
+                let adv = pdf_w.unwrap_or(1000.0) * font_matrix.0[0] * 1000.0;
+                out.push(GlyphRender {
+                    path: None,
+                    type3_stream: st.map(|s| (s, *font_matrix, resources.clone())),
+                    advance: (adv, 0.0),
+                    origin_offset: (0.0, 0.0),
+                });
             }
+            return out;
+        }
+
+        for &code in bytes {
+            let cg = self.get_simple_cached(code);
+            let path = if matches!(self.program, FontProgram::Empty) {
+                None
+            } else {
+                Some(cg.path.clone())
+            };
+            out.push(GlyphRender {
+                path,
+                type3_stream: None,
+                advance: cg.advance,
+                origin_offset: cg.origin_offset,
+            });
         }
         out
     }
@@ -1499,28 +1370,98 @@ fn apply_pdf_encoding(
     has_base
 }
 
+fn parse_predefined_cmap_name(name: &str, is_unicode_cjk_cmap: &mut bool) -> CMap {
+    if name.starts_with("UniJIS-")
+        || name.starts_with("UniKS-")
+        || name.starts_with("UniGB-")
+        || name.starts_with("UniCNS-")
+    {
+        *is_unicode_cjk_cmap = true;
+    }
+    if name.contains("RKSJ") {
+        CMap::rksj(name.ends_with("-V"))
+    } else if name.ends_with("-V") {
+        CMap::identity_v()
+    } else {
+        CMap::identity_h()
+    }
+}
+
+fn parse_cmap_obj(
+    doc: &Document,
+    enc_raw: &PdfObj,
+    is_unicode_cjk_cmap: &mut bool,
+    depth: usize,
+) -> CMap {
+    if depth >= 8 {
+        return CMap::identity_h();
+    }
+    let enc_obj = doc.resolve(enc_raw).unwrap_or(PdfObj::Null);
+    match enc_obj {
+        PdfObj::Name(ref n) if n == b"Identity-V" => CMap::identity_v(),
+        PdfObj::Name(ref n) => {
+            let s = String::from_utf8_lossy(n);
+            parse_predefined_cmap_name(&s, is_unicode_cjk_cmap)
+        }
+        PdfObj::Stream(ref st) => {
+            let raw = doc.decode_stream(st, 8 * 1024 * 1024).unwrap_or_default();
+            let mut cm = CMap::parse(&raw);
+            if let Some(wm) = dict_get(&st.dict, b"WMode").and_then(|o| o.as_i64()) {
+                cm.wmode = wm.clamp(0, 1) as u8;
+            }
+            if let Some(use_obj) = dict_get(&st.dict, b"UseCMap") {
+                let base = parse_cmap_obj(doc, use_obj, is_unicode_cjk_cmap, depth + 1);
+                cm.merge_base(base);
+            } else if let Some(ref base_name) = cm.use_cmap.clone() {
+                let base = parse_predefined_cmap_name(base_name, is_unicode_cjk_cmap);
+                cm.merge_base(base);
+            }
+            cm
+        }
+        _ => CMap::identity_h(),
+    }
+}
+
 fn parse_cid_widths(doc: &Document, obj: &PdfObj, out: &mut HashMap<u32, f64>) {
+    const MAX_CID_ENTRIES: usize = 131_072;
     let Some(arr) = obj.as_array() else { return };
     let mut i = 0;
-    while i + 1 < arr.len() {
-        let Some(c_first) = doc.resolve(&arr[i]).ok().and_then(|o| o.as_i64()) else {
+    let mut budget = MAX_CID_ENTRIES;
+    while i + 1 < arr.len() && budget > 0 {
+        let Some(c_first_i) = doc.resolve(&arr[i]).ok().and_then(|o| o.as_i64()) else {
             i += 1;
             continue;
         };
         let next = doc.resolve(&arr[i + 1]).unwrap_or(PdfObj::Null);
         if let Some(sub) = next.as_array() {
-            for (k, w) in sub.iter().enumerate() {
-                if let Some(wv) = doc.resolve_f64(w) {
-                    out.insert((c_first as u32).saturating_add(k as u32), wv);
+            if (0..=65535).contains(&c_first_i) {
+                let c_first = c_first_i as u32;
+                for (k, w) in sub.iter().enumerate() {
+                    if budget == 0 {
+                        break;
+                    }
+                    let cid = c_first.saturating_add(k as u32);
+                    if cid > 65535 {
+                        break;
+                    }
+                    if let Some(wv) = doc.resolve_f64(w) {
+                        out.insert(cid, wv);
+                        budget -= 1;
+                    }
                 }
             }
             i += 2;
         } else if i + 2 < arr.len() {
-            let c_last = next.as_i64().unwrap_or(c_first);
+            let c_last_i = next.as_i64().unwrap_or(c_first_i);
             let wv = doc.resolve_f64(&arr[i + 2]).unwrap_or(1000.0);
-            let count = (c_last - c_first).clamp(0, 65536) as u32;
-            for k in 0..=count {
-                out.insert((c_first as u32).saturating_add(k), wv);
+            if c_first_i <= 65535 && c_last_i >= 0 && c_last_i >= c_first_i {
+                let lo = c_first_i.clamp(0, 65535) as u32;
+                let hi = c_last_i.clamp(0, 65535) as u32;
+                let count = hi.saturating_sub(lo).min(budget.saturating_sub(1) as u32);
+                for k in 0..=count {
+                    out.insert(lo + k, wv);
+                }
+                budget = budget.saturating_sub(count as usize + 1);
             }
             i += 3;
         } else {
@@ -1530,32 +1471,47 @@ fn parse_cid_widths(doc: &Document, obj: &PdfObj, out: &mut HashMap<u32, f64>) {
 }
 
 fn parse_cid_w2(doc: &Document, obj: &PdfObj, out: &mut HashMap<u32, (f64, f64, f64)>) {
+    const MAX_CID_ENTRIES: usize = 131_072;
     let Some(arr) = obj.as_array() else { return };
     let mut i = 0;
-    while i + 1 < arr.len() {
-        let Some(c_first) = doc.resolve(&arr[i]).ok().and_then(|o| o.as_i64()) else {
+    let mut budget = MAX_CID_ENTRIES;
+    while i + 1 < arr.len() && budget > 0 {
+        let Some(c_first_i) = doc.resolve(&arr[i]).ok().and_then(|o| o.as_i64()) else {
             i += 1;
             continue;
         };
         let next = doc.resolve(&arr[i + 1]).unwrap_or(PdfObj::Null);
         if let Some(sub) = next.as_array() {
-            let mut k = 0;
-            while k + 2 < sub.len() {
-                let w1y = doc.resolve_f64(&sub[k]).unwrap_or(-1000.0);
-                let vx = doc.resolve_f64(&sub[k + 1]).unwrap_or(500.0);
-                let vy = doc.resolve_f64(&sub[k + 2]).unwrap_or(880.0);
-                out.insert((c_first as u32).saturating_add((k / 3) as u32), (w1y, vx, vy));
-                k += 3;
+            if (0..=65535).contains(&c_first_i) {
+                let c_first = c_first_i as u32;
+                let mut k = 0;
+                while k + 2 < sub.len() && budget > 0 {
+                    let cid = c_first.saturating_add((k / 3) as u32);
+                    if cid > 65535 {
+                        break;
+                    }
+                    let w1y = doc.resolve_f64(&sub[k]).unwrap_or(-1000.0);
+                    let vx = doc.resolve_f64(&sub[k + 1]).unwrap_or(500.0);
+                    let vy = doc.resolve_f64(&sub[k + 2]).unwrap_or(880.0);
+                    out.insert(cid, (w1y, vx, vy));
+                    budget -= 1;
+                    k += 3;
+                }
             }
             i += 2;
         } else if i + 4 < arr.len() {
-            let c_last = next.as_i64().unwrap_or(c_first);
+            let c_last_i = next.as_i64().unwrap_or(c_first_i);
             let w1y = doc.resolve_f64(&arr[i + 2]).unwrap_or(-1000.0);
             let vx = doc.resolve_f64(&arr[i + 3]).unwrap_or(500.0);
             let vy = doc.resolve_f64(&arr[i + 4]).unwrap_or(880.0);
-            let count = (c_last - c_first).clamp(0, 65536) as u32;
-            for k in 0..=count {
-                out.insert((c_first as u32).saturating_add(k), (w1y, vx, vy));
+            if c_first_i <= 65535 && c_last_i >= 0 && c_last_i >= c_first_i {
+                let lo = c_first_i.clamp(0, 65535) as u32;
+                let hi = c_last_i.clamp(0, 65535) as u32;
+                let count = hi.saturating_sub(lo).min(budget.saturating_sub(1) as u32);
+                for k in 0..=count {
+                    out.insert(lo + k, (w1y, vx, vy));
+                }
+                budget = budget.saturating_sub(count as usize + 1);
             }
             i += 5;
         } else {

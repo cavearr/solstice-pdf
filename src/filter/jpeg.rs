@@ -99,6 +99,7 @@ impl HuffTable {
         if br.bits < 16 {
             br.refill();
         }
+        br.check_eof()?;
         let entry = self.fast[(br.buf >> (64 - FAST_HUFF_BITS)) as usize];
         if entry != 0 {
             let len = (entry >> 8) as u32;
@@ -139,6 +140,7 @@ struct JpegBitReader<'a> {
     buf: u64,
     bits: u32,
     hit_marker: Option<u8>,
+    eof_zero_bytes: usize,
 }
 
 impl<'a> JpegBitReader<'a> {
@@ -149,12 +151,22 @@ impl<'a> JpegBitReader<'a> {
             buf: 0,
             bits: 0,
             hit_marker: None,
+            eof_zero_bytes: 0,
         }
+    }
+
+    #[inline]
+    fn check_eof(&self) -> Result<()> {
+        if self.eof_zero_bytes > 16 {
+            return Err(PdfError::Syntax("jpeg: unexpected end of scan".into()));
+        }
+        Ok(())
     }
 
     #[inline]
     fn next_byte(&mut self) -> u8 {
         if self.hit_marker.is_some() || self.pos >= self.data.len() {
+            self.eof_zero_bytes = self.eof_zero_bytes.saturating_add(1);
             return 0;
         }
         let b = self.data[self.pos];
@@ -240,6 +252,7 @@ impl<'a> JpegBitReader<'a> {
         if self.bits == 0 {
             self.refill();
         }
+        self.check_eof()?;
         let bit = (self.buf >> 63) as u32;
         self.buf <<= 1;
         self.bits = self.bits.saturating_sub(1);
@@ -251,9 +264,13 @@ impl<'a> JpegBitReader<'a> {
         if n == 0 {
             return Ok(0);
         }
+        if n > 32 {
+            return Err(PdfError::Syntax("jpeg: bit count > 32".into()));
+        }
         if self.bits < n {
             self.refill();
         }
+        self.check_eof()?;
         let v = (self.buf >> (64 - n)) as u32;
         self.buf <<= n;
         self.bits = self.bits.saturating_sub(n);
@@ -266,9 +283,13 @@ impl<'a> JpegBitReader<'a> {
         if n == 0 {
             return Ok(0);
         }
+        if n > 32 {
+            return Err(PdfError::Syntax("jpeg: extend bit count > 32".into()));
+        }
         if self.bits < n {
             self.refill();
         }
+        self.check_eof()?;
         let v = (self.buf >> (64 - n)) as i32;
         let neg_mask = !((self.buf as i64) >> 63) as i32;
         self.buf <<= n;
@@ -279,6 +300,7 @@ impl<'a> JpegBitReader<'a> {
     fn reset_restart(&mut self) {
         self.buf = 0;
         self.bits = 0;
+        self.eof_zero_bytes = 0;
         if let Some(m) = self.hit_marker.take() {
             if (0xd0..=0xd7).contains(&m) && self.pos + 2 <= self.data.len() {
                 self.pos += 2;
@@ -325,7 +347,16 @@ struct Component {
 }
 
 pub fn decode_jpeg(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
-    let (_, _, _, out) = decode_jpeg_inner(input, 0, max_out)?;
+    let (_, _, _, out) = decode_jpeg_inner(input, 0, None, max_out)?;
+    Ok(out)
+}
+
+pub fn decode_jpeg_with_parms(
+    input: &[u8],
+    color_transform: Option<i64>,
+    max_out: usize,
+) -> Result<Vec<u8>> {
+    let (_, _, _, out) = decode_jpeg_inner(input, 0, color_transform, max_out)?;
     Ok(out)
 }
 
@@ -337,7 +368,7 @@ pub fn decode_jpeg_scaled(
     scale_shift: usize,
     max_out: usize,
 ) -> Result<(usize, usize, usize, Vec<u8>)> {
-    decode_jpeg_inner(input, scale_shift.min(2), max_out)
+    decode_jpeg_inner(input, scale_shift.min(2), None, max_out)
 }
 
 /// Exact 2×2 box-average of an 8×8 IDCT via exact trigonometric 4-point IDCT:
@@ -461,6 +492,7 @@ fn idct_box_2x2(block: &[i32; 64]) -> [u8; 4] {
 fn decode_jpeg_inner(
     input: &[u8],
     scale_shift: usize,
+    color_transform: Option<i64>,
     max_out: usize,
 ) -> Result<(usize, usize, usize, Vec<u8>)> {
     if input.len() < 4 {
@@ -481,6 +513,7 @@ fn decode_jpeg_inner(
     let mut ac_tables: [Option<HuffTable>; 4] = [None, None, None, None];
 
     let mut width = 0usize;
+    let mut scan_count = 0usize;
     let mut height = 0usize;
     let mut progressive = false;
     let mut comps: Vec<Component> = Vec::new();
@@ -658,6 +691,10 @@ fn decode_jpeg_inner(
                 // SOS (Start of Scan)
                 if comps.is_empty() || seg.is_empty() {
                     return Err(PdfError::Syntax("jpeg: SOS before SOF".into()));
+                }
+                scan_count += 1;
+                if scan_count > 128 {
+                    return Err(PdfError::Limit("jpeg: too many SOS scans".into()));
                 }
                 let ns = seg[0] as usize;
                 if seg.len() < 1 + ns * 2 + 3 {
@@ -1280,10 +1317,26 @@ fn decode_jpeg_inner(
     unsafe {
         out.set_len(out_w * out_h * nf);
     }
-    // In PDF, 3-component JPEG is YCbCr unless Adobe APP14 transform == 0 or component IDs are 'R','G','B'
+    // In PDF (ISO 32000-1 Table 13): Adobe APP14 overrides `/ColorTransform` when present;
+    // otherwise `/ColorTransform 0|1` overrides the default (3-comp YCbCr unless 'R','G','B'; 4-comp CMYK).
     let is_rgb_ids =
         nf == 3 && comps[0].id == b'R' && comps[1].id == b'G' && comps[2].id == b'B';
-    let is_ycbcr = nf == 3 && adobe_transform != Some(0) && !is_rgb_ids;
+    let is_ycbcr = nf == 3
+        && if let Some(at) = adobe_transform {
+            at != 0
+        } else if let Some(ct) = color_transform {
+            ct != 0
+        } else {
+            !is_rgb_ids
+        };
+    let is_ycck_4 = nf == 4
+        && if let Some(at) = adobe_transform {
+            at == 2
+        } else if let Some(ct) = color_transform {
+            ct != 0
+        } else {
+            false
+        };
     let row_stride = out_w * nf;
     let h_samps: Vec<usize> = comps.iter().map(|c| c.h_samp).collect();
     let v_samps: Vec<usize> = comps.iter().map(|c| c.v_samp).collect();
@@ -1376,7 +1429,7 @@ fn decode_jpeg_inner(
                 let sy1 = ((y * v_samps[1]) / max_v).min(ph1.saturating_sub(1)) * pw1;
                 let sy2 = ((y * v_samps[2]) / max_v).min(ph2.saturating_sub(1)) * pw2;
                 let sy3 = ((y * v_samps[3]) / max_v).min(ph3.saturating_sub(1)) * pw3;
-                let is_ycck = adobe_transform == Some(2);
+                let is_ycck = is_ycck_4;
                 let max0 = pw0.saturating_sub(1);
                 let max1 = pw1.saturating_sub(1);
                 let max2 = pw2.saturating_sub(1);
@@ -1531,6 +1584,9 @@ fn decode_progressive_scan(
                             PdfError::Syntax("jpeg: missing progressive DC DHT".into())
                         })?;
                         let t = dc_ht.decode(br)? as u32;
+                        if t > 15 {
+                            return Err(PdfError::Syntax("jpeg: bad progressive DC cat".into()));
+                        }
                         let diff = br.receive_extend(t)?;
                         comps[ci].dc_pred += diff;
                         comps[ci].coeffs[bidx][0] =
@@ -1596,6 +1652,9 @@ fn decode_progressive_scan(
                                     PdfError::Syntax("jpeg: missing progressive DC DHT".into())
                                 })?;
                                 let t = dc_ht.decode(br)? as u32;
+                                if t > 15 {
+                                    return Err(PdfError::Syntax("jpeg: bad progressive DC cat".into()));
+                                }
                                 let diff = br.receive_extend(t)?;
                                 comps[ci].dc_pred += diff;
                                 comps[ci].coeffs[bidx][0] = (comps[ci].dc_pred << al)
@@ -1874,6 +1933,7 @@ pub fn decode_jpeg_downscaled_8x(input: &[u8]) -> Result<(usize, usize, usize, V
     }
 
     let mut width = 0usize;
+    let mut scan_count = 0usize;
     let mut height = 0usize;
     let mut comps: Vec<DcComp> = Vec::new();
     let mut max_h = 1usize;
@@ -2026,6 +2086,10 @@ pub fn decode_jpeg_downscaled_8x(input: &[u8]) -> Result<(usize, usize, usize, V
                 if comps.is_empty() || seg.is_empty() {
                     return Err(PdfError::Syntax("jpeg: SOS before SOF".into()));
                 }
+                scan_count += 1;
+                if scan_count > 128 {
+                    return Err(PdfError::Limit("jpeg: too many SOS scans".into()));
+                }
                 let ns = seg[0] as usize;
                 if seg.len() < 1 + ns * 2 + 3 {
                     return Err(PdfError::Syntax("jpeg: truncated SOS".into()));
@@ -2153,7 +2217,7 @@ pub fn decode_jpeg_downscaled_8x(input: &[u8]) -> Result<(usize, usize, usize, V
                     out.push(v[1] as u8);
                     out.push(v[2] as u8);
                 }
-            } else {
+            } else if nf == 4 {
                 let mut v = [0u8; 4];
                 for c in 0..4 {
                     let sx = ((bx * comps[c].h_samp) / max_h).min(comps[c].blocks_w - 1);
@@ -2172,6 +2236,12 @@ pub fn decode_jpeg_downscaled_8x(input: &[u8]) -> Result<(usize, usize, usize, V
                     out.extend_from_slice(&[c, m, yv, v[3]]);
                 } else {
                     out.extend_from_slice(&v);
+                }
+            } else {
+                for c in 0..nf {
+                    let sx = ((bx * comps[c].h_samp) / max_h).min(comps[c].blocks_w - 1);
+                    let sy = ((by * comps[c].v_samp) / max_v).min(comps[c].blocks_h - 1);
+                    out.push(comps[c].dc_plane[sy * comps[c].blocks_w + sx]);
                 }
             }
         }

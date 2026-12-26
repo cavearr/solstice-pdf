@@ -8,6 +8,7 @@
 //! Dictionary / Halftone / Symbol Dictionary / Text Regions, striping, and unknown page height.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::error::{PdfError, Result};
 use crate::filter::ccitt;
@@ -614,6 +615,9 @@ impl HuffTable {
         let mut lines = Vec::new();
         let mut cur_low = htlow;
         while cur_low < hthigh {
+            if lines.len() >= 65_536 {
+                return Err(PdfError::Limit("jbig2: custom huffman table exceeds limit".into()));
+            }
             let pref_len = br
                 .read_bits(htps as u32)
                 .ok_or_else(|| PdfError::Syntax("jbig2: custom huff EOF".into()))?
@@ -1190,7 +1194,7 @@ struct TextRegionParams<'a> {
     rtemplate: u8,
     rat: [i8; 4],
     num_instances: usize,
-    syms: &'a [Bitmap],
+    syms: &'a [Arc<Bitmap>],
     // Huffman tables (used iff `huff == true`)
     huff_fs: Option<&'a HuffTable>,
     huff_ds: Option<&'a HuffTable>,
@@ -1420,8 +1424,8 @@ fn decode_text_region(
                 0
             };
 
-            let base_sym = match p.syms.get(sym_id) {
-                Some(s) => s,
+            let base_sym: &Bitmap = match p.syms.get(sym_id) {
+                Some(s) => s.as_ref(),
                 None => {
                     n_inst += 1;
                     continue;
@@ -1534,7 +1538,7 @@ fn decode_text_region(
 // ============================================================================
 
 struct SymbolDictData {
-    exported: Vec<Bitmap>,
+    exported: Vec<Arc<Bitmap>>,
     gb_stats: Option<Vec<u8>>,
     gr_stats: Option<Vec<u8>>,
 }
@@ -1554,10 +1558,12 @@ struct Jbig2Decoder {
     page_height_unknown: bool,
     page_default_pixel: u8,
     page_default_comb_op: u8,
+    max_bytes: usize,
+    stored_bytes: usize,
 }
 
 impl Jbig2Decoder {
-    fn new() -> Self {
+    fn new(max_out: usize) -> Self {
         Self {
             segments: HashMap::new(),
             page: None,
@@ -1566,7 +1572,23 @@ impl Jbig2Decoder {
             page_height_unknown: false,
             page_default_pixel: 0,
             page_default_comb_op: 0,
+            max_bytes: max_out.max(64 * 1024 * 1024).min(256 * 1024 * 1024),
+            stored_bytes: 0,
         }
+    }
+
+    fn charge_bytes(&mut self, bytes: usize) -> Result<()> {
+        self.stored_bytes = self.stored_bytes.saturating_add(bytes);
+        if self.stored_bytes > self.max_bytes {
+            return Err(PdfError::Limit("jbig2: memory budget exceeded".into()));
+        }
+        Ok(())
+    }
+
+    fn store_segment(&mut self, seg_num: u32, seg: SegmentResult, added_bytes: usize) -> Result<()> {
+        self.charge_bytes(added_bytes)?;
+        self.segments.insert(seg_num, seg);
+        Ok(())
     }
 
     fn decode_stream_bytes(&mut self, data: &[u8]) -> Result<()> {
@@ -1829,7 +1851,8 @@ impl Jbig2Decoder {
         }
 
         if hdr.seg_type == 36 {
-            self.segments.insert(hdr.seg_num, SegmentResult::Region(bm));
+            let b = bm.data.len();
+            self.store_segment(hdr.seg_num, SegmentResult::Region(bm), b)?;
         } else {
             let comb_op = if hdr.seg_type == 39 { rinfo.comb_op } else { rinfo.comb_op };
             self.composite_to_page(&bm, rinfo.x, rinfo.y, comb_op)?;
@@ -1902,7 +1925,8 @@ impl Jbig2Decoder {
         )?;
 
         if hdr.seg_type == 40 {
-            self.segments.insert(hdr.seg_num, SegmentResult::Region(bm));
+            let b = bm.data.len();
+            self.store_segment(hdr.seg_num, SegmentResult::Region(bm), b)?;
         } else {
             // Note: when refining the page bitmap directly, ITU-T T.88 §7.4.7.5 says comb_op = REPLACE if external
             // or rinfo.comb_op (usually REPLACE=4 or OR/AND/XOR/XNOR per region flags!)
@@ -1953,12 +1977,14 @@ impl Jbig2Decoder {
                 },
             )?
         };
+        let mut pat_bytes = 0usize;
         let mut pats = Vec::with_capacity(n_pats);
         for i in 0..n_pats {
-            pats.push(coll.slice_rect(i * hdpw, 0, hdpw, hdph)?);
+            let p = coll.slice_rect(i * hdpw, 0, hdpw, hdph)?;
+            pat_bytes = pat_bytes.saturating_add(p.data.len() + 32);
+            pats.push(p);
         }
-        self.segments
-            .insert(hdr.seg_num, SegmentResult::PatternDict(pats));
+        self.store_segment(hdr.seg_num, SegmentResult::PatternDict(pats), pat_bytes)?;
         Ok(())
     }
 
@@ -1997,6 +2023,20 @@ impl Jbig2Decoder {
         let hbpp = ceil_log2(pats.len()).max(1) as usize;
         if hbpp > 24 || hgw > MAX_DIM || hgh > MAX_DIM {
             return Err(PdfError::Limit("jbig2: halftone grid too large".into()));
+        }
+        let plane_row_bytes = (hgw + 7) / 8;
+        let planes_bytes = plane_row_bytes
+            .saturating_mul(hgh)
+            .saturating_mul(hbpp);
+        if planes_bytes > self.max_bytes {
+            return Err(PdfError::Limit("jbig2: halftone bitplanes exceed memory limit".into()));
+        }
+        let total_work = (hgw as u128)
+            .saturating_mul(hgh as u128)
+            .saturating_mul(hpw.max(1) as u128)
+            .saturating_mul(hph.max(1) as u128);
+        if total_work > 256_000_000 {
+            return Err(PdfError::Limit("jbig2: halftone work exceeds limit".into()));
         }
 
         // Build optional skip bitmap (ITU-T T.88 §6.6.5 step 2)
@@ -2078,7 +2118,8 @@ impl Jbig2Decoder {
         }
 
         if hdr.seg_type == 20 {
-            self.segments.insert(hdr.seg_num, SegmentResult::Region(out));
+            let b = out.data.len();
+            self.store_segment(hdr.seg_num, SegmentResult::Region(out), b)?;
         } else {
             self.composite_to_page(&out, rinfo.x, rinfo.y, rinfo.comb_op)?;
         }
@@ -2146,11 +2187,14 @@ impl Jbig2Decoder {
         }
 
         // Gather imported symbols & optional inherited MQ contexts from referred-to symbol dicts
-        let mut in_syms: Vec<Bitmap> = Vec::new();
+        let mut in_syms: Vec<Arc<Bitmap>> = Vec::new();
         let mut inherited_gb: Option<Vec<u8>> = None;
         let mut inherited_gr: Option<Vec<u8>> = None;
         for &ref_id in &hdr.ref_segs {
             if let Some(SegmentResult::SymbolDict(sd)) = self.segments.get(&ref_id) {
+                if in_syms.len().saturating_add(sd.exported.len()) > MAX_SYMBOLS * 2 {
+                    return Err(PdfError::Limit("jbig2: imported symbol count exceeds limit".into()));
+                }
                 in_syms.extend(sd.exported.iter().cloned());
                 if use_context {
                     if let Some(ref g) = sd.gb_stats {
@@ -2313,7 +2357,8 @@ impl Jbig2Decoder {
                             skip: None,
                         },
                     )?;
-                    all_syms.push(bm);
+                    self.charge_bytes(bm.data.len())?;
+                    all_syms.push(Arc::new(bm));
                     n_new += 1;
                 } else if sdrefagg {
                     let refaggninst = if sdhuff {
@@ -2346,7 +2391,7 @@ impl Jbig2Decoder {
                             (id, dx, dy)
                         };
                         let empty_ref = Bitmap::new(0, 0, 0)?;
-                        let ref_bm = all_syms.get(id).unwrap_or(&empty_ref);
+                        let ref_bm: &Bitmap = all_syms.get(id).map(|b| b.as_ref()).unwrap_or(&empty_ref);
                         let rp = RefinementParams {
                             width: sw,
                             height: hc_h,
@@ -2414,7 +2459,8 @@ impl Jbig2Decoder {
                             &mut gr_stats,
                         )?
                     };
-                    all_syms.push(bm);
+                    self.charge_bytes(bm.data.len())?;
+                    all_syms.push(Arc::new(bm));
                     n_new += 1;
                 } else {
                     // `sdhuff && !sdrefagg`: collect widths for collective bitmap at end of height class
@@ -2453,7 +2499,9 @@ impl Jbig2Decoder {
                 };
                 let mut cur_x = 0usize;
                 for w in hc_widths {
-                    all_syms.push(coll.slice_rect(cur_x, 0, w, hc_h)?);
+                    let sym = coll.slice_rect(cur_x, 0, w, hc_h)?;
+                    self.charge_bytes(sym.data.len())?;
+                    all_syms.push(Arc::new(sym));
                     cur_x += w;
                 }
             }
@@ -2469,7 +2517,7 @@ impl Jbig2Decoder {
 
         // Export flags (§6.5.10)
         let total_syms = num_in + n_new;
-        let mut exported: Vec<Bitmap> = Vec::with_capacity(sdnumexsyms.min(total_syms));
+        let mut exported: Vec<Arc<Bitmap>> = Vec::with_capacity(sdnumexsyms.min(total_syms));
         let mut cur_idx = 0usize;
         let mut cur_flag = false;
         let mut zero_runs = 0usize;
@@ -2561,9 +2609,12 @@ impl Jbig2Decoder {
         }
 
         // Collect symbols from referred-to symbol dictionaries
-        let mut syms: Vec<Bitmap> = Vec::new();
+        let mut syms: Vec<Arc<Bitmap>> = Vec::new();
         for &ref_id in &hdr.ref_segs {
             if let Some(SegmentResult::SymbolDict(sd)) = self.segments.get(&ref_id) {
+                if syms.len().saturating_add(sd.exported.len()) > MAX_SYMBOLS * 2 {
+                    return Err(PdfError::Limit("jbig2: text symbol count exceeds limit".into()));
+                }
                 syms.extend(sd.exported.iter().cloned());
             }
         }
@@ -2699,7 +2750,8 @@ impl Jbig2Decoder {
         };
 
         if hdr.seg_type == 4 {
-            self.segments.insert(hdr.seg_num, SegmentResult::Region(out));
+            let b = out.data.len();
+            self.store_segment(hdr.seg_num, SegmentResult::Region(out), b)?;
         } else {
             self.composite_to_page(&out, rinfo.x, rinfo.y, rinfo.comb_op)?;
         }
@@ -2815,7 +2867,7 @@ fn parse_segment_header(data: &[u8], start: usize) -> Result<Option<(SegmentHead
 // ============================================================================
 
 pub fn decode_jbig2(input: &[u8], globals: Option<&[u8]>, max_out: usize) -> Result<Vec<u8>> {
-    let mut dec = Jbig2Decoder::new();
+    let mut dec = Jbig2Decoder::new(max_out);
     if let Some(g) = globals {
         dec.decode_stream_bytes(g)?;
     }

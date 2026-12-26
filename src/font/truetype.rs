@@ -25,6 +25,8 @@ pub struct TrueTypeFont {
     hmtx_off: usize,
     /// Unicode codepoint -> GID (from cmap 3,1 / 3,10 / 0,3 / 0,4 / 3,0).
     unicode_cmap: HashMap<u32, u16>,
+    /// Sorted Format 12 `(start_cp, end_cp, start_gid)` ranges beyond the direct HashMap budget.
+    unicode_ranges: Vec<(u32, u32, u32)>,
     /// True only when a genuine Unicode cmap (platform 3,1 / 3,10 / 0,*) exists (not symbol 3,0).
     has_real_unicode_cmap: bool,
     /// Single-byte MacRoman / platform 1,0 (and symbol 3,0) cmap if present.
@@ -67,7 +69,11 @@ impl TrueTypeFont {
             return Self::parse_face_bytes(bytes, 0);
         }
         let num_fonts = read_u32(data, 8) as usize;
-        if num_fonts == 0 || 12 + num_fonts * 4 > data.len() {
+        let header_end = num_fonts
+            .checked_mul(4)
+            .and_then(|b| b.checked_add(12))
+            .ok_or_else(|| PdfError::Syntax("ttc: header overflow".into()))?;
+        if num_fonts == 0 || header_end > data.len() {
             return Err(PdfError::Syntax("ttc: invalid header".into()));
         }
         let mut best_off = read_u32(data, 12) as usize;
@@ -106,14 +112,16 @@ impl TrueTypeFont {
 
     pub fn parse_face_bytes(bytes: FontBytes, sfnt_offset: usize) -> Result<Self> {
         let data = bytes.as_slice();
-        if sfnt_offset + 12 > data.len() {
+        if sfnt_offset.checked_add(12).map_or(true, |e| e > data.len()) {
             return Err(PdfError::Syntax("ttf: truncated header".into()));
         }
         let num_tables = read_u16(data, sfnt_offset + 4) as usize;
         let mut tables: HashMap<[u8; 4], (usize, usize)> = HashMap::new();
         for i in 0..num_tables.min(128) {
-            let off = sfnt_offset + 12 + i * 16;
-            if off + 16 > data.len() {
+            let Some(off) = sfnt_offset.checked_add(12 + i * 16) else {
+                break;
+            };
+            if off.checked_add(16).map_or(true, |e| e > data.len()) {
                 break;
             }
             let tag = [data[off], data[off + 1], data[off + 2], data[off + 3]];
@@ -163,13 +171,18 @@ impl TrueTypeFont {
         let cff_range = tables.get(b"CFF ").copied();
 
         let mut unicode_cmap = HashMap::new();
+        let mut unicode_ranges = Vec::new();
         let mut mac_cmap = HashMap::new();
         let mut has_real_unicode_cmap = false;
         if let Some(&(cmap_off, cmap_len)) = tables.get(b"cmap") {
             let end = cmap_off.saturating_add(cmap_len).min(data.len());
             if cmap_off < end {
-                has_real_unicode_cmap =
-                    parse_cmap(&data[cmap_off..end], &mut unicode_cmap, &mut mac_cmap);
+                has_real_unicode_cmap = parse_cmap(
+                    &data[cmap_off..end],
+                    &mut unicode_cmap,
+                    &mut unicode_ranges,
+                    &mut mac_cmap,
+                );
             }
         }
 
@@ -192,6 +205,7 @@ impl TrueTypeFont {
             glyf_len,
             hmtx_off,
             unicode_cmap,
+            unicode_ranges,
             has_real_unicode_cmap,
             mac_cmap,
             post_names,
@@ -204,11 +218,23 @@ impl TrueTypeFont {
     }
 
     pub fn gid_for_unicode(&self, cp: u32) -> Option<u16> {
-        self.unicode_cmap.get(&cp).copied()
+        if let Some(&g) = self.unicode_cmap.get(&cp) {
+            return Some(g);
+        }
+        if !self.unicode_ranges.is_empty() {
+            let idx = self.unicode_ranges.partition_point(|&(sc, _, _)| sc <= cp);
+            if idx > 0 {
+                let (sc, ec, sg) = self.unicode_ranges[idx - 1];
+                if cp >= sc && cp <= ec {
+                    return Some((sg.wrapping_add(cp - sc)) as u16);
+                }
+            }
+        }
+        None
     }
 
     pub fn has_unicode_cmap(&self) -> bool {
-        self.has_real_unicode_cmap && !self.unicode_cmap.is_empty()
+        self.has_real_unicode_cmap && (!self.unicode_cmap.is_empty() || !self.unicode_ranges.is_empty())
     }
 
     pub fn gid_for_mac(&self, code: u8) -> Option<u16> {
@@ -296,7 +322,8 @@ impl TrueTypeFont {
         budget: &mut usize,
         out: &mut Path,
     ) {
-        if depth > 16 || *budget == 0 || visiting.contains(&gid) {
+        const MAX_GLYPH_PATH_OPS: usize = 16_384;
+        if depth > 16 || *budget == 0 || out.ops.len() >= MAX_GLYPH_PATH_OPS || visiting.contains(&gid) {
             return;
         }
         *budget -= 1;
@@ -326,7 +353,7 @@ impl TrueTypeFont {
             end_pts.push(read_u16(g, 10 + i * 2) as usize);
         }
         let npts = end_pts.last().copied().unwrap_or(0) + 1;
-        if npts > 65536 {
+        if npts > 16_384 || out.ops.len().saturating_add(npts) > 16_384 {
             return;
         }
         let ins_len_off = 10 + num_contours * 2;
@@ -538,15 +565,15 @@ impl TrueTypeFont {
 }
 
 fn read_face_style(data: &[u8], sfnt_off: usize) -> Option<(String, bool, bool)> {
-    if sfnt_off + 12 > data.len() {
+    if sfnt_off.checked_add(12).map_or(true, |e| e > data.len()) {
         return None;
     }
     let ntables = read_u16(data, sfnt_off + 4) as usize;
     let mut name_off = None;
     let mut head_off = None;
     for i in 0..ntables.min(128) {
-        let p = sfnt_off + 12 + i * 16;
-        if p + 16 > data.len() {
+        let p = sfnt_off.checked_add(12 + i * 16)?;
+        if p.checked_add(16).map_or(true, |e| e > data.len()) {
             break;
         }
         let tag = &data[p..p + 4];
@@ -558,7 +585,7 @@ fn read_face_style(data: &[u8], sfnt_off: usize) -> Option<(String, bool, bool)>
         }
     }
     let mac_style = head_off
-        .filter(|&o| o + 46 <= data.len())
+        .filter(|&o| o.checked_add(46).map_or(false, |e| e <= data.len()))
         .map(|o| read_u16(data, o + 44))
         .unwrap_or(0);
     let is_bold = (mac_style & 1) != 0;
@@ -566,19 +593,23 @@ fn read_face_style(data: &[u8], sfnt_off: usize) -> Option<(String, bool, bool)>
 
     let mut ps_name = String::new();
     if let Some(noff) = name_off {
-        if noff + 6 <= data.len() {
+        if noff.checked_add(6).map_or(false, |e| e <= data.len()) {
             let count = read_u16(data, noff + 2) as usize;
-            let str_off = noff + read_u16(data, noff + 4) as usize;
+            let str_off = noff.saturating_add(read_u16(data, noff + 4) as usize);
             for i in 0..count.min(256) {
-                let rec = noff + 6 + i * 12;
-                if rec + 12 > data.len() {
+                let Some(rec) = noff.checked_add(6 + i * 12) else {
+                    break;
+                };
+                if rec.checked_add(12).map_or(true, |e| e > data.len()) {
                     break;
                 }
                 let pid = read_u16(data, rec);
                 let nid = read_u16(data, rec + 6);
                 let slen = read_u16(data, rec + 8) as usize;
-                let soff = str_off + read_u16(data, rec + 10) as usize;
-                if nid == 6 && soff + slen <= data.len() {
+                let Some(soff) = str_off.checked_add(read_u16(data, rec + 10) as usize) else {
+                    continue;
+                };
+                if nid == 6 && soff.checked_add(slen).map_or(false, |e| e <= data.len()) {
                     if pid == 1 {
                         ps_name = String::from_utf8_lossy(&data[soff..soff + slen]).into_owned();
                         break;
@@ -596,7 +627,12 @@ fn read_face_style(data: &[u8], sfnt_off: usize) -> Option<(String, bool, bool)>
     Some((ps_name, is_bold, is_italic))
 }
 
-fn parse_cmap(cmap: &[u8], unicode: &mut HashMap<u32, u16>, mac: &mut HashMap<u8, u16>) -> bool {
+fn parse_cmap(
+    cmap: &[u8],
+    unicode: &mut HashMap<u32, u16>,
+    unicode_ranges: &mut Vec<(u32, u32, u32)>,
+    mac: &mut HashMap<u8, u16>,
+) -> bool {
     if cmap.len() < 4 {
         return false;
     }
@@ -613,7 +649,7 @@ fn parse_cmap(cmap: &[u8], unicode: &mut HashMap<u32, u16>, mac: &mut HashMap<u8
         let pid = read_u16(cmap, rec);
         let eid = read_u16(cmap, rec + 2);
         let off = read_u32(cmap, rec + 4) as usize;
-        if off + 4 > cmap.len() {
+        if off.checked_add(4).map_or(true, |e| e > cmap.len()) {
             continue;
         }
         let prio = match (pid, eid) {
@@ -638,11 +674,14 @@ fn parse_cmap(cmap: &[u8], unicode: &mut HashMap<u32, u16>, mac: &mut HashMap<u8
     }
 
     if let Some((_, off)) = best_uni {
-        parse_cmap_subtable(&cmap[off..], unicode);
+        parse_cmap_subtable(&cmap[off..], unicode, Some(unicode_ranges));
+        if !unicode_ranges.is_empty() {
+            unicode_ranges.sort_unstable_by_key(|&(sc, _, _)| sc);
+        }
     }
     if let Some(off) = mac_sub {
         let mut tmp = HashMap::new();
-        parse_cmap_subtable(&cmap[off..], &mut tmp);
+        parse_cmap_subtable(&cmap[off..], &mut tmp, None);
         for (cp, gid) in tmp {
             if cp <= 255 && gid != 0 {
                 mac.insert(cp as u8, gid);
@@ -651,7 +690,7 @@ fn parse_cmap(cmap: &[u8], unicode: &mut HashMap<u32, u16>, mac: &mut HashMap<u8
     }
     if let Some(off) = sym_sub {
         let mut tmp = HashMap::new();
-        parse_cmap_subtable(&cmap[off..], &mut tmp);
+        parse_cmap_subtable(&cmap[off..], &mut tmp, None);
         for (cp, gid) in tmp {
             if gid != 0 {
                 // Microsoft Symbol cmap maps codes either at 0xF000..0xF0FF or directly 0x00..0xFF
@@ -667,7 +706,12 @@ fn parse_cmap(cmap: &[u8], unicode: &mut HashMap<u32, u16>, mac: &mut HashMap<u8
     best_uni.is_some()
 }
 
-fn parse_cmap_subtable(sub: &[u8], out: &mut HashMap<u32, u16>) {
+fn parse_cmap_subtable(
+    sub: &[u8],
+    out: &mut HashMap<u32, u16>,
+    mut ranges_out: Option<&mut Vec<(u32, u32, u32)>>,
+) {
+    const MAX_CMAP_DIRECT_INSERTIONS: usize = 131_072;
     if sub.len() < 4 {
         return;
     }
@@ -685,28 +729,46 @@ fn parse_cmap_subtable(sub: &[u8], out: &mut HashMap<u32, u16>) {
                 return;
             }
             let seg_count = (read_u16(sub, 6) / 2) as usize;
-            let end_off = 14;
-            let start_off = end_off + seg_count * 2 + 2;
-            let delta_off = start_off + seg_count * 2;
-            let range_off = delta_off + seg_count * 2;
-            if range_off + seg_count * 2 > sub.len() {
+            let end_off = 14usize;
+            let Some(start_off) = end_off.checked_add(seg_count.saturating_mul(2) + 2) else {
+                return;
+            };
+            let Some(delta_off) = start_off.checked_add(seg_count.saturating_mul(2)) else {
+                return;
+            };
+            let Some(range_off) = delta_off.checked_add(seg_count.saturating_mul(2)) else {
+                return;
+            };
+            if range_off
+                .checked_add(seg_count.saturating_mul(2))
+                .map_or(true, |e| e > sub.len())
+            {
                 return;
             }
+            let mut inserted = 0usize;
             for s in 0..seg_count {
                 let end_c = read_u16(sub, end_off + s * 2) as u32;
                 let start_c = read_u16(sub, start_off + s * 2) as u32;
                 if start_c == 0xffff && end_c == 0xffff {
                     break;
                 }
+                if start_c > end_c {
+                    continue;
+                }
                 let delta = read_i16(sub, delta_off + s * 2) as i32;
                 let ro_pos = range_off + s * 2;
                 let ro = read_u16(sub, ro_pos) as usize;
                 for cp in start_c..=end_c {
+                    if inserted >= MAX_CMAP_DIRECT_INSERTIONS {
+                        return;
+                    }
                     let gid = if ro == 0 {
                         ((cp as i32 + delta) & 0xffff) as u16
                     } else {
-                        let gpos = ro_pos + ro + ((cp - start_c) as usize) * 2;
-                        if gpos + 2 <= sub.len() {
+                        let gpos = ro_pos
+                            .saturating_add(ro)
+                            .saturating_add(((cp - start_c) as usize).saturating_mul(2));
+                        if gpos.checked_add(2).map_or(false, |e| e <= sub.len()) {
                             let raw = read_u16(sub, gpos);
                             if raw != 0 {
                                 ((raw as i32 + delta) & 0xffff) as u16
@@ -719,6 +781,7 @@ fn parse_cmap_subtable(sub: &[u8], out: &mut HashMap<u32, u16>) {
                     };
                     if gid != 0 {
                         out.insert(cp, gid);
+                        inserted += 1;
                     }
                 }
             }
@@ -742,17 +805,30 @@ fn parse_cmap_subtable(sub: &[u8], out: &mut HashMap<u32, u16>) {
                 return;
             }
             let ngroups = read_u32(sub, 12) as usize;
-            for g in 0..ngroups.min(131072) {
-                let p = 16 + g * 12;
-                if p + 12 > sub.len() {
+            let mut inserted = 0usize;
+            for g in 0..ngroups.min(131_072) {
+                let Some(p) = 16usize.checked_add(g.saturating_mul(12)) else {
+                    break;
+                };
+                if p.checked_add(12).map_or(true, |e| e > sub.len()) {
                     break;
                 }
                 let sc = read_u32(sub, p);
-                let ec = read_u32(sub, p + 4);
+                let ec = read_u32(sub, p + 4).min(0x10FFFF);
                 let sg = read_u32(sub, p + 8);
-                let count = ec.saturating_sub(sc).min(65536);
-                for d in 0..=count {
-                    out.insert(sc + d, (sg + d) as u16);
+                if sc > ec {
+                    continue;
+                }
+                let span = (ec - sc) as usize + 1;
+                if span <= 4096 && inserted + span <= MAX_CMAP_DIRECT_INSERTIONS {
+                    for d in 0..=(ec - sc) {
+                        out.insert(sc + d, (sg.wrapping_add(d)) as u16);
+                    }
+                    inserted += span;
+                } else if let Some(ref mut ranges) = ranges_out {
+                    if ranges.len() < 131_072 {
+                        ranges.push((sc, ec, sg));
+                    }
                 }
             }
         }

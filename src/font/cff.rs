@@ -14,7 +14,7 @@ use crate::render::path::Path;
 
 #[derive(Clone)]
 pub struct CffPrivate {
-    pub local_subrs: Vec<(u32, u32)>,
+    pub local_subrs: Arc<[(u32, u32)]>,
     pub default_width_x: f64,
     pub nominal_width_x: f64,
     pub font_matrix: Option<[f64; 6]>,
@@ -27,7 +27,7 @@ pub struct CffFont {
     cff_len: usize,
     pub charstrings: Vec<(u32, u32)>,
     pub global_subrs: Vec<(u32, u32)>,
-    pub local_subrs: Vec<(u32, u32)>,
+    pub local_subrs: Arc<[(u32, u32)]>,
     pub default_width_x: f64,
     pub nominal_width_x: f64,
     /// Per-FD Private DICTs for CID-keyed CFF fonts (`CIDFontType0C`).
@@ -101,9 +101,14 @@ impl CffFont {
             return Err(PdfError::Syntax("cff: missing CharStrings".into()));
         };
 
-        let parse_private = |psize: usize, poff: usize| -> CffPrivate {
+        let empty_subrs: Arc<[(u32, u32)]> = Arc::from([]);
+        let mut priv_cache: HashMap<(usize, usize), CffPrivate> = HashMap::new();
+        let mut parse_private = |psize: usize, poff: usize| -> CffPrivate {
+            if let Some(hit) = priv_cache.get(&(psize, poff)) {
+                return hit.clone();
+            }
             let mut p = CffPrivate {
-                local_subrs: Vec::new(),
+                local_subrs: Arc::clone(&empty_subrs),
                 default_width_x: 0.0,
                 nominal_width_x: 0.0,
                 font_matrix: None,
@@ -116,11 +121,12 @@ impl CffFont {
                     let sub_off = poff.saturating_add(sub_rel.max(0) as usize);
                     if sub_off < data.len() {
                         if let Ok((subs, _)) = parse_index_ranges(data, sub_off) {
-                            p.local_subrs = subs;
+                            p.local_subrs = Arc::from(subs);
                         }
                     }
                 }
             }
+            priv_cache.insert((psize, poff), p.clone());
             p
         };
 
@@ -132,10 +138,10 @@ impl CffFont {
                     priv_vals[1].max(0.0) as usize,
                 )
             } else {
-                CffPrivate { local_subrs: Vec::new(), default_width_x: 0.0, nominal_width_x: 0.0, font_matrix: None }
+                CffPrivate { local_subrs: Arc::clone(&empty_subrs), default_width_x: 0.0, nominal_width_x: 0.0, font_matrix: None }
             }
         } else {
-            CffPrivate { local_subrs: Vec::new(), default_width_x: 0.0, nominal_width_x: 0.0, font_matrix: None }
+            CffPrivate { local_subrs: Arc::clone(&empty_subrs), default_width_x: 0.0, nominal_width_x: 0.0, font_matrix: None }
         };
         let local_subrs = top_priv.local_subrs;
         let default_width_x = top_priv.default_width_x;
@@ -154,10 +160,10 @@ impl CffFont {
                                 if pv.len() >= 2 {
                                     parse_private(pv[0].max(0.0) as usize, pv[1].max(0.0) as usize)
                                 } else {
-                                    CffPrivate { local_subrs: Vec::new(), default_width_x: 0.0, nominal_width_x: 0.0, font_matrix: None }
+                                    CffPrivate { local_subrs: Arc::clone(&empty_subrs), default_width_x: 0.0, nominal_width_x: 0.0, font_matrix: None }
                                 }
                             } else {
-                                CffPrivate { local_subrs: Vec::new(), default_width_x: 0.0, nominal_width_x: 0.0, font_matrix: None }
+                                CffPrivate { local_subrs: Arc::clone(&empty_subrs), default_width_x: 0.0, nominal_width_x: 0.0, font_matrix: None }
                             };
                             priv_info.font_matrix = fd
                                 .get_floats(0x0c07)
@@ -183,6 +189,7 @@ impl CffFont {
                                 let nranges = u16::from_be_bytes([data[fdsel_off + 1], data[fdsel_off + 2]]) as usize;
                                 fd_select = vec![0u8; ng];
                                 let mut p = fdsel_off + 3;
+                                let mut prev_end = 0usize;
                                 for _ in 0..nranges {
                                     if p + 5 > data.len() {
                                         break;
@@ -190,9 +197,11 @@ impl CffFont {
                                     let first = u16::from_be_bytes([data[p], data[p + 1]]) as usize;
                                     let fd = data[p + 2];
                                     let next_first = u16::from_be_bytes([data[p + 3], data[p + 4]]) as usize;
+                                    let start = first.max(prev_end).min(ng);
                                     let end = next_first.min(ng);
-                                    for g in first.min(ng)..end {
-                                        fd_select[g] = fd;
+                                    if end > start {
+                                        fd_select[start..end].fill(fd);
+                                        prev_end = end;
                                     }
                                     p += 3;
                                 }
@@ -500,13 +509,35 @@ impl CffFont {
     }
 
     pub fn glyph_outline_1000(&self, gid: usize) -> (Path, f64) {
-        self.glyph_outline_1000_inner(gid, 0)
+        let (raw_path, raw_w, fm) = self.glyph_outline_unscaled_inner(gid, 0);
+        // Apply CFF FontMatrix ONCE -> 1000-unit PDF glyph space (handles 2048-UPM & oblique CFF fonts!)
+        let is_std_1000 = (fm[0] - 0.001).abs() < 1e-9
+            && fm[1].abs() < 1e-9
+            && fm[2].abs() < 1e-9
+            && (fm[3] - 0.001).abs() < 1e-9
+            && fm[4].abs() < 1e-9
+            && fm[5].abs() < 1e-9;
+        if is_std_1000 {
+            (raw_path, raw_w)
+        } else {
+            let m = crate::render::state::Matrix([
+                fm[0] * 1000.0,
+                fm[1] * 1000.0,
+                fm[2] * 1000.0,
+                fm[3] * 1000.0,
+                fm[4] * 1000.0,
+                fm[5] * 1000.0,
+            ]);
+            let mut scaled = Path::new();
+            scaled.extend_transformed(&raw_path, m);
+            (scaled, raw_w * fm[0] * 1000.0)
+        }
     }
 
-    fn glyph_outline_1000_inner(&self, gid: usize, seac_depth: usize) -> (Path, f64) {
+    fn glyph_outline_unscaled_inner(&self, gid: usize, seac_depth: usize) -> (Path, f64, [f64; 6]) {
         let (lsubrs, def_w, nom_w, fm) = self.private_for_gid(gid);
         let Some(&cs_range) = self.charstrings.get(gid) else {
-            return (Path::new(), def_w * fm[0] * 1000.0);
+            return (Path::new(), def_w, fm);
         };
         let cs = self.slice_range(cs_range);
         let mut runner = Type2Runner {
@@ -529,28 +560,7 @@ impl CffFont {
         if runner.open {
             runner.path.close();
         }
-        // Apply CFF FontMatrix -> 1000-unit PDF glyph space (handles 2048-UPM & oblique CFF fonts!)
-        let is_std_1000 = (fm[0] - 0.001).abs() < 1e-9
-            && fm[1].abs() < 1e-9
-            && fm[2].abs() < 1e-9
-            && (fm[3] - 0.001).abs() < 1e-9
-            && fm[4].abs() < 1e-9
-            && fm[5].abs() < 1e-9;
-        if is_std_1000 {
-            (runner.path, runner.width)
-        } else {
-            let m = crate::render::state::Matrix([
-                fm[0] * 1000.0,
-                fm[1] * 1000.0,
-                fm[2] * 1000.0,
-                fm[3] * 1000.0,
-                fm[4] * 1000.0,
-                fm[5] * 1000.0,
-            ]);
-            let mut scaled = Path::new();
-            scaled.extend_transformed(&runner.path, m);
-            (scaled, runner.width * fm[0] * 1000.0)
-        }
+        (runner.path, runner.width, fm)
     }
 }
 
@@ -709,27 +719,39 @@ fn parse_dict(data: &[u8]) -> CffDict {
             entries.insert(op, std::mem::take(&mut args));
         } else if b0 == 28 && i + 2 < data.len() {
             let v = i16::from_be_bytes([data[i + 1], data[i + 2]]) as f64;
-            args.push(v);
+            if args.len() < 64 {
+                args.push(v);
+            }
             i += 3;
         } else if b0 == 29 && i + 4 < data.len() {
             let v = i32::from_be_bytes([data[i + 1], data[i + 2], data[i + 3], data[i + 4]]) as f64;
-            args.push(v);
+            if args.len() < 64 {
+                args.push(v);
+            }
             i += 5;
         } else if b0 == 30 {
             i += 1;
             let (v, next) = parse_cff_real(data, i);
-            args.push(v);
+            if args.len() < 64 {
+                args.push(v);
+            }
             i = next;
         } else if (32..=246).contains(&b0) {
-            args.push((b0 as i32 - 139) as f64);
+            if args.len() < 64 {
+                args.push((b0 as i32 - 139) as f64);
+            }
             i += 1;
         } else if (247..=250).contains(&b0) && i + 1 < data.len() {
             let b1 = data[i + 1] as i32;
-            args.push(((b0 as i32 - 247) * 256 + b1 + 108) as f64);
+            if args.len() < 64 {
+                args.push(((b0 as i32 - 247) * 256 + b1 + 108) as f64);
+            }
             i += 2;
         } else if (251..=254).contains(&b0) && i + 1 < data.len() {
             let b1 = data[i + 1] as i32;
-            args.push((-(b0 as i32 - 251) * 256 - b1 - 108) as f64);
+            if args.len() < 64 {
+                args.push((-(b0 as i32 - 251) * 256 - b1 - 108) as f64);
+            }
             i += 2;
         } else {
             i += 1;
@@ -740,7 +762,7 @@ fn parse_dict(data: &[u8]) -> CffDict {
 
 fn parse_cff_real(data: &[u8], mut i: usize) -> (f64, usize) {
     let mut s = String::new();
-    while i < data.len() {
+    while i < data.len() && s.len() < 64 {
         let byte = data[i];
         i += 1;
         for nib in [byte >> 4, byte & 0x0f] {
@@ -822,6 +844,7 @@ fn cff_string(sid: usize, custom: &[Vec<u8>]) -> Option<String> {
     if sid >= 391 {
         return custom
             .get(sid - 391)
+            .filter(|b| b.len() <= 256)
             .map(|b| String::from_utf8_lossy(b).into_owned());
     }
     None
@@ -869,12 +892,13 @@ impl<'a> Type2Runner<'a> {
 
     fn exec(&mut self, cs: &[u8], depth: usize) {
         const MAX_STEPS: usize = 65_536;
-        if depth > 16 || self.steps >= MAX_STEPS {
+        const MAX_GLYPH_PATH_OPS: usize = 16_384;
+        if depth > 16 || self.steps >= MAX_STEPS || self.path.ops.len() >= MAX_GLYPH_PATH_OPS {
             return;
         }
         let mut i = 0usize;
         while i < cs.len() {
-            if self.steps >= MAX_STEPS {
+            if self.steps >= MAX_STEPS || self.path.ops.len() >= MAX_GLYPH_PATH_OPS {
                 return;
             }
             self.steps += 1;
@@ -1155,16 +1179,16 @@ impl<'a> Type2Runner<'a> {
                         if adx.is_finite() && ady.is_finite() {
                             if let Some(bname) = std_encoding_name(bchar) {
                                 if let Some(&bgid) = self.font.name_to_gid.get(bname) {
-                                    let (bp, _) =
-                                        self.font.glyph_outline_1000_inner(bgid, self.seac_depth + 1);
+                                    let (bp, _, _) =
+                                        self.font.glyph_outline_unscaled_inner(bgid, self.seac_depth + 1);
                                     self.path
                                         .extend_transformed(&bp, crate::render::state::Matrix::IDENTITY);
                                 }
                             }
                             if let Some(aname) = std_encoding_name(achar) {
                                 if let Some(&agid) = self.font.name_to_gid.get(aname) {
-                                    let (ap, _) =
-                                        self.font.glyph_outline_1000_inner(agid, self.seac_depth + 1);
+                                    let (ap, _, _) =
+                                        self.font.glyph_outline_unscaled_inner(agid, self.seac_depth + 1);
                                     self.path.extend_transformed(
                                         &ap,
                                         crate::render::state::Matrix([1.0, 0.0, 0.0, 1.0, adx, ady]),
@@ -1258,18 +1282,25 @@ impl<'a> Type2Runner<'a> {
                             20 => {
                                 // put
                                 if self.stack.len() >= 2 {
-                                    let idx = self.stack.pop().unwrap_or(0.0) as usize;
+                                    let idx_f = self.stack.pop().unwrap_or(-1.0);
                                     let val = self.stack.pop().unwrap_or(0.0);
-                                    if idx < self.transient.len() {
-                                        self.transient[idx] = val;
+                                    if idx_f >= 0.0 && idx_f.is_finite() {
+                                        let idx = idx_f as usize;
+                                        if idx < self.transient.len() {
+                                            self.transient[idx] = val;
+                                        }
                                     }
                                 }
                             }
                             21 => {
                                 // get
                                 if let Some(v) = self.stack.pop() {
-                                    let idx = v as usize;
-                                    self.stack.push(self.transient.get(idx).copied().unwrap_or(0.0));
+                                    let res = if v >= 0.0 && v.is_finite() {
+                                        self.transient.get(v as usize).copied().unwrap_or(0.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    self.stack.push(res);
                                 }
                             }
                             22 => {
@@ -1486,7 +1517,7 @@ impl<'a> Type2Runner<'a> {
 }
 
 /// StandardEncoding glyph name lookup (Adobe Technical Note #5176 Appendix B) for deprecated Type 2 `endchar` SEAC.
-fn std_encoding_name(code: u8) -> Option<&'static str> {
+pub(crate) fn std_encoding_name(code: u8) -> Option<&'static str> {
     match code {
         32 => Some("space"), 33 => Some("exclam"), 34 => Some("quotedbl"), 35 => Some("numbersign"),
         36 => Some("dollar"), 37 => Some("percent"), 38 => Some("ampersand"), 39 => Some("quoteright"),

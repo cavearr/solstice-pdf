@@ -1563,6 +1563,7 @@ impl<'a> Interpreter<'a> {
                 cur_state.text.font_name = wo.exit_state.text.font_name.clone();
                 cur_state.text.font_size = wo.exit_state.text.font_size;
                 cur_state.text.leading = wo.exit_state.text.leading;
+                cur_state.text.resolved_font = wo.exit_state.text.resolved_font.clone();
                 valid_len += 1;
             }
 
@@ -2899,7 +2900,7 @@ impl<'a> Interpreter<'a> {
                 if args.len() >= 2 && args[0].as_name() == Some(b"OC") {
                     if let Some(prop_name) = args[1].as_name() {
                         if let Some(props_raw) = resources.dict_get(b"Properties") {
-                            if let Ok(props) = self.doc.resolve(props_raw) {
+                            if let Ok(props) = self.doc.resolve_arc(props_raw) {
                                 if let Some(oc_obj) = props.dict_get(prop_name) {
                                     visible = self.doc.is_oc_visible(oc_obj);
                                 }
@@ -3393,7 +3394,7 @@ impl<'a> Interpreter<'a> {
 
     fn lookup_font_in_resources(&mut self, fname: &[u8], resources: &PdfObj) -> Option<Arc<PdfFont>> {
         let fdict_raw = resources.dict_get(b"Font")?;
-        let fdict = self.doc.resolve(fdict_raw).ok()?;
+        let fdict = self.doc.resolve_arc(fdict_raw).ok()?;
         let entry = fdict.dict_get(fname)?;
         if let Some((obj_num, _)) = entry.as_ref() {
             if let Some(cached) = self.cache.fonts.get(&obj_num) {
@@ -3404,7 +3405,16 @@ impl<'a> Interpreter<'a> {
                 Some(f)
             }
         } else {
-            Some(Arc::new(PdfFont::from_obj(self.doc, entry).ok()?))
+            let h = hash_pdf_obj_for_cache(entry, 0);
+            if let Some(cached) = self.cache.inline_fonts.get(&h) {
+                return Some(Arc::clone(cached));
+            }
+            let f = Arc::new(PdfFont::from_obj(self.doc, entry).ok()?);
+            if self.cache.inline_fonts.len() >= 256 {
+                self.cache.inline_fonts.clear();
+            }
+            self.cache.inline_fonts.insert(h, Arc::clone(&f));
+            Some(f)
         }
     }
 
@@ -3505,7 +3515,7 @@ impl<'a> Interpreter<'a> {
             let bbox = self.clip_bbox();
             let rgb = self.state.fill_rgb();
             let opacity = self.state.fill_alpha;
-            let font_ptr = font as *const PdfFont as usize;
+            let font_uid = font.uid;
             let mut combined_dev_path = Path::new();
 
             // Hoist invariant linear transform, scale_px, and area_scale ONCE per glyph run!
@@ -3792,36 +3802,45 @@ impl<'a> Interpreter<'a> {
                         };
                         let sx_q = (gmat.0[0] * 10000.0).round() as i32;
                         let sy_q = (gmat.0[3] * 10000.0).round() as i32;
-                        let ix = gmat.0[4].floor() as i32;
+                        let ix = gmat.0[4].floor().clamp(i32::MIN as f64 + 1024.0, i32::MAX as f64 - 1024.0) as i32;
                         let sub_x = (((gmat.0[4] - ix as f64) * sx_steps).floor() as i32)
                             .clamp(0, sx_steps as i32 - 1) as u8;
                         let (iy, sub_y) = if sy_steps <= 1.0 {
-                            (gmat.0[5].floor() as i32, 0u8)
+                            (
+                                gmat.0[5]
+                                    .floor()
+                                    .clamp(i32::MIN as f64 + 1024.0, i32::MAX as f64 - 1024.0)
+                                    as i32,
+                                0u8,
+                            )
                         } else {
-                            let i = gmat.0[5].floor() as i32;
+                            let i = gmat.0[5]
+                                .floor()
+                                .clamp(i32::MIN as f64 + 1024.0, i32::MAX as f64 - 1024.0)
+                                as i32;
                             let s = (((gmat.0[5] - i as f64) * sy_steps).floor() as i32)
                                 .clamp(0, sy_steps as i32 - 1) as u8;
                             (i, s)
                         };
-                        let mkey = (font_ptr, key_id, sx_q, sy_q, sub_x, sub_y);
+                        let mkey = (font_uid, key_id, sx_q, sy_q, sub_x, sub_y);
 
                         let gmask = if let Some(cached) = interp.cache.glyph_masks.get(&mkey) {
                             Arc::clone(cached)
                         } else {
-                            // Dynamically compute tight raster box from `cg.bbox` (zero wasted 192×192 alloc,
-                            // and supports glyphs up to 180 px cleanly at 4000px zoom!).
+                            // Dynamically compute tight raster box from `cg.bbox` using i64 saturating
+                            // arithmetic (immune to i32 wrap-around on extreme FontBBox / translations!).
                             let off_x = (sub_x as f64 + 0.5) / sx_steps;
                             let off_y = (sub_y as f64 + 0.5) / sy_steps;
                             let x_a = cg.bbox[0] * gmat.0[0] + off_x;
                             let x_b = cg.bbox[2] * gmat.0[0] + off_x;
                             let y_a = cg.bbox[1] * gmat.0[3] + off_y;
                             let y_b = cg.bbox[3] * gmat.0[3] + off_y;
-                            let min_gx = x_a.min(x_b).floor() as i32 - 2;
-                            let max_gx = x_a.max(x_b).ceil() as i32 + 2;
-                            let min_gy = y_a.min(y_b).floor() as i32 - 2;
-                            let max_gy = y_a.max(y_b).ceil() as i32 + 2;
-                            let rw = (max_gx - min_gx).clamp(1, 512) as usize;
-                            let rh = (max_gy - min_gy).clamp(1, 512) as usize;
+                            let min_gx = (x_a.min(x_b).floor().clamp(-1e9, 1e9) as i64) - 2;
+                            let max_gx = (x_a.max(x_b).ceil().clamp(-1e9, 1e9) as i64) + 2;
+                            let min_gy = (y_a.min(y_b).floor().clamp(-1e9, 1e9) as i64) - 2;
+                            let max_gy = (y_a.max(y_b).ceil().clamp(-1e9, 1e9) as i64) + 2;
+                            let rw = max_gx.saturating_sub(min_gx).clamp(1, 512) as usize;
+                            let rh = max_gy.saturating_sub(min_gy).clamp(1, 512) as usize;
                             let local_mat = Matrix([
                                 gmat.0[0],
                                 0.0,
@@ -3840,8 +3859,8 @@ impl<'a> Interpreter<'a> {
                                     .map(|&c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
                                     .collect();
                                 Arc::new(CachedGlyphMask {
-                                    dx: cm.x0 as i32 + min_gx,
-                                    dy: cm.y0 as i32 + min_gy,
+                                    dx: (cm.x0 as i64 + min_gx).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                                    dy: (cm.y0 as i64 + min_gy).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
                                     w: cm.x1 - cm.x0,
                                     h: cm.y1 - cm.y0,
                                     cov: cov_u8,
@@ -3856,28 +3875,31 @@ impl<'a> Interpreter<'a> {
                                 })
                             };
                             if interp.cache.glyph_masks.len() < 16384 {
+                                interp.cache.charge_bytes(entry.cov.len() + 64);
                                 interp.cache.glyph_masks.insert(mkey, Arc::clone(&entry));
                             }
                             entry
                         };
 
                         if gmask.w > 0 && gmask.h > 0 {
-                            let gx0 = ix + gmask.dx;
-                            let gy0 = iy + gmask.dy;
+                            let gx0 = (ix as i64).saturating_add(gmask.dx as i64);
+                            let gy0 = (iy as i64).saturating_add(gmask.dy as i64);
                             let sw = interp.surface.width;
                             let premul = interp.surface.premul;
                             let clip_ref = interp.state.clip.as_deref();
-                            let dy_lo = gy0.max(bbox[1] as i32).min(bbox[3] as i32) as usize;
-                            let dy_hi = (gy0 + gmask.h as i32)
-                                .max(bbox[1] as i32)
-                                .min(bbox[3] as i32) as usize;
-                            let dx_lo = gx0.max(bbox[0] as i32).min(bbox[2] as i32) as usize;
-                            let dx_hi = (gx0 + gmask.w as i32)
-                                .max(bbox[0] as i32)
-                                .min(bbox[2] as i32) as usize;
+                            let dy_lo = gy0.max(bbox[1] as i64).min(bbox[3] as i64) as usize;
+                            let dy_hi = gy0
+                                .saturating_add(gmask.h as i64)
+                                .max(bbox[1] as i64)
+                                .min(bbox[3] as i64) as usize;
+                            let dx_lo = gx0.max(bbox[0] as i64).min(bbox[2] as i64) as usize;
+                            let dx_hi = gx0
+                                .saturating_add(gmask.w as i64)
+                                .max(bbox[0] as i64)
+                                .min(bbox[2] as i64) as usize;
                             if dy_lo < dy_hi && dx_lo < dx_hi {
-                                let mr_start = (dy_lo as i32 - gy0) as usize;
-                                let mc_start = (dx_lo as i32 - gx0) as usize;
+                                let mr_start = (dy_lo as i64 - gy0) as usize;
+                                let mc_start = (dx_lo as i64 - gx0) as usize;
                                 let vis_w = dx_hi - dx_lo;
                                 let vis_h = dy_hi - dy_lo;
                                 let sr_u8 = (rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -4113,11 +4135,14 @@ impl<'a> Interpreter<'a> {
                 .concat(Matrix([fs * hs, 0.0, 0.0, fs, 0.0, rise]));
 
             if let Some((ref t3_st, t3_mat, ref t3_res)) = g.type3_stream {
+                const MAX_TOTAL_TYPE3_CALLS: usize = 50_000;
                 if self.hidden_depth == 0
                     && (do_fill || do_stroke)
                     && self.form_depth < MAX_FORM_DEPTH
+                    && self.total_form_calls < MAX_TOTAL_TYPE3_CALLS
                     && (t3_st.obj_num == 0 || !self.active_forms.contains(&t3_st.obj_num))
                 {
+                    self.total_form_calls += 1;
                     let saved_state = self.state.clone();
                     let saved_path = std::mem::take(&mut self.path);
                     let saved_clip = self.pending_clip.take();
@@ -4128,7 +4153,38 @@ impl<'a> Interpreter<'a> {
                     if t3_st.obj_num != 0 {
                         self.active_forms.push(t3_st.obj_num);
                     }
-                    if let Ok(body) = self.doc.decode_stream(t3_st, 4 * 1024 * 1024) {
+                    let body_opt: Option<Arc<[u8]>> = if t3_st.obj_num != 0 {
+                        if let Some(hit) = self.cache.type3_streams.get(&t3_st.obj_num) {
+                            Some(Arc::clone(hit))
+                        } else if let Ok(mut dec) = self.doc.decode_stream(t3_st, 4 * 1024 * 1024) {
+                            while dec.last().map_or(false, |b| b.is_ascii_whitespace()) {
+                                dec.pop();
+                            }
+                            let arc: Arc<[u8]> = Arc::from(dec);
+                            if self.cache.type3_streams.len() < 1024 {
+                                self.cache.charge_bytes(arc.len() + 32);
+                                self.cache.type3_streams.insert(t3_st.obj_num, Arc::clone(&arc));
+                            }
+                            Some(arc)
+                        } else {
+                            None
+                        }
+                    } else {
+                        self.doc
+                            .decode_stream(t3_st, 4 * 1024 * 1024)
+                            .ok()
+                            .map(|mut dec| {
+                                while dec.last().map_or(false, |b| b.is_ascii_whitespace()) {
+                                    dec.pop();
+                                }
+                                Arc::from(dec)
+                            })
+                    };
+                    if let Some(body) = body_opt {
+                        // Also charge large CharProc bodies against total call budget so mid-stream
+                        // whitespace bombs cannot scan tens of GB!
+                        let extra_calls = body.len() / 2048;
+                        self.total_form_calls = self.total_form_calls.saturating_add(extra_calls);
                         let res_use = if t3_res.as_dict().map(|d| !d.is_empty()).unwrap_or(false) {
                             t3_res
                         } else {
@@ -4315,12 +4371,13 @@ impl<'a> Interpreter<'a> {
 
     fn resolve_colorspace_cached(&mut self, obj: &PdfObj, resources: &PdfObj) -> Result<ColorSpace> {
         let mut cache_key: Option<u32> = None;
+        let mut inline_hash: Option<u64> = None;
         if let Some((n, _)) = obj.as_ref() {
             cache_key = Some(n);
         } else if let Some(name) = obj.as_name() {
             if !matches!(name, b"DeviceGray" | b"G" | b"DeviceRGB" | b"RGB" | b"DeviceCMYK" | b"CMYK" | b"Pattern") {
                 if let Some(cs_dict_raw) = resources.dict_get(b"ColorSpace") {
-                    if let Ok(cs_dict) = self.doc.resolve(cs_dict_raw) {
+                    if let Ok(cs_dict) = self.doc.resolve_arc(cs_dict_raw) {
                         if let Some(entry) = cs_dict.dict_get(name) {
                             if let Some((n, _)) = entry.as_ref() {
                                 cache_key = Some(n);
@@ -4329,15 +4386,24 @@ impl<'a> Interpreter<'a> {
                                     if let Some((n, _)) = arr[1].as_ref() {
                                         cache_key = Some(n | 0x8000_0000);
                                     }
+                                } else {
+                                    inline_hash = Some(hash_pdf_obj_for_cache(entry, 0));
                                 }
                             }
                         }
                     }
                 }
             }
+        } else if matches!(obj, PdfObj::Array(_)) {
+            inline_hash = Some(hash_pdf_obj_for_cache(obj, 0));
         }
         if let Some(k) = cache_key {
             if let Some(hit) = self.cache.color_spaces.get(&k) {
+                return Ok(hit.clone());
+            }
+        }
+        if let Some(h) = inline_hash {
+            if let Some(hit) = self.cache.inline_color_spaces.get(&h) {
                 return Ok(hit.clone());
             }
         }
@@ -4346,6 +4412,11 @@ impl<'a> Interpreter<'a> {
             if self.cache.color_spaces.len() < 1024 {
                 self.cache.color_spaces.insert(k, cs.clone());
             }
+        } else if let Some(h) = inline_hash {
+            if self.cache.inline_color_spaces.len() >= 1024 {
+                self.cache.inline_color_spaces.clear();
+            }
+            self.cache.inline_color_spaces.insert(h, cs.clone());
         }
         Ok(cs)
     }
@@ -4878,13 +4949,13 @@ impl<'a> Interpreter<'a> {
         let Some(gs_dict_raw) = resources.dict_get(b"ExtGState") else {
             return;
         };
-        let Ok(gs_dict) = self.doc.resolve(gs_dict_raw) else {
+        let Ok(gs_dict) = self.doc.resolve_arc(gs_dict_raw) else {
             return;
         };
         let Some(entry_raw) = gs_dict.dict_get(name) else {
             return;
         };
-        let Ok(gs) = self.doc.resolve(entry_raw) else {
+        let Ok(gs) = self.doc.resolve_arc(entry_raw) else {
             return;
         };
 
@@ -5112,13 +5183,13 @@ impl<'a> Interpreter<'a> {
             }
         };
 
-        // Optional transfer function /TR
+        // Optional transfer function /TR (structural hash enables caching inline `/TR` too!)
         let tr_raw = sm_dict.dict_get(b"TR");
         let tr_hash: u64 = match tr_raw {
             None => 0,
             Some(PdfObj::Name(n)) if n == b"Identity" => 0,
             Some(PdfObj::Ref(num, gen)) => ((*num as u64) << 16) ^ (*gen as u64) ^ 0x5452_0001,
-            Some(_) => u64::MAX, // uncacheable inline /TR
+            Some(other) => hash_pdf_obj_for_cache(other, 0) ^ 0x5452_0002,
         };
         let tr_func = tr_raw.and_then(|o| PdfFunction::from_obj(self.doc, o).ok());
 
@@ -5274,6 +5345,7 @@ impl<'a> Interpreter<'a> {
         });
         if let Some(k) = cache_key {
             if self.cache.soft_masks.len() < 64 && cw * ch <= 4_000_000 {
+                self.cache.charge_bytes(cw * ch * 4 + 64);
                 self.cache.soft_masks.insert(k, Arc::clone(&sm));
             }
         }
@@ -5285,13 +5357,13 @@ impl<'a> Interpreter<'a> {
         let Some(xo_dict_raw) = resources.dict_get(b"XObject") else {
             return;
         };
-        let Ok(xo_dict) = self.doc.resolve(xo_dict_raw) else {
+        let Ok(xo_dict) = self.doc.resolve_arc(xo_dict_raw) else {
             return;
         };
         let Some(entry_raw) = xo_dict.dict_get(name) else {
             return;
         };
-        let Ok(xo_obj) = self.doc.resolve(entry_raw) else {
+        let Ok(xo_obj) = self.doc.resolve_arc(entry_raw) else {
             return;
         };
         let Some(st) = xo_obj.as_stream() else {
@@ -5575,6 +5647,8 @@ impl<'a> Interpreter<'a> {
                                 done.pixels,
                             ));
                             if self.cache.isolated_forms.len() < 256 {
+                                let est = rw.saturating_mul(rh).saturating_mul(22);
+                                self.cache.charge_bytes(est);
                                 self.cache.isolated_forms.insert(key, Arc::clone(&entry));
                             }
                             entry
@@ -5599,17 +5673,18 @@ impl<'a> Interpreter<'a> {
         // Cross-page Form XObject compact sparse RGBA8 stamp cache (`pergamino` cenefa!):
         // Skips 85%+ transparent interior for < 0.3ms blits on `scroll`, and renders directly
         // without allocating a 181 MB temporary surface on huge `> 4M px` single-page zooms!
-        // Never stamp-cache a non-group Form that references `/ExtGState` (which may set non-Normal
-        // blend modes that must blend directly against the page backdrop!).
+        // Never stamp-cache a non-group Form that (directly or via nested XObjects/Patterns)
+        // declares `/ExtGState` with non-Normal blend modes or `/SMask`, which must compose
+        // directly against the live page backdrop (ISO 32000-1 §8.10 / §11.3)!
         let form_has_extgstate = if group_info.is_none() && self.form_depth == 0 && st.obj_num != 0 && st.data_len >= 1024 {
             match dict_get(&st.dict, b"Resources") {
                 Some(r) => self
                     .doc
                     .resolve(r)
                     .ok()
-                    .and_then(|o| o.dict_get(b"ExtGState").cloned())
-                    .is_some(),
-                None => parent_res.dict_get(b"ExtGState").is_some(),
+                    .map(|o| resources_may_blend_or_smask(self.doc, &o, 0))
+                    .unwrap_or(true),
+                None => resources_may_blend_or_smask(self.doc, parent_res, 0),
             }
         } else {
             false
@@ -5692,7 +5767,9 @@ impl<'a> Interpreter<'a> {
                     height: h,
                     spans,
                 });
+                let stamp_bytes = stamp.spans.len().saturating_mul(8) + 64;
                 blit_compact_stamp(&mut self.surface, &stamp);
+                self.cache.charge_bytes(stamp_bytes);
                 self.cache.page_forms.insert(key, stamp);
                 return;
             }
@@ -5936,14 +6013,16 @@ impl<'a> Interpreter<'a> {
             }
         }
 
-        let form_res = match dict_get(&st.dict, b"Resources") {
-            Some(r) => self.doc.resolve(r).unwrap_or_else(|_| parent_res.clone()),
-            None => parent_res.clone(),
+        let form_res_arc = dict_get(&st.dict, b"Resources")
+            .and_then(|r| self.doc.resolve_arc(r).ok());
+        let form_res: &PdfObj = match &form_res_arc {
+            Some(a) => a,
+            None => parent_res,
         };
         let body = self.doc.decode_stream(st, 64 * 1024 * 1024)?;
         let saved_base = self.base_ctm;
         self.base_ctm = self.state.ctm;
-        let res = self.execute_stream(&body, &form_res);
+        let res = self.execute_stream(&body, form_res);
         self.base_ctm = saved_base;
         res
     }
@@ -5988,10 +6067,12 @@ impl<'a> Interpreter<'a> {
         {
             return;
         }
+        let has_color_key_mask = dict_get(&st.dict, b"Mask").is_some();
         let screen_w = (p1.0 - p0.0).hypot(p1.1 - p0.1);
         let screen_h = (p3.0 - p0.0).hypot(p3.1 - p0.1);
         // Direct `/JPXDecode` fast path: supports omitted `/ColorSpace`/`/BitsPerComponent` (ISO 32000 §7.4.9)
         // and native JPEG 2000 multi-resolution DWT downscaling for giant images (e.g. 12608×16806)!
+        // Disable pre-decode downscaling when `/Mask` color-key masking is active (ISO 32000-1 §8.9.6.4).
         let is_direct_jpx = dict_get(&st.dict, b"Filter")
             .and_then(|o| self.doc.resolve(o).ok())
             .map(|o| match o {
@@ -6010,11 +6091,17 @@ impl<'a> Interpreter<'a> {
                 .and_then(|o| o.as_i64())
                 .map(|v| v.clamp(1, 16) as usize);
             let screen_span = screen_w.max(screen_h);
-            let hint = ((screen_span * 0.80).ceil() as usize)
-                .clamp(128, self.surface.width.max(self.surface.height).max(1024));
+            let hint = if has_color_key_mask {
+                None
+            } else {
+                Some(
+                    ((screen_span * 0.80).ceil() as usize)
+                        .clamp(128, self.surface.width.max(self.surface.height).max(1024)),
+                )
+            };
             let Ok(jpx_img) = crate::filter::jpx::decode_jpx_image(
                 &payload,
-                Some(hint),
+                hint,
                 pdf_ncomp,
                 pdf_bpc,
                 256 * 1024 * 1024,
@@ -6118,13 +6205,15 @@ impl<'a> Interpreter<'a> {
                 });
             if matches!(direct_filter.as_deref(), Some(b"DCTDecode" | b"DCT")) {
                 let payload = self.doc.stream_decrypted_bytes(st);
-                if let Ok((dw, dh, _nf, data)) =
-                    crate::filter::jpeg::decode_jpeg_downscaled_8x(&payload)
-                {
-                    self.blit_image(&st.dict, &data, dw, dh, resources);
-                    return;
+                if !has_color_key_mask {
+                    if let Ok((dw, dh, _nf, data)) =
+                        crate::filter::jpeg::decode_jpeg_downscaled_8x(&payload)
+                    {
+                        self.blit_image(&st.dict, &data, dw, dh, resources);
+                        return;
+                    }
                 }
-                // Fallback for progressive giant JPEGs within safe memory cap
+                // Fallback for progressive giant JPEGs or Color-Key Masked JPEGs within safe memory cap
                 if pixels <= 150_000_000 {
                     if let Ok(decoded) =
                         crate::filter::jpeg::decode_jpeg(&payload, 512 * 1024 * 1024)
@@ -6188,6 +6277,7 @@ impl<'a> Interpreter<'a> {
         };
         if dct_mode != 0
             && !is_img_mask
+            && !has_color_key_mask
             && pixels <= MAX_IMAGE_PIXELS
             && pixels >= 200_000
             && w >= 256
@@ -6644,8 +6734,11 @@ impl<'a> Interpreter<'a> {
         } else {
             Vec::new()
         };
-        let raw = self.doc.stream_raw_bytes(st);
-        let _ = crate::filter::flate::inflate_zlib_streaming(raw, |chunk| {
+        let raw = self.doc.stream_decrypted_bytes(st);
+        let max_stream_bytes = (ih as u64)
+            .saturating_mul(in_row_bytes as u64)
+            .min(4u64 * 1024 * 1024 * 1024);
+        let _ = crate::filter::flate::inflate_zlib_streaming(&raw, max_stream_bytes, |chunk| {
             let mut off = 0usize;
 
             // Complete any partial row carried over from the previous chunk
@@ -7149,7 +7242,10 @@ impl<'a> Interpreter<'a> {
         };
 
         let raw = self.doc.stream_decrypted_bytes(st);
-        let _ = crate::filter::flate::inflate_zlib_streaming(&raw, |chunk| {
+        let max_stream_bytes = (ih as u64)
+            .saturating_mul(in_row_bytes as u64)
+            .min(4u64 * 1024 * 1024 * 1024);
+        let _ = crate::filter::flate::inflate_zlib_streaming(&raw, max_stream_bytes, |chunk| {
             let mut off = 0usize;
             if !row_buf.is_empty() && cur_row < ih {
                 let need = in_row_bytes - row_buf.len();
@@ -7428,7 +7524,10 @@ impl<'a> Interpreter<'a> {
         };
 
         let raw = self.doc.stream_decrypted_bytes(st);
-        let _ = crate::filter::flate::inflate_zlib_streaming(&raw, |chunk| {
+        let max_stream_bytes = (ih as u64)
+            .saturating_mul(in_row_bytes as u64)
+            .min(4u64 * 1024 * 1024 * 1024);
+        let _ = crate::filter::flate::inflate_zlib_streaming(&raw, max_stream_bytes, |chunk| {
             let mut off = 0usize;
             if !row_buf.is_empty() && cur_row < ih {
                 let need = in_row_bytes - row_buf.len();
@@ -9574,8 +9673,14 @@ fn blit_cached_form(
             return;
         }
     }
-    if area_px >= 16_384 && dst.rgb8.is_none() && dst.isolated && !dst.knockout {
+    if area_px >= 16_384
+        && dst.rgb8.is_none()
+        && dst.isolated
+        && !dst.knockout
+        && (!dst.premul || mode == BlendMode::Normal)
+    {
         // 10-core parallel row-band compositing for large supersampled Form blits (`fractal` & `infinito`!)
+        let premul = dst.premul;
         let bh = y1 - y0;
         let n_threads = crate::pool::num_threads();
         let rows_per = (bh + n_threads - 1) / n_threads;
@@ -9611,23 +9716,14 @@ fn blit_cached_form(
                     }
                     unsafe {
                         let d = &mut *base.add(srow + px);
-                        let a_b = d[3];
-                        let a_r = a_b + a_s - a_b * a_s;
-                        if a_r <= 1e-7 {
-                            continue;
-                        }
                         if mode == BlendMode::Normal {
-                            if a_s >= 0.99999 {
-                                *d = [rgb[0], rgb[1], rgb[2], 1.0];
-                            } else {
-                                let kb = a_b * (1.0 - a_s);
-                                let inv_ar = 1.0 / a_r;
-                                d[0] = (kb * d[0] + a_s * rgb[0]) * inv_ar;
-                                d[1] = (kb * d[1] + a_s * rgb[1]) * inv_ar;
-                                d[2] = (kb * d[2] + a_s * rgb[2]) * inv_ar;
-                                d[3] = a_r;
-                            }
+                            blend_f32_pixel(d, rgb, a_s, premul);
                         } else {
+                            let a_b = d[3];
+                            let a_r = a_b + a_s - a_b * a_s;
+                            if a_r <= 1e-7 {
+                                continue;
+                            }
                             let blended = crate::render::blend::blend_rgb(mode, [d[0], d[1], d[2]], rgb);
                             let inv_ar = 1.0 / a_r;
                             let k_b = (1.0 - a_s) * a_b;
@@ -10747,6 +10843,7 @@ fn blit_compact_stamp(surface: &mut Surface, stamp: &CompactStamp) {
         return;
     }
     const INV255: f32 = 1.0 / 255.0;
+    let premul = surface.premul;
     let pixels = &mut surface.pixels;
     let len = pixels.len();
     for &(idx_u32, rgba) in &stamp.spans {
@@ -10754,30 +10851,145 @@ fn blit_compact_stamp(surface: &mut Surface, stamp: &CompactStamp) {
         if idx >= len {
             continue;
         }
-        let a_u = rgba[3];
-        if a_u == 255 {
-            pixels[idx] = [
-                rgba[0] as f32 * INV255,
-                rgba[1] as f32 * INV255,
-                rgba[2] as f32 * INV255,
-                1.0,
-            ];
-        } else {
-            let a = a_u as f32 * INV255;
-            let dst = &mut pixels[idx];
-            let a_b = dst[3];
-            let a_r = a_b + a - a_b * a;
-            let inv = 1.0 / a_r;
-            let kb = a_b * (1.0 - a);
-            let sr = rgba[0] as f32 * INV255;
-            let sg = rgba[1] as f32 * INV255;
-            let sb = rgba[2] as f32 * INV255;
-            dst[0] = (kb * dst[0] + a * sr) * inv;
-            dst[1] = (kb * dst[1] + a * sg) * inv;
-            dst[2] = (kb * dst[2] + a * sb) * inv;
-            dst[3] = a_r;
+        let sr = rgba[0] as f32 * INV255;
+        let sg = rgba[1] as f32 * INV255;
+        let sb = rgba[2] as f32 * INV255;
+        let a = rgba[3] as f32 * INV255;
+        blend_f32_pixel(&mut pixels[idx], [sr, sg, sb], a, premul);
+    }
+}
+
+/// Deterministic structural FNV-1a hash of a `PdfObj` (depth-bounded) for caching inline ColorSpaces.
+fn hash_pdf_obj_for_cache(obj: &PdfObj, depth: usize) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    #[inline]
+    fn mix(h: &mut u64, b: u64) {
+        *h ^= b;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if depth >= 6 {
+        mix(&mut h, 0xFF);
+        return h;
+    }
+    match obj {
+        PdfObj::Null => mix(&mut h, 1),
+        PdfObj::Bool(b) => {
+            mix(&mut h, 2);
+            mix(&mut h, *b as u64);
+        }
+        PdfObj::Int(v) => {
+            mix(&mut h, 3);
+            mix(&mut h, *v as u64);
+        }
+        PdfObj::Real(v) => {
+            mix(&mut h, 4);
+            mix(&mut h, v.to_bits());
+        }
+        PdfObj::Name(s) => {
+            mix(&mut h, 5);
+            mix(&mut h, s.len() as u64);
+            for &b in s.iter().take(64) {
+                mix(&mut h, b as u64);
+            }
+        }
+        PdfObj::Str(s) => {
+            mix(&mut h, 6);
+            mix(&mut h, s.len() as u64);
+            for &b in s.iter().take(128) {
+                mix(&mut h, b as u64);
+            }
+        }
+        PdfObj::Ref(n, g) => {
+            mix(&mut h, 7);
+            mix(&mut h, *n as u64);
+            mix(&mut h, *g as u64);
+        }
+        PdfObj::Array(arr) => {
+            mix(&mut h, 8);
+            mix(&mut h, arr.len() as u64);
+            for item in arr.iter().take(32) {
+                mix(&mut h, hash_pdf_obj_for_cache(item, depth + 1));
+            }
+        }
+        PdfObj::Dict(entries) => {
+            mix(&mut h, 9);
+            mix(&mut h, entries.len() as u64);
+            for (k, v) in entries.iter().take(32) {
+                for &b in k.iter().take(32) {
+                    mix(&mut h, b as u64);
+                }
+                mix(&mut h, hash_pdf_obj_for_cache(v, depth + 1));
+            }
+        }
+        PdfObj::Stream(st) => {
+            mix(&mut h, 10);
+            mix(&mut h, st.obj_num as u64);
+            mix(&mut h, st.data_offset as u64);
+            mix(&mut h, st.data_len as u64);
         }
     }
+    h
+}
+
+/// Recursively check whether a Form XObject's `/Resources` (or nested `/XObject` / `/Pattern`
+/// resources, depth-bounded) declare any `/ExtGState` with non-Normal blend mode or `/SMask`,
+/// which prevents isolating the Form into a standalone `CompactStamp` (`ALTO-08`).
+fn resources_may_blend_or_smask(doc: &Document, res: &PdfObj, depth: usize) -> bool {
+    if depth > 4 {
+        return true;
+    }
+    let res_arc;
+    let res_ref: &PdfObj = if let Some((n, _)) = res.as_ref() {
+        match doc.get_object(n) {
+            Ok(a) => {
+                res_arc = a;
+                &res_arc
+            }
+            Err(_) => return true,
+        }
+    } else {
+        res
+    };
+    if res_ref.dict_get(b"ExtGState").is_some() {
+        return true;
+    }
+    if let Some(xo_raw) = res_ref.dict_get(b"XObject") {
+        if let Ok(xo_obj) = doc.resolve(xo_raw) {
+            if let Some(entries) = xo_obj.as_dict() {
+                for (_, v) in entries.iter().take(32) {
+                    if let Ok(f_obj) = doc.resolve(v) {
+                        if let Some(st) = f_obj.as_stream() {
+                            if dict_get(&st.dict, b"Subtype").and_then(|o| o.as_name()) == Some(b"Form") {
+                                if let Some(sub_res) = dict_get(&st.dict, b"Resources") {
+                                    if resources_may_blend_or_smask(doc, sub_res, depth + 1) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(pat_raw) = res_ref.dict_get(b"Pattern") {
+        if let Ok(pat_obj) = doc.resolve(pat_raw) {
+            if let Some(entries) = pat_obj.as_dict() {
+                for (_, v) in entries.iter().take(32) {
+                    if let Ok(p_obj) = doc.resolve(v) {
+                        if let Some(st) = p_obj.as_stream() {
+                            if let Some(sub_res) = dict_get(&st.dict, b"Resources") {
+                                if resources_may_blend_or_smask(doc, sub_res, depth + 1) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 const PURE_PATH_LUT: [u8; 256] = {

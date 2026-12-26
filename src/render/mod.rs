@@ -91,7 +91,8 @@ pub struct CachedGlyphMask {
 }
 
 /// Persistent cross-page cache (lives across all rendered pages of a Document in a session).
-/// Caches decoded fonts, subpixel glyph masks, and resolution-aware Form XObjects.
+/// Caches decoded fonts, subpixel glyph masks, ColorSpaces, and resolution-aware Form XObjects
+/// under an explicit total heap byte budget (prevents unbounded multi-GB growth in server/scroll workloads).
 #[derive(Default)]
 pub struct RenderCache {
     pub fonts: HashMap<u32, Arc<PdfFont>>,
@@ -102,16 +103,46 @@ pub struct RenderCache {
     pub seen_isolated_forms: std::collections::HashSet<u32>,
     /// Keyed by `(form_obj_num, page_w, page_h, ctm_q, inherited_state_hash)` for shared page-level Form stamps (`pergamino`).
     pub page_forms: HashMap<(u32, usize, usize, [i64; 6], u64), Arc<CompactStamp>>,
-    /// Subpixel-quantized glyph alpha mask cache `(font_ptr, key, sx_q, sy_q, sub_x, sub_y)`.
-    pub glyph_masks: HashMap<(usize, u32, i32, i32, u8, u8), Arc<CachedGlyphMask>>,
+    /// Subpixel-quantized glyph alpha mask cache `(font_uid, key, sx_q, sy_q, sub_x, sub_y)` — immune to pointer ABA!
+    pub glyph_masks: HashMap<(u64, u32, i32, i32, u8, u8), Arc<CachedGlyphMask>>,
     /// Cached SoftMasks `(g_obj_num, is_luma, surf_w, surf_h, ctm_q, bc_q, tr_hash)`.
     pub soft_masks: HashMap<(u32, bool, usize, usize, [i64; 6], [u16; 3], u64), Arc<blend::SoftMask>>,
     /// Cached parsed ColorSpaces keyed by indirect object number (avoids re-decoding 4 MB ICC streams in `icc_repetido`!).
     pub color_spaces: HashMap<u32, crate::color::ColorSpace>,
+    /// Cached parsed inline ColorSpaces (Separation, DeviceN, Indexed, CalRGB, Lab) keyed by structural hash!
+    pub inline_color_spaces: HashMap<u64, crate::color::ColorSpace>,
+    /// Cached parsed inline Fonts keyed by structural hash (prevents re-parsing heavy inline fonts on alternating `Tf`).
+    pub inline_fonts: HashMap<u64, Arc<PdfFont>>,
+    /// Cached decoded Type 3 CharProc stream bodies keyed by indirect stream `obj_num`.
+    pub type3_streams: HashMap<u32, Arc<[u8]>>,
+    /// Cached rendered `TilingPattern` cells keyed by `(pat_obj_num, tw, th, paint_type, tint_q)`.
+    pub pattern_tiles: HashMap<(u32, usize, usize, i64, [u16; 3]), Arc<Vec<[f32; 4]>>>,
+    /// Approximate heap bytes currently held in form/mask/glyph/tile caches (capped at 384 MB).
+    pub total_bytes: usize,
     /// Reusable page pixel buffer (eliminates OS `mmap` page faults across pages in `scroll`!).
     pub surface_buf: Vec<[f32; 4]>,
     /// Reusable Direct RGB8 page buffer (eliminates OS `mmap` page faults across pages in `scroll`!).
     pub rgb8_buf: Vec<u8>,
+}
+
+impl RenderCache {
+    pub const MAX_CACHE_BYTES: usize = 384 * 1024 * 1024;
+
+    /// Charge `added` heap bytes to the render cache; if the total budget is exceeded,
+    /// evict heavy surface/mask caches cleanly while preserving font/colorspace tables.
+    pub fn charge_bytes(&mut self, added: usize) {
+        if self.total_bytes.saturating_add(added) > Self::MAX_CACHE_BYTES {
+            self.isolated_forms.clear();
+            self.page_forms.clear();
+            self.soft_masks.clear();
+            self.glyph_masks.clear();
+            self.type3_streams.clear();
+            self.pattern_tiles.clear();
+            self.total_bytes = added;
+        } else {
+            self.total_bytes = self.total_bytes.saturating_add(added);
+        }
+    }
 }
 
 pub fn render_page(doc: &Document, page: &PageInfo, max_side: usize) -> Result<crate::Pixmap> {

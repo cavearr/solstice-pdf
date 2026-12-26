@@ -507,13 +507,13 @@ impl<'a> Lexer<'a> {
                         let end_pos = data_offset + dl;
                         if end_pos <= self.data.len() && check_endstream_near(self.data, end_pos) {
                             dl
-                        } else if let Some(found) = find_endstream(self.data, data_offset, max_avail) {
+                        } else if let Some(found) = find_endstream(self.data, data_offset, dl.saturating_add(65_536).min(max_avail)) {
                             found
                         } else {
                             dl
                         }
                     }
-                    None => find_endstream(self.data, data_offset, max_avail).unwrap_or(0),
+                    None => find_endstream(self.data, data_offset, max_avail.min(262_144)).unwrap_or(0),
                 };
 
                 obj = PdfObj::Stream(PdfStream {
@@ -542,26 +542,53 @@ fn check_endstream_near(data: &[u8], mut pos: usize) -> bool {
 }
 
 fn find_endstream(data: &[u8], start: usize, hint_max: usize) -> Option<usize> {
-    // Only scan forward within a reasonable window (don't scan gigabytes linearly if Length lied!)
+    // Only scan forward within a reasonable window (don't scan gigabytes linearly if Length lied!),
+    // and stop early if we encounter another indirect object header (`\n<digits> 0 obj`) or `endobj`
+    // so thousands of truncated streams without `endstream` terminate in O(1) each!
     let scan_limit = (start + hint_max.min(64 * 1024 * 1024)).min(data.len());
     let needle = b"endstream";
     let slice = &data[start..scan_limit];
     if slice.len() < needle.len() {
         return None;
     }
-    for i in 0..=(slice.len() - needle.len()) {
-        if &slice[i..i + needle.len()] == needle {
-            let mut end = i;
-            if end > 0 && slice[end - 1] == b'\n' {
-                end -= 1;
-                if end > 0 && slice[end - 1] == b'\r' {
+    let mut i = 0usize;
+    let limit = slice.len() - needle.len() + 1;
+    while i < limit {
+        let b = slice[i];
+        if b == b'e' {
+            if &slice[i..i + 9] == needle {
+                let mut end = i;
+                if end > 0 && slice[end - 1] == b'\n' {
+                    end -= 1;
+                    if end > 0 && slice[end - 1] == b'\r' {
+                        end -= 1;
+                    }
+                } else if end > 0 && slice[end - 1] == b'\r' {
                     end -= 1;
                 }
-            } else if end > 0 && slice[end - 1] == b'\r' {
-                end -= 1;
+                return Some(end);
             }
-            return Some(end);
+            if i + 6 <= slice.len() && &slice[i..i + 6] == b"endobj" {
+                return None;
+            }
+        } else if b == b'\n' && i + 6 < slice.len() && slice[i + 1].is_ascii_digit() {
+            // Check for `<digits> <digits> obj` at start of line
+            let mut k = i + 1;
+            while k < slice.len() && slice[k].is_ascii_digit() {
+                k += 1;
+            }
+            if k < slice.len() && slice[k] == b' ' {
+                k += 1;
+                let g0 = k;
+                while k < slice.len() && slice[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k > g0 && k + 4 <= slice.len() && &slice[k..k + 4] == b" obj" {
+                    return None;
+                }
+            }
         }
+        i += 1;
     }
     None
 }
