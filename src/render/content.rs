@@ -5677,14 +5677,16 @@ impl<'a> Interpreter<'a> {
         // declares `/ExtGState` with non-Normal blend modes or `/SMask`, which must compose
         // directly against the live page backdrop (ISO 32000-1 §8.10 / §11.3)!
         let form_has_extgstate = if group_info.is_none() && self.form_depth == 0 && st.obj_num != 0 && st.data_len >= 1024 {
+            let mut visited = std::collections::HashSet::new();
+            let mut budget = 64usize;
             match dict_get(&st.dict, b"Resources") {
                 Some(r) => self
                     .doc
-                    .resolve(r)
+                    .resolve_arc(r)
                     .ok()
-                    .map(|o| resources_may_blend_or_smask(self.doc, &o, 0))
+                    .map(|o| resources_may_blend_or_smask(self.doc, &o, 0, &mut visited, &mut budget))
                     .unwrap_or(true),
-                None => resources_may_blend_or_smask(self.doc, parent_res, 0),
+                None => resources_may_blend_or_smask(self.doc, parent_res, 0, &mut visited, &mut budget),
             }
         } else {
             false
@@ -5811,7 +5813,18 @@ impl<'a> Interpreter<'a> {
                 && group_opacity >= 0.9999
                 && group_mode == BlendMode::Normal
                 && group_smask.is_none()
-                && (!isolated || form_resources_normal_blend_only(self.doc, st, parent_res, 0));
+                && (!isolated || {
+                    let mut visited = std::collections::HashSet::new();
+                    let mut budget = 64usize;
+                    form_resources_normal_blend_only(
+                        self.doc,
+                        st,
+                        parent_res,
+                        0,
+                        &mut visited,
+                        &mut budget,
+                    )
+                });
 
             if can_elide_group {
                 self.state.fill_alpha = 1.0;
@@ -9365,7 +9378,7 @@ fn page_may_use_non_normal_blend(doc: &Document, res: &PdfObj, depth: usize) -> 
                         }
                         // Skip isolated transparency groups: their inner /BM cannot blend against page paper
                         let is_isolated = dict_get(&st.dict, b"Group")
-                            .and_then(|o| doc.resolve(o).ok())
+                            .and_then(|o| doc.resolve_arc(o).ok())
                             .and_then(|g| g.dict_get(b"I").and_then(|b| b.as_bool()))
                             .unwrap_or(false);
                         if is_isolated {
@@ -9387,36 +9400,51 @@ fn page_may_use_non_normal_blend(doc: &Document, res: &PdfObj, depth: usize) -> 
 /// Conservative check that an isolated Transparency Group Form XObject only uses `BlendMode::Normal`
 /// (and no nested non-isolated/knockout groups), making Porter-Duff `SrcOver` associativity exact
 /// so the group surface can be elided with zero allocation (ISO 32000-1 §11.4.4–§11.4.5).
+/// Strictly bounded by `budget` and `visited` so deep/wide Form DAGs fail conservatively in O(1).
 fn form_resources_normal_blend_only(
     doc: &Document,
     st: &PdfStream,
     parent_res: &PdfObj,
     depth: usize,
+    visited: &mut std::collections::HashSet<u32>,
+    budget: &mut usize,
 ) -> bool {
-    if depth >= 4 {
+    if depth >= 4 || *budget == 0 {
         return false;
     }
-    let res = match dict_get(&st.dict, b"Resources") {
-        Some(r) => match doc.resolve(r) {
-            Ok(o) => o,
+    *budget -= 1;
+    if st.obj_num != 0 && !visited.insert(st.obj_num) {
+        return true;
+    }
+    let res_owned;
+    let res: &PdfObj = match dict_get(&st.dict, b"Resources") {
+        Some(r) => match doc.resolve_arc(r) {
+            Ok(o) => {
+                res_owned = o;
+                &res_owned
+            }
             Err(_) => return false,
         },
-        None => parent_res.clone(),
+        None => parent_res,
     };
     if let Some(gs_raw) = res.dict_get(b"ExtGState") {
-        let Ok(gs_dict) = doc.resolve(gs_raw) else {
+        let Ok(gs_dict) = doc.resolve_arc(gs_raw) else {
             return false;
         };
         if let Some(entries) = gs_dict.as_dict() {
             for (_, v) in entries {
-                let Ok(g) = doc.resolve(v) else {
+                if *budget == 0 {
+                    return false;
+                }
+                *budget -= 1;
+                let Ok(g) = doc.resolve_arc(v) else {
                     return false;
                 };
                 if let Some(bm_raw) = g.dict_get(b"BM") {
-                    let Ok(bm_obj) = doc.resolve(bm_raw) else {
+                    let Ok(bm_obj) = doc.resolve_arc(bm_raw) else {
                         return false;
                     };
-                    let is_normal = match &bm_obj {
+                    let is_normal = match &*bm_obj {
                         PdfObj::Name(n) => n == b"Normal" || n == b"Compatible",
                         PdfObj::Array(arr) => arr
                             .first()
@@ -9429,8 +9457,8 @@ fn form_resources_normal_blend_only(
                     }
                 }
                 if let Some(sm_raw) = g.dict_get(b"SMask") {
-                    if let Ok(sm) = doc.resolve(sm_raw) {
-                        if sm.as_name() != Some(b"None") && !matches!(sm, PdfObj::Null) {
+                    if let Ok(sm) = doc.resolve_arc(sm_raw) {
+                        if sm.as_name() != Some(b"None") && !matches!(&*sm, PdfObj::Null) {
                             return false;
                         }
                     }
@@ -9439,19 +9467,23 @@ fn form_resources_normal_blend_only(
         }
     }
     if let Some(xo_raw) = res.dict_get(b"XObject") {
-        let Ok(xo_dict) = doc.resolve(xo_raw) else {
+        let Ok(xo_dict) = doc.resolve_arc(xo_raw) else {
             return false;
         };
         if let Some(entries) = xo_dict.as_dict() {
             for (_, v) in entries {
-                let Ok(xobj) = doc.resolve(v) else {
+                if *budget == 0 {
+                    return false;
+                }
+                *budget -= 1;
+                let Ok(xobj) = doc.resolve_arc(v) else {
                     return false;
                 };
                 if let Some(sub_st) = xobj.as_stream() {
                     if dict_get(&sub_st.dict, b"Subtype").and_then(|o| o.as_name()) == Some(b"Form")
                     {
                         if let Some(g_raw) = dict_get(&sub_st.dict, b"Group") {
-                            if let Ok(g) = doc.resolve(g_raw) {
+                            if let Ok(g) = doc.resolve_arc(g_raw) {
                                 if g.dict_get(b"S").and_then(|o| o.as_name())
                                     == Some(b"Transparency")
                                 {
@@ -9465,7 +9497,14 @@ fn form_resources_normal_blend_only(
                                 }
                             }
                         }
-                        if !form_resources_normal_blend_only(doc, sub_st, &res, depth + 1) {
+                        if !form_resources_normal_blend_only(
+                            doc,
+                            sub_st,
+                            res,
+                            depth + 1,
+                            visited,
+                            budget,
+                        ) {
                             return false;
                         }
                     }
@@ -10932,18 +10971,28 @@ fn hash_pdf_obj_for_cache(obj: &PdfObj, depth: usize) -> u64 {
 }
 
 /// Recursively check whether a Form XObject's `/Resources` (or nested `/XObject` / `/Pattern`
-/// resources, depth-bounded) declare any `/ExtGState` with non-Normal blend mode or `/SMask`,
+/// resources, strictly bounded by `depth`, `visited`, and `budget`) declare any `/ExtGState`,
 /// which prevents isolating the Form into a standalone `CompactStamp` (`ALTO-08`).
-fn resources_may_blend_or_smask(doc: &Document, res: &PdfObj, depth: usize) -> bool {
-    if depth > 4 {
+fn resources_may_blend_or_smask(
+    doc: &Document,
+    res: &PdfObj,
+    depth: usize,
+    visited: &mut std::collections::HashSet<u32>,
+    budget: &mut usize,
+) -> bool {
+    if depth > 4 || *budget == 0 {
         return true;
     }
-    let res_arc;
+    *budget -= 1;
+    let res_owned;
     let res_ref: &PdfObj = if let Some((n, _)) = res.as_ref() {
+        if !visited.insert(n) {
+            return false;
+        }
         match doc.get_object(n) {
             Ok(a) => {
-                res_arc = a;
-                &res_arc
+                res_owned = a;
+                &res_owned
             }
             Err(_) => return true,
         }
@@ -10954,14 +11003,27 @@ fn resources_may_blend_or_smask(doc: &Document, res: &PdfObj, depth: usize) -> b
         return true;
     }
     if let Some(xo_raw) = res_ref.dict_get(b"XObject") {
-        if let Ok(xo_obj) = doc.resolve(xo_raw) {
+        if let Ok(xo_obj) = doc.resolve_arc(xo_raw) {
             if let Some(entries) = xo_obj.as_dict() {
-                for (_, v) in entries.iter().take(32) {
-                    if let Ok(f_obj) = doc.resolve(v) {
+                for (_, v) in entries {
+                    if *budget == 0 {
+                        return true;
+                    }
+                    *budget -= 1;
+                    if let Ok(f_obj) = doc.resolve_arc(v) {
                         if let Some(st) = f_obj.as_stream() {
                             if dict_get(&st.dict, b"Subtype").and_then(|o| o.as_name()) == Some(b"Form") {
+                                if st.obj_num != 0 && !visited.insert(st.obj_num) {
+                                    continue;
+                                }
                                 if let Some(sub_res) = dict_get(&st.dict, b"Resources") {
-                                    if resources_may_blend_or_smask(doc, sub_res, depth + 1) {
+                                    if resources_may_blend_or_smask(
+                                        doc,
+                                        sub_res,
+                                        depth + 1,
+                                        visited,
+                                        budget,
+                                    ) {
                                         return true;
                                     }
                                 }
@@ -10973,13 +11035,26 @@ fn resources_may_blend_or_smask(doc: &Document, res: &PdfObj, depth: usize) -> b
         }
     }
     if let Some(pat_raw) = res_ref.dict_get(b"Pattern") {
-        if let Ok(pat_obj) = doc.resolve(pat_raw) {
+        if let Ok(pat_obj) = doc.resolve_arc(pat_raw) {
             if let Some(entries) = pat_obj.as_dict() {
-                for (_, v) in entries.iter().take(32) {
-                    if let Ok(p_obj) = doc.resolve(v) {
+                for (_, v) in entries {
+                    if *budget == 0 {
+                        return true;
+                    }
+                    *budget -= 1;
+                    if let Ok(p_obj) = doc.resolve_arc(v) {
                         if let Some(st) = p_obj.as_stream() {
+                            if st.obj_num != 0 && !visited.insert(st.obj_num) {
+                                continue;
+                            }
                             if let Some(sub_res) = dict_get(&st.dict, b"Resources") {
-                                if resources_may_blend_or_smask(doc, sub_res, depth + 1) {
+                                if resources_may_blend_or_smask(
+                                    doc,
+                                    sub_res,
+                                    depth + 1,
+                                    visited,
+                                    budget,
+                                ) {
                                     return true;
                                 }
                             }
