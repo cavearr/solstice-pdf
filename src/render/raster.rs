@@ -884,7 +884,11 @@ pub fn fill_surface_solid(
         }
         let bh = mask.y1 - mask.y0;
         if let Some(ref mut rgb8) = surface.rgb8 {
-            if bw * bh >= 250_000 {
+            let r_u8 = (rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let g_u8 = (rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let b_u8 = (rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let opaque_op = opacity >= 0.9999;
+            if bw * bh >= 100_000 && bh >= 16 {
                 let n_threads = crate::pool::num_threads().min(bh.max(1));
                 let rows_per = (bh + n_threads - 1) / n_threads;
                 let n_bands = (bh + rows_per - 1) / rows_per;
@@ -906,16 +910,44 @@ pub fn fill_surface_solid(
                                 w * 3,
                             )
                         };
-                        for x in x0..x1 {
-                            let mut c = cov_ref[mrow + (x - x0)];
-                            if c <= 0.0 { continue; }
-                            if let Some(cl) = clip {
+                        if let Some(cl) = clip {
+                            for x in x0..x1 {
+                                let mut c = cov_ref[mrow + (x - x0)];
+                                if c <= 0.0 { continue; }
                                 c *= cl.alpha_at(x, y);
                                 if c <= 0.0 { continue; }
+                                let a_s = (c * opacity).clamp(0.0, 1.0);
+                                let off = x * 3;
+                                if a_s >= 0.9999 {
+                                    out_row[off] = r_u8;
+                                    out_row[off + 1] = g_u8;
+                                    out_row[off + 2] = b_u8;
+                                } else if a_s > 0.0 {
+                                    blend_rgb8_pixel(&mut out_row[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
+                                }
                             }
-                            let a_s = (c * opacity).clamp(0.0, 1.0);
-                            if a_s > 0.0 {
-                                blend_rgb8_pixel(&mut out_row[x * 3..x * 3 + 3], rgb[0], rgb[1], rgb[2], a_s);
+                        } else if opaque_op {
+                            for x in x0..x1 {
+                                let c = cov_ref[mrow + (x - x0)];
+                                if c <= 0.0 { continue; }
+                                let off = x * 3;
+                                if c >= 0.9999 {
+                                    out_row[off] = r_u8;
+                                    out_row[off + 1] = g_u8;
+                                    out_row[off + 2] = b_u8;
+                                } else {
+                                    blend_rgb8_pixel(&mut out_row[off..off + 3], rgb[0], rgb[1], rgb[2], c);
+                                }
+                            }
+                        } else {
+                            for x in x0..x1 {
+                                let c = cov_ref[mrow + (x - x0)];
+                                if c <= 0.0 { continue; }
+                                let a_s = (c * opacity).clamp(0.0, 1.0);
+                                if a_s > 0.0 {
+                                    let off = x * 3;
+                                    blend_rgb8_pixel(&mut out_row[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
+                                }
                             }
                         }
                     }
@@ -925,17 +957,44 @@ pub fn fill_surface_solid(
             for y in mask.y0..mask.y1 {
                 let mrow = (y - mask.y0) * bw;
                 let srow = y * w;
-                for x in mask.x0..mask.x1 {
-                    let mut c = mask.cov[mrow + (x - mask.x0)];
-                    if c <= 0.0 { continue; }
-                    if let Some(cl) = clip {
+                if let Some(cl) = clip {
+                    for x in mask.x0..mask.x1 {
+                        let mut c = mask.cov[mrow + (x - mask.x0)];
+                        if c <= 0.0 { continue; }
                         c *= cl.alpha_at(x, y);
                         if c <= 0.0 { continue; }
-                    }
-                    let a_s = (c * opacity).clamp(0.0, 1.0);
-                    if a_s > 0.0 {
+                        let a_s = (c * opacity).clamp(0.0, 1.0);
                         let off = (srow + x) * 3;
-                        blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
+                        if a_s >= 0.9999 {
+                            rgb8[off] = r_u8;
+                            rgb8[off + 1] = g_u8;
+                            rgb8[off + 2] = b_u8;
+                        } else if a_s > 0.0 {
+                            blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
+                        }
+                    }
+                } else if opaque_op {
+                    for x in mask.x0..mask.x1 {
+                        let c = mask.cov[mrow + (x - mask.x0)];
+                        if c <= 0.0 { continue; }
+                        let off = (srow + x) * 3;
+                        if c >= 0.9999 {
+                            rgb8[off] = r_u8;
+                            rgb8[off + 1] = g_u8;
+                            rgb8[off + 2] = b_u8;
+                        } else {
+                            blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], c);
+                        }
+                    }
+                } else {
+                    for x in mask.x0..mask.x1 {
+                        let c = mask.cov[mrow + (x - mask.x0)];
+                        if c <= 0.0 { continue; }
+                        let a_s = (c * opacity).clamp(0.0, 1.0);
+                        if a_s > 0.0 {
+                            let off = (srow + x) * 3;
+                            blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
+                        }
                     }
                 }
             }

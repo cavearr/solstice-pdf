@@ -573,7 +573,30 @@ impl Surface {
     ) -> Self {
         let n = gw * gh;
         let pixels = if isolated {
-            vec![[0.0, 0.0, 0.0, 0.0]; n]
+            let mut buf = Vec::with_capacity(n);
+            unsafe {
+                buf.set_len(n);
+            }
+            if n >= 65_536 && gh >= 16 && crate::pool::available_threads() >= 2 {
+                let nt = crate::pool::available_threads().min(gh);
+                let rpb = (gh + nt - 1) / nt;
+                let nb = (gh + rpb - 1) / rpb;
+                let dst_ptr = buf.as_mut_ptr() as usize;
+                crate::pool::parallel_for(nb, |tid| {
+                    let dy0 = tid * rpb;
+                    let dy1 = (dy0 + rpb).min(gh);
+                    let sl = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (dst_ptr as *mut [f32; 4]).add(dy0 * gw),
+                            (dy1 - dy0) * gw,
+                        )
+                    };
+                    sl.fill([0.0, 0.0, 0.0, 0.0]);
+                });
+            } else {
+                buf.fill([0.0, 0.0, 0.0, 0.0]);
+            }
+            buf
         } else if let Some(bg) = parent.pending_bg {
             let mut buf = Vec::with_capacity(n);
             unsafe {
@@ -683,7 +706,30 @@ impl Surface {
             None
         };
         let group_alpha = if !isolated {
-            Some(vec![0.0f32; n])
+            let mut buf = Vec::with_capacity(n);
+            unsafe {
+                buf.set_len(n);
+            }
+            if n >= 65_536 && gh >= 16 && crate::pool::available_threads() >= 2 {
+                let nt = crate::pool::available_threads().min(gh);
+                let rpb = (gh + nt - 1) / nt;
+                let nb = (gh + rpb - 1) / rpb;
+                let dst_ptr = buf.as_mut_ptr() as usize;
+                crate::pool::parallel_for(nb, |tid| {
+                    let dy0 = tid * rpb;
+                    let dy1 = (dy0 + rpb).min(gh);
+                    let sl = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (dst_ptr as *mut f32).add(dy0 * gw),
+                            (dy1 - dy0) * gw,
+                        )
+                    };
+                    sl.fill(0.0);
+                });
+            } else {
+                buf.fill(0.0);
+            }
+            Some(buf)
         } else {
             None
         };
@@ -888,36 +934,67 @@ impl Surface {
                 let do_band = |dy0: usize, dy1: usize, dst_ptr: usize| {
                     const INV255: f32 = 1.0 / 255.0;
                     if child_iso {
-                        for dy in dy0..dy1 {
-                            let crow = dy * cw;
-                            let prow = (oy + dy) * pw + ox;
-                            for dx in 0..cw {
-                                let cp = child_px[crow + dx];
-                                if cp[3] <= 0.0 {
-                                    continue;
-                                }
-                                let pidx = prow + dx;
-                                let mut a_s = cp[3].clamp(0.0, 1.0) * q_g;
-                                if let Some(sm) = smask {
-                                    a_s *= sm.sample_idx(pidx);
-                                }
-                                if a_s <= 1e-6 {
-                                    continue;
-                                }
-                                let off = pidx * 3;
-                                let p = unsafe {
-                                    std::slice::from_raw_parts_mut((dst_ptr as *mut u8).add(off), 3)
+                        if !is_mul && smask.is_none() {
+                            for dy in dy0..dy1 {
+                                let crow = dy * cw;
+                                let prow = (oy + dy) * pw + ox;
+                                let c_slice = &child_px[crow..crow + cw];
+                                let dst_row = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        (dst_ptr as *mut u8).add(prow * 3),
+                                        cw * 3,
+                                    )
                                 };
-                                if !is_mul {
-                                    blend_rgb8_pixel(p, cp[0], cp[1], cp[2], a_s);
-                                } else {
-                                    let dr = p[0] as f32 * INV255;
-                                    let dg = p[1] as f32 * INV255;
-                                    let db = p[2] as f32 * INV255;
-                                    let inv = 1.0 - a_s;
-                                    p[0] = ((dr * (inv + a_s * cp[0])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                                    p[1] = ((dg * (inv + a_s * cp[1])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                                    p[2] = ((db * (inv + a_s * cp[2])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                for (dx, &cp) in c_slice.iter().enumerate() {
+                                    if cp[3] <= 0.0 {
+                                        continue;
+                                    }
+                                    let a_s = cp[3].clamp(0.0, 1.0) * q_g;
+                                    if a_s <= 1e-6 {
+                                        continue;
+                                    }
+                                    let o = dx * 3;
+                                    if a_s >= 0.99999 {
+                                        dst_row[o] = (cp[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                        dst_row[o + 1] = (cp[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                        dst_row[o + 2] = (cp[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                    } else {
+                                        blend_rgb8_pixel(&mut dst_row[o..o + 3], cp[0], cp[1], cp[2], a_s);
+                                    }
+                                }
+                            }
+                        } else {
+                            for dy in dy0..dy1 {
+                                let crow = dy * cw;
+                                let prow = (oy + dy) * pw + ox;
+                                for dx in 0..cw {
+                                    let cp = child_px[crow + dx];
+                                    if cp[3] <= 0.0 {
+                                        continue;
+                                    }
+                                    let pidx = prow + dx;
+                                    let mut a_s = cp[3].clamp(0.0, 1.0) * q_g;
+                                    if let Some(sm) = smask {
+                                        a_s *= sm.sample_idx(pidx);
+                                    }
+                                    if a_s <= 1e-6 {
+                                        continue;
+                                    }
+                                    let off = pidx * 3;
+                                    let p = unsafe {
+                                        std::slice::from_raw_parts_mut((dst_ptr as *mut u8).add(off), 3)
+                                    };
+                                    if !is_mul {
+                                        blend_rgb8_pixel(p, cp[0], cp[1], cp[2], a_s);
+                                    } else {
+                                        let dr = p[0] as f32 * INV255;
+                                        let dg = p[1] as f32 * INV255;
+                                        let db = p[2] as f32 * INV255;
+                                        let inv = 1.0 - a_s;
+                                        p[0] = ((dr * (inv + a_s * cp[0])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                        p[1] = ((dg * (inv + a_s * cp[1])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                        p[2] = ((db * (inv + a_s * cp[2])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                    }
                                 }
                             }
                         }

@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::error::{PdfError, Result};
+use crate::font::FontBytes;
 use crate::render::path::Path;
 use crate::render::state::Matrix;
 
@@ -12,7 +14,7 @@ use crate::render::state::Matrix;
 
 #[derive(Clone)]
 pub struct TrueTypeFont {
-    data: Vec<u8>,
+    data: FontBytes,
     pub units_per_em: f64,
     pub num_glyphs: usize,
     index_to_loc_format: i16,
@@ -35,20 +37,34 @@ pub struct TrueTypeFont {
 
 impl TrueTypeFont {
     pub fn parse(data: &[u8]) -> Result<Self> {
+        Self::parse_bytes(FontBytes::Owned(Arc::from(data)))
+    }
+
+    pub fn parse_bytes(bytes: FontBytes) -> Result<Self> {
+        let data = bytes.as_slice();
         if data.len() >= 16 && &data[0..4] == b"ttcf" {
             let num_fonts = read_u32(data, 8) as usize;
             if num_fonts > 0 {
                 let off0 = read_u32(data, 12) as usize;
-                return Self::parse_face(data, off0);
+                return Self::parse_face_bytes(bytes, off0);
             }
         }
-        Self::parse_face(data, 0)
+        Self::parse_face_bytes(bytes, 0)
     }
 
     /// Parse a face inside a `.ttc` TrueType Collection matching `ps_name_substr` (or face 0).
     pub fn parse_ttc_matching(data: &[u8], want_bold: bool, want_italic: bool) -> Result<Self> {
+        Self::parse_ttc_matching_bytes(FontBytes::Owned(Arc::from(data)), want_bold, want_italic)
+    }
+
+    pub fn parse_ttc_matching_bytes(
+        bytes: FontBytes,
+        want_bold: bool,
+        want_italic: bool,
+    ) -> Result<Self> {
+        let data = bytes.as_slice();
         if data.len() < 12 || &data[0..4] != b"ttcf" {
-            return Self::parse_face(data, 0);
+            return Self::parse_face_bytes(bytes, 0);
         }
         let num_fonts = read_u32(data, 8) as usize;
         if num_fonts == 0 || 12 + num_fonts * 4 > data.len() {
@@ -81,10 +97,15 @@ impl TrueTypeFont {
                 }
             }
         }
-        Self::parse_face(data, best_off)
+        Self::parse_face_bytes(bytes, best_off)
     }
 
     pub fn parse_face(data: &[u8], sfnt_offset: usize) -> Result<Self> {
+        Self::parse_face_bytes(FontBytes::Owned(Arc::from(data)), sfnt_offset)
+    }
+
+    pub fn parse_face_bytes(bytes: FontBytes, sfnt_offset: usize) -> Result<Self> {
+        let data = bytes.as_slice();
         if sfnt_offset + 12 > data.len() {
             return Err(PdfError::Syntax("ttf: truncated header".into()));
         }
@@ -161,7 +182,7 @@ impl TrueTypeFont {
         }
 
         Ok(Self {
-            data: data.to_vec(),
+            data: bytes,
             units_per_em,
             num_glyphs,
             index_to_loc_format,
@@ -201,10 +222,11 @@ impl TrueTypeFont {
         }
         let idx = (gid as usize).min(self.num_hmetrics - 1);
         let off = self.hmtx_off + idx * 4;
-        if off + 2 > self.data.len() {
+        let data = self.data.as_slice();
+        if off + 2 > data.len() {
             return None;
         }
-        let adv = read_u16(&self.data, off) as f64;
+        let adv = read_u16(data, off) as f64;
         Some(adv * 1000.0 / self.units_per_em)
     }
 
@@ -227,23 +249,24 @@ impl TrueTypeFont {
         if gi >= self.num_glyphs {
             return None;
         }
+        let data = self.data.as_slice();
         let (off0, off1) = if self.index_to_loc_format == 0 {
             let p = self.loca_off + gi * 2;
-            if p + 4 > self.data.len() {
+            if p + 4 > data.len() {
                 return None;
             }
             (
-                (read_u16(&self.data, p) as usize) * 2,
-                (read_u16(&self.data, p + 2) as usize) * 2,
+                (read_u16(data, p) as usize) * 2,
+                (read_u16(data, p + 2) as usize) * 2,
             )
         } else {
             let p = self.loca_off + gi * 4;
-            if p + 8 > self.data.len() {
+            if p + 8 > data.len() {
                 return None;
             }
             (
-                read_u32(&self.data, p) as usize,
-                read_u32(&self.data, p + 4) as usize,
+                read_u32(data, p) as usize,
+                read_u32(data, p + 4) as usize,
             )
         };
         if off1 == off0 {
@@ -257,7 +280,7 @@ impl TrueTypeFont {
             return None;
         }
         let start = self.glyf_off.checked_add(off0)?;
-        let end = self.glyf_off.checked_add(eff_off1)?.min(self.data.len());
+        let end = self.glyf_off.checked_add(eff_off1)?.min(data.len());
         if start >= end {
             return None;
         }
@@ -280,7 +303,7 @@ impl TrueTypeFont {
         let Some((start, end)) = self.glyph_data_range(gid) else {
             return;
         };
-        let g = &self.data[start..end];
+        let g = &self.data.as_slice()[start..end];
         if g.len() < 10 {
             return;
         }

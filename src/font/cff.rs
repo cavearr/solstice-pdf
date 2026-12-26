@@ -2,16 +2,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::error::{PdfError, Result};
+use crate::font::FontBytes;
 use crate::render::path::Path;
 
 /// Pure-Rust CFF / Type 1C (`FontFile3`) parser and Type 2 CharString interpreter.
 /// Strictly bounds-checked against malformed INDEX offsets (no OOB reads!).
+/// Stores `(offset, end)` ranges into zero-copy `FontBytes` instead of 20k+ `Vec<u8>` heap allocations!
 
 #[derive(Clone)]
 pub struct CffPrivate {
-    pub local_subrs: Vec<Vec<u8>>,
+    pub local_subrs: Vec<(u32, u32)>,
     pub default_width_x: f64,
     pub nominal_width_x: f64,
     pub font_matrix: Option<[f64; 6]>,
@@ -19,9 +22,12 @@ pub struct CffPrivate {
 
 #[derive(Clone)]
 pub struct CffFont {
-    pub charstrings: Vec<Vec<u8>>,
-    pub global_subrs: Vec<Vec<u8>>,
-    pub local_subrs: Vec<Vec<u8>>,
+    data: FontBytes,
+    cff_off: usize,
+    cff_len: usize,
+    pub charstrings: Vec<(u32, u32)>,
+    pub global_subrs: Vec<(u32, u32)>,
+    pub local_subrs: Vec<(u32, u32)>,
     pub default_width_x: f64,
     pub nominal_width_x: f64,
     /// Per-FD Private DICTs for CID-keyed CFF fonts (`CIDFontType0C`).
@@ -43,6 +49,16 @@ pub struct CffFont {
 
 impl CffFont {
     pub fn parse(data: &[u8]) -> Result<Self> {
+        Self::parse_slice(FontBytes::Owned(Arc::from(data)), 0, data.len())
+    }
+
+    pub fn parse_slice(bytes: FontBytes, cff_off: usize, cff_len: usize) -> Result<Self> {
+        let all = bytes.as_slice();
+        let end = cff_off.saturating_add(cff_len).min(all.len());
+        if cff_off >= end {
+            return Err(PdfError::Syntax("cff: too short".into()));
+        }
+        let data = &all[cff_off..end];
         if data.len() < 4 {
             return Err(PdfError::Syntax("cff: too short".into()));
         }
@@ -53,7 +69,7 @@ impl CffFont {
         let mut pos = hdr_size;
 
         // 1. Name INDEX
-        let (_, next) = parse_index(data, pos)?;
+        let (_, next) = parse_index_ranges(data, pos)?;
         pos = next;
         // 2. Top DICT INDEX
         let (top_dicts, next) = parse_index(data, pos)?;
@@ -61,8 +77,8 @@ impl CffFont {
         // 3. String INDEX
         let (strings, next) = parse_index(data, pos)?;
         pos = next;
-        // 4. Global Subr INDEX
-        let (global_subrs, _) = parse_index(data, pos)?;
+        // 4. Global Subr INDEX (zero-alloc range table!)
+        let (global_subrs, _) = parse_index_ranges(data, pos)?;
 
         let top_bytes = top_dicts
             .first()
@@ -80,7 +96,7 @@ impl CffFont {
             .unwrap_or([0.001, 0.0, 0.0, 0.001, 0.0, 0.0]);
 
         let (charstrings, _) = if cs_off > 0 && cs_off < data.len() {
-            parse_index(data, cs_off)?
+            parse_index_ranges(data, cs_off)?
         } else {
             return Err(PdfError::Syntax("cff: missing CharStrings".into()));
         };
@@ -99,7 +115,7 @@ impl CffFont {
                 if let Some(sub_rel) = pdict.get_int(19) {
                     let sub_off = poff.saturating_add(sub_rel.max(0) as usize);
                     if sub_off < data.len() {
-                        if let Ok((subs, _)) = parse_index(data, sub_off) {
+                        if let Ok((subs, _)) = parse_index_ranges(data, sub_off) {
                             p.local_subrs = subs;
                         }
                     }
@@ -297,9 +313,70 @@ impl CffFont {
             }
         }
 
-        // Parse custom CFF built-in Encoding (Top DICT op 16, Adobe CFF #5176 §12) for non-CID fonts.
+        // Parse CFF built-in Encoding (Top DICT op 16, Adobe CFF #5176 §12 & Appendix C) for non-CID fonts.
         let mut encoding: Option<[Option<usize>; 256]> = None;
-        if !is_cid && enc_off > 1 && enc_off < data.len() {
+        if !is_cid && enc_off == 1 {
+            // Predefined ExpertEncoding (Adobe CFF #5176 Appendix C)
+            const EXPERT_ENC: &[(u8, &str)] = &[
+                (32, "space"), (33, "exclamsmall"), (34, "Hungarumlautsmall"),
+                (36, "dollaroldstyle"), (37, "dollarsuperior"), (38, "ampersandsmall"),
+                (39, "Acutesmall"), (40, "parenleftsuperior"), (41, "parenrightsuperior"),
+                (42, "twodotenleader"), (43, "onedotenleader"), (44, "comma"), (45, "hyphen"),
+                (46, "period"), (47, "fraction"), (48, "zerooldstyle"), (49, "oneoldstyle"),
+                (50, "twooldstyle"), (51, "threeoldstyle"), (52, "fouroldstyle"),
+                (53, "fiveoldstyle"), (54, "sixoldstyle"), (55, "sevenoldstyle"),
+                (56, "eightoldstyle"), (57, "nineoldstyle"), (58, "colon"), (59, "semicolon"),
+                (60, "commasuperior"), (61, "threequartersemdash"), (62, "periodsuperior"),
+                (63, "questionsmall"), (65, "asuperior"), (66, "bsuperior"), (67, "centsuperior"),
+                (68, "dsuperior"), (69, "esuperior"), (73, "isuperior"), (76, "lsuperior"),
+                (77, "msuperior"), (78, "nsuperior"), (79, "osuperior"), (82, "rsuperior"),
+                (83, "ssuperior"), (84, "tsuperior"), (86, "ff"), (87, "fi"), (88, "fl"),
+                (89, "ffi"), (90, "ffl"), (91, "parenleftinferior"), (93, "parenrightinferior"),
+                (94, "Circumflexsmall"), (95, "hyphensuperior"), (96, "Gravesmall"),
+                (97, "Asmall"), (98, "Bsmall"), (99, "Csmall"), (100, "Dsmall"), (101, "Esmall"),
+                (102, "Fsmall"), (103, "Gsmall"), (104, "Hsmall"), (105, "Ismall"),
+                (106, "Jsmall"), (107, "Ksmall"), (108, "Lsmall"), (109, "Msmall"),
+                (110, "Nsmall"), (111, "Osmall"), (112, "Psmall"), (113, "Qsmall"),
+                (114, "Rsmall"), (115, "Ssmall"), (116, "Tsmall"), (117, "Usmall"),
+                (118, "Vsmall"), (119, "Wsmall"), (120, "Xsmall"), (121, "Ysmall"),
+                (122, "Zsmall"), (123, "colonmonetary"), (124, "onefitted"), (125, "rupiah"),
+                (126, "Tildesmall"), (161, "exclamdownsmall"), (162, "centoldstyle"),
+                (163, "Lslashsmall"), (166, "Scaronsmall"), (167, "Zcaronsmall"),
+                (168, "Dieresissmall"), (169, "Brevesmall"), (170, "Caronsmall"),
+                (172, "Dotaccentsmall"), (175, "Macronsmall"), (178, "figuredash"),
+                (179, "hypheninferior"), (182, "Ogoneksmall"), (183, "Ringsmall"),
+                (184, "Cedillasmall"), (188, "onequarter"), (189, "onehalf"),
+                (190, "threequarters"), (191, "questiondownsmall"), (192, "oneeighth"),
+                (193, "threeeighths"), (194, "fiveeighths"), (195, "seveneighths"),
+                (196, "onethird"), (197, "twothirds"), (200, "zerosuperior"),
+                (201, "onesuperior"), (202, "twosuperior"), (203, "threesuperior"),
+                (204, "foursuperior"), (205, "fivesuperior"), (206, "sixsuperior"),
+                (207, "sevensuperior"), (208, "eightsuperior"), (209, "ninesuperior"),
+                (210, "zeroinferior"), (211, "oneinferior"), (212, "twoinferior"),
+                (213, "threeinferior"), (214, "fourinferior"), (215, "fiveinferior"),
+                (216, "sixinferior"), (217, "seveninferior"), (218, "eightinferior"),
+                (219, "nineinferior"), (220, "centinferior"), (221, "dollarinferior"),
+                (222, "periodinferior"), (223, "commainferior"), (224, "Agravesmall"),
+                (225, "Aacutesmall"), (226, "Acircumflexsmall"), (227, "Atildesmall"),
+                (228, "Adieresissmall"), (229, "Aringsmall"), (230, "AEsmall"),
+                (231, "Ccedillasmall"), (232, "Egravesmall"), (233, "Eacutesmall"),
+                (234, "Ecircumflexsmall"), (235, "Edieresissmall"), (236, "Igravesmall"),
+                (237, "Iacutesmall"), (238, "Icircumflexsmall"), (239, "Idieresissmall"),
+                (240, "Ethsmall"), (241, "Ntildesmall"), (242, "Ogravesmall"),
+                (243, "Oacutesmall"), (244, "Ocircumflexsmall"), (245, "Otildesmall"),
+                (246, "Odieresissmall"), (247, "OEsmall"), (248, "Oslashsmall"),
+                (249, "Ugravesmall"), (250, "Uacutesmall"), (251, "Ucircumflexsmall"),
+                (252, "Udieresissmall"), (253, "Yacutesmall"), (254, "Thornsmall"),
+                (255, "Ydieresissmall"),
+            ];
+            let mut enc = [None; 256];
+            for &(code, name) in EXPERT_ENC {
+                if let Some(&gid) = name_to_gid.get(name) {
+                    enc[code as usize] = Some(gid);
+                }
+            }
+            encoding = Some(enc);
+        } else if !is_cid && enc_off > 1 && enc_off < data.len() {
             let mut enc = [None; 256];
             let fmt_raw = data[enc_off];
             let fmt = fmt_raw & 0x7F;
@@ -355,6 +432,9 @@ impl CffFont {
         }
 
         Ok(Self {
+            data: bytes,
+            cff_off,
+            cff_len: end - cff_off,
             charstrings,
             global_subrs,
             local_subrs,
@@ -371,6 +451,16 @@ impl CffFont {
         })
     }
 
+    #[inline(always)]
+    fn cff_bytes(&self) -> &[u8] {
+        &self.data.as_slice()[self.cff_off..self.cff_off + self.cff_len]
+    }
+
+    #[inline(always)]
+    fn slice_range(&self, r: (u32, u32)) -> &[u8] {
+        &self.cff_bytes()[r.0 as usize..r.1 as usize]
+    }
+
     pub fn gid_for_cid(&self, cid: u32) -> usize {
         if self.is_cid {
             self.cid_to_gid.get(&cid).copied().unwrap_or(0)
@@ -379,7 +469,7 @@ impl CffFont {
         }
     }
 
-    fn private_for_gid(&self, gid: usize) -> (&[Vec<u8>], f64, f64, [f64; 6]) {
+    fn private_for_gid(&self, gid: usize) -> (&[(u32, u32)], f64, f64, [f64; 6]) {
         if !self.fd_privates.is_empty() {
             let fd = self.fd_select.get(gid).copied().unwrap_or(0) as usize;
             if let Some(p) = self.fd_privates.get(fd) {
@@ -415,9 +505,10 @@ impl CffFont {
 
     fn glyph_outline_1000_inner(&self, gid: usize, seac_depth: usize) -> (Path, f64) {
         let (lsubrs, def_w, nom_w, fm) = self.private_for_gid(gid);
-        let Some(cs) = self.charstrings.get(gid) else {
+        let Some(&cs_range) = self.charstrings.get(gid) else {
             return (Path::new(), def_w * fm[0] * 1000.0);
         };
+        let cs = self.slice_range(cs_range);
         let mut runner = Type2Runner {
             font: self,
             local_subrs: lsubrs,
@@ -461,6 +552,66 @@ impl CffFont {
             (scaled, runner.width * fm[0] * 1000.0)
         }
     }
+}
+
+fn parse_index_ranges(data: &[u8], pos: usize) -> Result<(Vec<(u32, u32)>, usize)> {
+    if pos + 2 > data.len() {
+        return Err(PdfError::Syntax("cff: truncated INDEX".into()));
+    }
+    let count = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+    if count == 0 {
+        return Ok((Vec::new(), pos + 2));
+    }
+    if pos + 3 > data.len() {
+        return Err(PdfError::Syntax("cff: missing offSize".into()));
+    }
+    let off_size = data[pos + 2] as usize;
+    if !(1..=4).contains(&off_size) {
+        return Err(PdfError::Syntax("cff: bad offSize".into()));
+    }
+    let offsets_start = pos + 3;
+    let offsets_bytes = (count + 1)
+        .checked_mul(off_size)
+        .ok_or_else(|| PdfError::Limit("cff: INDEX overflow".into()))?;
+    let data_base = offsets_start
+        .checked_add(offsets_bytes)
+        .ok_or_else(|| PdfError::Limit("cff: INDEX base overflow".into()))?;
+    if data_base > data.len() {
+        return Err(PdfError::Syntax("cff: INDEX offsets truncated".into()));
+    }
+
+    let read_off = |i: usize| -> usize {
+        let p = offsets_start + i * off_size;
+        let mut v = 0usize;
+        for b in 0..off_size {
+            v = (v << 8) | (data[p + b] as usize);
+        }
+        v
+    };
+
+    let mut items = Vec::with_capacity(count.min(65536));
+    let mut max_end = data_base;
+    for i in 0..count {
+        let o0 = read_off(i);
+        let o1 = read_off(i + 1);
+        if o0 < 1 || o1 < o0 {
+            return Err(PdfError::Syntax("cff: non-monotonic INDEX offsets".into()));
+        }
+        let s = data_base
+            .checked_add(o0 - 1)
+            .ok_or_else(|| PdfError::Limit("cff: item start overflow".into()))?;
+        let e = data_base
+            .checked_add(o1 - 1)
+            .ok_or_else(|| PdfError::Limit("cff: item end overflow".into()))?;
+        if e > data.len() || e > u32::MAX as usize {
+            return Err(PdfError::Syntax("cff: INDEX item OOB".into()));
+        }
+        items.push((s as u32, e as u32));
+        if e > max_end {
+            max_end = e;
+        }
+    }
+    Ok((items, max_end))
 }
 
 fn parse_index(data: &[u8], pos: usize) -> Result<(Vec<Vec<u8>>, usize)> {
@@ -678,7 +829,7 @@ fn cff_string(sid: usize, custom: &[Vec<u8>]) -> Option<String> {
 
 struct Type2Runner<'a> {
     font: &'a CffFont,
-    local_subrs: &'a [Vec<u8>],
+    local_subrs: &'a [(u32, u32)],
     nominal_width_x: f64,
     stack: Vec<f64>,
     path: Path,
@@ -969,7 +1120,7 @@ impl<'a> Type2Runner<'a> {
                         if v.is_finite() {
                             let idx = (v as i64).saturating_add(Self::subr_bias(self.local_subrs.len()) as i64);
                             if idx >= 0 && (idx as usize) < self.local_subrs.len() {
-                                let sub = &self.local_subrs[idx as usize];
+                                let sub = self.font.slice_range(self.local_subrs[idx as usize]);
                                 self.exec(sub, depth + 1);
                             }
                         }
@@ -981,7 +1132,7 @@ impl<'a> Type2Runner<'a> {
                         if v.is_finite() {
                             let idx = (v as i64).saturating_add(Self::subr_bias(self.font.global_subrs.len()) as i64);
                             if idx >= 0 && (idx as usize) < self.font.global_subrs.len() {
-                                let sub = &self.font.global_subrs[idx as usize];
+                                let sub = self.font.slice_range(self.font.global_subrs[idx as usize]);
                                 self.exec(sub, depth + 1);
                             }
                         }

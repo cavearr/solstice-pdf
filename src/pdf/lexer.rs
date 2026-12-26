@@ -355,7 +355,20 @@ impl<'a> Lexer<'a> {
                     if items.len() >= MAX_ARRAY_LEN {
                         return Err(PdfError::Limit("array length limit exceeded".into()));
                     }
-                    items.push(self.parse_obj_depth(depth)?);
+                    let before = self.pos;
+                    match self.parse_obj_depth(depth) {
+                        Ok(obj) => items.push(obj),
+                        Err(PdfError::Syntax(_)) => {
+                            // Tolerate stray operator keywords inside broken PDF arrays (e.g. `[(A) 0.0 Tc -250 (B)] TJ`)
+                            if self.pos == before {
+                                let _ = self.read_word();
+                                if self.pos == before {
+                                    self.pos += 1;
+                                }
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
             }
         }

@@ -80,14 +80,14 @@ pub struct CompactStamp {
     pub spans: Vec<(u32, [u8; 4])>,
 }
 
-/// Cached analytical subpixel-quantized glyph alpha mask (4×4 subpixel grid).
+/// Cached analytical subpixel-quantized glyph alpha mask (compact 8-bit coverage for 4× L1 density).
 pub struct CachedGlyphMask {
     /// Offset from snapped integer origin `(ix, iy)` to mask top-left `(x0, y0)`.
     pub dx: i32,
     pub dy: i32,
     pub w: usize,
     pub h: usize,
-    pub cov: Vec<f32>,
+    pub cov: Vec<u8>,
 }
 
 /// Persistent cross-page cache (lives across all rendered pages of a Document in a session).
@@ -106,6 +106,8 @@ pub struct RenderCache {
     pub glyph_masks: HashMap<(usize, u32, i32, i32, u8, u8), Arc<CachedGlyphMask>>,
     /// Cached SoftMasks `(g_obj_num, is_luma, surf_w, surf_h, ctm_q, bc_q, tr_hash)`.
     pub soft_masks: HashMap<(u32, bool, usize, usize, [i64; 6], [u16; 3], u64), Arc<blend::SoftMask>>,
+    /// Cached parsed ColorSpaces keyed by indirect object number (avoids re-decoding 4 MB ICC streams in `icc_repetido`!).
+    pub color_spaces: HashMap<u32, crate::color::ColorSpace>,
     /// Reusable page pixel buffer (eliminates OS `mmap` page faults across pages in `scroll`!).
     pub surface_buf: Vec<[f32; 4]>,
     /// Reusable Direct RGB8 page buffer (eliminates OS `mmap` page faults across pages in `scroll`!).

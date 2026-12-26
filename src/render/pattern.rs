@@ -1869,17 +1869,140 @@ fn render_single_tile_and_repeat(
         return Ok(true);
     }
 
+    // Uniform solid-tile fast shortcut (common for Quartz/web background patterns at `@4000`!):
+    // if every pixel in the rendered tile is identical and tiles cover the step cell without gaps,
+    // fill the entire mask in ~1 ms via `fill_surface_solid` instead of per-pixel sampling!
+    if bb_w >= xstep - 1e-6 && bb_h >= ystep - 1e-6 && !tile_done.pixels.is_empty() {
+        let p0 = tile_done.pixels[0];
+        let uniform = tile_done.pixels.iter().all(|p| {
+            (p[0] - p0[0]).abs() <= 1e-5
+                && (p[1] - p0[1]).abs() <= 1e-5
+                && (p[2] - p0[2]).abs() <= 1e-5
+                && (p[3] - p0[3]).abs() <= 1e-5
+        });
+        if uniform {
+            let a = (opacity * p0[3]).clamp(0.0, 1.0);
+            if a > 1e-6 {
+                crate::render::raster::fill_surface_solid(
+                    &mut interp.surface,
+                    mask,
+                    [p0[0], p0[1], p0[2]],
+                    a,
+                    mode,
+                    clip.as_deref(),
+                    smask.as_deref(),
+                );
+            }
+            return Ok(true);
+        }
+    }
+
     // Tile-blit across `mask` (parallelized across CPU cores for large regions like `4106394` & `7384872`!)
     interp.surface.ensure_bg();
     let tile_px = &tile_done.pixels;
     let inv_bb_w = tw as f64 / bb_w;
     let inv_bb_h = th as f64 / bb_h;
+    let inv_xstep = 1.0 / xstep;
+    let inv_ystep = 1.0 / ystep;
     let use_bilinear = tx_px >= 2.0 && ty_px >= 2.0;
 
-    let sample_tile = |px: usize, py: usize| -> Option<([f32; 3], f32)> {
-        let (u, v) = inv_pat.transform(px as f64 + 0.5, py as f64 + 0.5);
-        let u_rel = (u - bb[0]).rem_euclid(xstep);
-        let v_rel = (v - bb[1]).rem_euclid(ystep);
+    // Fast Euclidean modulo without libm `fmod` (`rem_euclid`): 1 ARM64 FRINTM instruction!
+    #[inline(always)]
+    fn fast_mod(d: f64, step: f64, inv_step: f64) -> f64 {
+        let mut r = d - (d * inv_step).floor() * step;
+        if r < 0.0 {
+            r += step;
+        } else if r >= step {
+            r -= step;
+        }
+        r
+    }
+
+    // Precompute premultiplied tile pixels once so bilinear sampling avoids 12 multiplies per pixel!
+    let tile_premul: Vec<[f32; 4]> = if use_bilinear {
+        tile_px
+            .iter()
+            .map(|p| {
+                let a = p[3];
+                [p[0] * a, p[1] * a, p[2] * a, a]
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let tile_pm_ref = &tile_premul;
+
+    let is_axis_aligned = inv_pat.0[1].abs() < 1e-9 && inv_pat.0[2].abs() < 1e-9;
+
+    // Premultiplied `[r*a, g*a, b*a, a]` 8-bit integer fast-path for ALL axis-aligned tiles
+    // (both opaque AND semi-transparent, e.g. `7384872|1 @4000`!):
+    // Porter-Duff SrcOver `r*a + dst*(1 - a)` needs ZERO `1.0 / a` division and ZERO `f32` per pixel!
+    let tile_u8_fast = is_axis_aligned
+        && interp.surface.rgb8.is_some()
+        && mode == BlendMode::Normal
+        && smask.is_none()
+        && opacity >= 0.9999
+        && !tile_px.is_empty();
+    let tile_pm_u8: Vec<[u8; 4]> = if tile_u8_fast {
+        tile_px
+            .iter()
+            .map(|p| {
+                let a = p[3].clamp(0.0, 1.0);
+                [
+                    ((p[0].clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u8,
+                    ((p[1].clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u8,
+                    ((p[2].clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u8,
+                    (a * 255.0 + 0.5) as u8,
+                ]
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let tile_pm_u8_ref = &tile_pm_u8;
+
+    // Precompute 1D horizontal tile coordinates ONCE for axis-aligned patterns (eliminates
+    // per-pixel `inv_pat.transform` + `floor()` across 12M pixels at `@4000`!).
+    let x_lut: Vec<(i32, u16, f32)> = if is_axis_aligned {
+        let mut v = Vec::with_capacity(mw);
+        let py_mid = mask.y0 as f64 + 0.5;
+        for dx in 0..mw {
+            let (u, _) = inv_pat.transform((mask.x0 + dx) as f64 + 0.5, py_mid);
+            let u_rel = fast_mod(u - bb[0], xstep, inv_xstep);
+            if u_rel >= bb_w {
+                v.push((-1, 0, 0.0));
+            } else {
+                let fx = u_rel * inv_bb_w;
+                if !use_bilinear {
+                    let ix = (fx.floor() as usize).min(tw - 1);
+                    v.push((ix as i32, ix as u16, 0.0));
+                } else {
+                    let su = fx - 0.5;
+                    let ix0 = (su.floor() as isize).clamp(0, tw as isize - 1) as usize;
+                    let ix1 = (ix0 + 1).min(tw - 1);
+                    let tx = (su - ix0 as f64).clamp(0.0, 1.0) as f32;
+                    v.push((ix0 as i32, ix1 as u16, tx));
+                }
+            }
+        }
+        v
+    } else {
+        Vec::new()
+    };
+    let x_lut_ref = &x_lut;
+    let x_lut_q: Vec<(i32, u16, u16)> = if tile_u8_fast {
+        x_lut
+            .iter()
+            .map(|&(ix0, ix1, tx)| (ix0, ix1, (tx * 256.0 + 0.5) as u16))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let x_lut_q_ref = &x_lut_q;
+
+    let sample_tile_uv = |u: f64, v: f64| -> Option<([f32; 3], f32)> {
+        let u_rel = fast_mod(u - bb[0], xstep, inv_xstep);
+        let v_rel = fast_mod(v - bb[1], ystep, inv_ystep);
         if u_rel >= bb_w || v_rel >= bb_h {
             return None;
         }
@@ -1902,10 +2025,10 @@ fn render_single_tile_and_repeat(
         let iy1 = (iy0 + 1).min(th - 1);
         let tx = (su - ix0 as f64).clamp(0.0, 1.0) as f32;
         let ty = (sv - iy0 as f64).clamp(0.0, 1.0) as f32;
-        let p00 = tile_px[iy0 * tw + ix0];
-        let p10 = tile_px[iy0 * tw + ix1];
-        let p01 = tile_px[iy1 * tw + ix0];
-        let p11 = tile_px[iy1 * tw + ix1];
+        let p00 = tile_pm_ref[iy0 * tw + ix0];
+        let p10 = tile_pm_ref[iy0 * tw + ix1];
+        let p01 = tile_pm_ref[iy1 * tw + ix0];
+        let p11 = tile_pm_ref[iy1 * tw + ix1];
         let w00 = (1.0 - tx) * (1.0 - ty);
         let w10 = tx * (1.0 - ty);
         let w01 = (1.0 - tx) * ty;
@@ -1914,23 +2037,19 @@ fn render_single_tile_and_repeat(
         if a <= 1e-6 {
             return None;
         }
-        let r = w00 * p00[0] * p00[3]
-            + w10 * p10[0] * p10[3]
-            + w01 * p01[0] * p01[3]
-            + w11 * p11[0] * p11[3];
-        let g = w00 * p00[1] * p00[3]
-            + w10 * p10[1] * p10[3]
-            + w01 * p01[1] * p01[3]
-            + w11 * p11[1] * p11[3];
-        let b = w00 * p00[2] * p00[3]
-            + w10 * p10[2] * p10[3]
-            + w01 * p01[2] * p01[3]
-            + w11 * p11[2] * p11[3];
+        let r = w00 * p00[0] + w10 * p10[0] + w01 * p01[0] + w11 * p11[0];
+        let g = w00 * p00[1] + w10 * p10[1] + w01 * p01[1] + w11 * p11[1];
+        let b = w00 * p00[2] + w10 * p10[2] + w01 * p01[2] + w11 * p11[2];
         let inv_a = 1.0 / a;
         Some((
             [(r * inv_a).clamp(0.0, 1.0), (g * inv_a).clamp(0.0, 1.0), (b * inv_a).clamp(0.0, 1.0)],
             a.clamp(0.0, 1.0),
         ))
+    };
+
+    let sample_tile = |px: usize, py: usize| -> Option<([f32; 3], f32)> {
+        let (u, v) = inv_pat.transform(px as f64 + 0.5, py as f64 + 0.5);
+        sample_tile_uv(u, v)
     };
 
     if mw * mh >= 32_768
@@ -1958,9 +2077,210 @@ fn render_single_tile_and_repeat(
         crate::pool::parallel_for(n_bands, |tid| {
             let ry0 = mask.y0 + tid * rows_per;
             let ry1 = (ry0 + rows_per).min(mask.y1);
+            let x0_mid = mask.x0 as f64 + 0.5;
+
+            // Ultra-fast pure integer 8-bit premultiplied SrcOver axis-aligned tile path
+            // (handles BOTH opaque AND semi-transparent tiles with ZERO f32 and ZERO `1/a`!)
+            if tile_u8_fast && is_rgb8 {
+                for py in ry0..ry1 {
+                    let (_, v) = inv_pat.transform(x0_mid, py as f64 + 0.5);
+                    let v_rel = fast_mod(v - bb[1], ystep, inv_ystep);
+                    if v_rel >= bb_h {
+                        continue;
+                    }
+                    let fy = (bb_h - v_rel) * inv_bb_h;
+                    let (iy0, iy1, ty_q) = if !use_bilinear {
+                        let iy = (fy.floor() as usize).min(th - 1);
+                        (iy, iy, 0u32)
+                    } else {
+                        let sv = fy - 0.5;
+                        let iy0 = (sv.floor() as isize).clamp(0, th as isize - 1) as usize;
+                        let iy1 = (iy0 + 1).min(th - 1);
+                        let ty_q = ((sv - iy0 as f64).clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
+                        (iy0, iy1, ty_q)
+                    };
+                    let it_y = 256u32 - ty_q;
+                    let r0_sl = &tile_pm_u8_ref[iy0 * tw..(iy0 + 1) * tw];
+                    let r1_sl = &tile_pm_u8_ref[iy1 * tw..(iy1 + 1) * tw];
+                    let mrow = &mask.cov[(py - mask.y0) * mw..(py - mask.y0 + 1) * mw];
+                    let dst_row = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (surf_ptr as *mut u8).add((py * w_surf + mask.x0) * 3),
+                            mw * 3,
+                        )
+                    };
+                    for dx in 0..mw {
+                        let mut mc = mrow[dx];
+                        if mc <= 0.0 {
+                            continue;
+                        }
+                        let (ix0_i, ix1_u, tx_q) = x_lut_q_ref[dx];
+                        if ix0_i < 0 {
+                            continue;
+                        }
+                        let (rp, gp, bp, ap) = if !use_bilinear {
+                            let c = r0_sl[ix0_i as usize];
+                            if c[3] == 0 {
+                                continue;
+                            }
+                            (c[0] as u32, c[1] as u32, c[2] as u32, c[3] as u32)
+                        } else {
+                            let c00 = r0_sl[ix0_i as usize];
+                            let c10 = r0_sl[ix1_u as usize];
+                            let c01 = r1_sl[ix0_i as usize];
+                            let c11 = r1_sl[ix1_u as usize];
+                            if (c00[3] | c10[3] | c01[3] | c11[3]) == 0 {
+                                continue;
+                            }
+                            let tx = tx_q as u32;
+                            let itx = 256u32 - tx;
+                            let w00 = itx * it_y;
+                            let w10 = tx * it_y;
+                            let w01 = itx * ty_q;
+                            let w11 = tx * ty_q;
+                            let ap = (w00 * c00[3] as u32 + w10 * c10[3] as u32 + w01 * c01[3] as u32 + w11 * c11[3] as u32 + 32768) >> 16;
+                            if ap == 0 {
+                                continue;
+                            }
+                            let rp = (w00 * c00[0] as u32 + w10 * c10[0] as u32 + w01 * c01[0] as u32 + w11 * c11[0] as u32 + 32768) >> 16;
+                            let gp = (w00 * c00[1] as u32 + w10 * c10[1] as u32 + w01 * c01[1] as u32 + w11 * c11[1] as u32 + 32768) >> 16;
+                            let bp = (w00 * c00[2] as u32 + w10 * c10[2] as u32 + w01 * c01[2] as u32 + w11 * c11[2] as u32 + 32768) >> 16;
+                            (rp, gp, bp, ap)
+                        };
+                        if let Some(cl) = clip_opt {
+                            mc *= cl.alpha_at(mask.x0 + dx, py);
+                            if mc <= 0.0 {
+                                continue;
+                            }
+                        }
+                        let o = dx * 3;
+                        if mc >= 0.9999 {
+                            if ap >= 255 {
+                                dst_row[o] = rp as u8;
+                                dst_row[o + 1] = gp as u8;
+                                dst_row[o + 2] = bp as u8;
+                            } else {
+                                let inv = 255u32 - ap;
+                                dst_row[o] = (rp + ((dst_row[o] as u32 * inv + 127) / 255)).min(255) as u8;
+                                dst_row[o + 1] = (gp + ((dst_row[o + 1] as u32 * inv + 127) / 255)).min(255) as u8;
+                                dst_row[o + 2] = (bp + ((dst_row[o + 2] as u32 * inv + 127) / 255)).min(255) as u8;
+                            }
+                        } else {
+                            let mc_u = (mc * 255.0 + 0.5) as u32;
+                            let eff_a = (ap * mc_u + 127) / 255;
+                            let inv = 255u32 - eff_a;
+                            dst_row[o] = (((rp * mc_u + dst_row[o] as u32 * inv + 127) / 255).min(255)) as u8;
+                            dst_row[o + 1] = (((gp * mc_u + dst_row[o + 1] as u32 * inv + 127) / 255).min(255)) as u8;
+                            dst_row[o + 2] = (((bp * mc_u + dst_row[o + 2] as u32 * inv + 127) / 255).min(255)) as u8;
+                        }
+                    }
+                }
+                return;
+            }
+
             for py in ry0..ry1 {
                 let srow = py * w_surf;
                 let mrow = (py - mask.y0) * mw;
+                if is_axis_aligned {
+                    let (_, v) = inv_pat.transform(x0_mid, py as f64 + 0.5);
+                    let v_rel = fast_mod(v - bb[1], ystep, inv_ystep);
+                    if v_rel >= bb_h {
+                        continue;
+                    }
+                    let fy = (bb_h - v_rel) * inv_bb_h;
+                    let (iy0, iy1, ty) = if !use_bilinear {
+                        let iy = (fy.floor() as usize).min(th - 1);
+                        (iy, iy, 0.0f32)
+                    } else {
+                        let sv = fy - 0.5;
+                        let iy0 = (sv.floor() as isize).clamp(0, th as isize - 1) as usize;
+                        let iy1 = (iy0 + 1).min(th - 1);
+                        let ty = (sv - iy0 as f64).clamp(0.0, 1.0) as f32;
+                        (iy0, iy1, ty)
+                    };
+                    let r0_off = iy0 * tw;
+                    let r1_off = iy1 * tw;
+                    let one_m_ty = 1.0 - ty;
+                    for dx in 0..mw {
+                        let mc = mask.cov[mrow + dx];
+                        if mc <= 0.0 {
+                            continue;
+                        }
+                        let (ix0_i, ix1_u, tx) = x_lut_ref[dx];
+                        if ix0_i < 0 {
+                            continue;
+                        }
+                        let px = mask.x0 + dx;
+                        let clip_a = match clip_opt {
+                            Some(cl) => cl.alpha_at(px, py),
+                            None => 1.0,
+                        };
+                        if clip_a <= 0.0 {
+                            continue;
+                        }
+                        let (rgb, ta) = if !use_bilinear {
+                            let p = tile_px[r0_off + ix0_i as usize];
+                            if p[3] <= 1e-6 { continue; }
+                            ([p[0], p[1], p[2]], p[3])
+                        } else {
+                            let ix0 = ix0_i as usize;
+                            let ix1 = ix1_u as usize;
+                            let p00 = tile_pm_ref[r0_off + ix0];
+                            let p10 = tile_pm_ref[r0_off + ix1];
+                            let p01 = tile_pm_ref[r1_off + ix0];
+                            let p11 = tile_pm_ref[r1_off + ix1];
+                            let w00 = (1.0 - tx) * one_m_ty;
+                            let w10 = tx * one_m_ty;
+                            let w01 = (1.0 - tx) * ty;
+                            let w11 = tx * ty;
+                            let a = w00 * p00[3] + w10 * p10[3] + w01 * p01[3] + w11 * p11[3];
+                            if a <= 1e-6 { continue; }
+                            let inv_a = 1.0 / a;
+                            let r = (w00 * p00[0] + w10 * p10[0] + w01 * p01[0] + w11 * p11[0]) * inv_a;
+                            let g = (w00 * p00[1] + w10 * p10[1] + w01 * p01[1] + w11 * p11[1]) * inv_a;
+                            let b = (w00 * p00[2] + w10 * p10[2] + w01 * p01[2] + w11 * p11[2]) * inv_a;
+                            ([r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)], a.clamp(0.0, 1.0))
+                        };
+                        let sm_a = match sm_opt {
+                            Some(sm) => sm.sample(px, py),
+                            None => 1.0,
+                        };
+                        let a_s = (mc * clip_a * ta * opacity * sm_a).clamp(0.0, 1.0);
+                        if a_s <= 1e-6 {
+                            continue;
+                        }
+                        let idx = srow + px;
+                        if is_rgb8 {
+                            unsafe {
+                                let p = (surf_ptr as *mut u8).add(idx * 3);
+                                let sl = std::slice::from_raw_parts_mut(p, 3);
+                                crate::render::blend::blend_rgb8_pixel(sl, rgb[0], rgb[1], rgb[2], a_s);
+                            }
+                        } else {
+                            unsafe {
+                                let d = &mut *(surf_ptr as *mut [f32; 4]).add(idx);
+                                if mode == BlendMode::Normal {
+                                    crate::render::blend::blend_f32_pixel(d, rgb, a_s, premul);
+                                } else {
+                                    let a_b = d[3];
+                                    let a_r = a_b + a_s - a_b * a_s;
+                                    if a_r > 1e-7 {
+                                        let bl = crate::render::blend::blend_rgb(mode, [d[0], d[1], d[2]], rgb);
+                                        let inv_ar = 1.0 / a_r;
+                                        let k_b = (1.0 - a_s) * a_b;
+                                        let k_s = (1.0 - a_b) * a_s;
+                                        let k_both = a_b * a_s;
+                                        d[0] = (k_b * d[0] + k_s * rgb[0] + k_both * bl[0]) * inv_ar;
+                                        d[1] = (k_b * d[1] + k_s * rgb[1] + k_both * bl[1]) * inv_ar;
+                                        d[2] = (k_b * d[2] + k_s * rgb[2] + k_both * bl[2]) * inv_ar;
+                                        d[3] = a_r;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 for px in mask.x0..mask.x1 {
                     let mc = mask.cov[mrow + (px - mask.x0)];
                     if mc <= 0.0 {

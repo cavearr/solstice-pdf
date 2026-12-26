@@ -22,6 +22,29 @@ use crate::render::state::Matrix;
 /// Unified PDF Font representation covering all 6 PDF font types:
 /// TrueType, CFF/Type1C, Type1, Type0/CIDFont (H & V + embedded CMap), Type3, and Standard 14.
 
+/// Zero-copy font byte backing: heap-owned slice for embedded PDF streams,
+/// or POSIX `mmap` (`FileBacking`) for large system CJK/Standard-14 `.ttc`/`.ttf` collections.
+#[derive(Clone)]
+pub enum FontBytes {
+    Owned(Arc<[u8]>),
+    Mapped(Arc<crate::mmap::FileBacking>),
+}
+
+impl FontBytes {
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            FontBytes::Owned(b) => b,
+            FontBytes::Mapped(m) => m.as_slice(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
 #[derive(Clone)]
 pub enum FontProgram {
     TrueType(Arc<TrueTypeFont>),
@@ -65,8 +88,10 @@ pub struct PdfFont {
     pub cid_to_gid: Option<Vec<u16>>,
     /// Encoding map for simple fonts: byte code -> glyph name.
     pub code_to_name: [Option<String>; 256],
-    /// True when the PDF font dictionary explicitly specified `/Encoding`.
+    /// True when the PDF font dictionary explicitly specified a named `/Encoding` or `/BaseEncoding`.
     pub has_pdf_encoding: bool,
+    /// Per-code bitmask of codes explicitly overridden by `/Encoding /Differences`.
+    pub diff_codes: [bool; 256],
     /// PDF /Widths (simple font): `first_char`, `widths` in 1/1000 em.
     pub first_char: usize,
     pub widths: Vec<f64>,
@@ -126,8 +151,10 @@ impl PdfFont {
         } else {
             default_winansi_encoding()
         };
+        let mut has_base_encoding = false;
+        let mut diff_codes = [false; 256];
         if let Some(enc_raw) = fd.dict_get(b"Encoding") {
-            apply_pdf_encoding(doc, enc_raw, &mut code_to_name);
+            has_base_encoding = apply_pdf_encoding(doc, enc_raw, &mut code_to_name, &mut diff_codes);
         }
 
         let first_char = fd
@@ -169,12 +196,15 @@ impl PdfFont {
             }
         }
 
-        // If Type1 embedded font has internal /Encoding and PDF didn't override it, merge
+        // ISO 32000-1 §9.6.6.1: if Type1 embedded font has internal /Encoding and PDF didn't specify
+        // an explicit BaseEncoding, use the font's built-in encoding for codes not overridden by /Differences.
         if let FontProgram::Type1(ref t1) = program {
-            if fd.dict_get(b"Encoding").is_none() {
+            if !has_base_encoding {
                 for i in 0..256 {
-                    if let Some(ref n) = t1.encoding[i] {
-                        code_to_name[i] = Some(n.clone());
+                    if !diff_codes[i] {
+                        if let Some(ref n) = t1.encoding[i] {
+                            code_to_name[i] = Some(n.clone());
+                        }
                     }
                 }
             }
@@ -198,7 +228,8 @@ impl PdfFont {
             is_unicode_cjk_cmap: false,
             cid_to_gid: None,
             code_to_name,
-            has_pdf_encoding: fd.dict_get(b"Encoding").is_some(),
+            has_pdf_encoding: has_base_encoding,
+            diff_codes,
             first_char,
             widths,
             has_explicit_missing_w,
@@ -355,6 +386,7 @@ impl PdfFont {
             cid_to_gid,
             code_to_name: std::array::from_fn(|_| None),
             has_pdf_encoding: false,
+            diff_codes: [false; 256],
             first_char: 0,
             widths: Vec::new(),
             has_explicit_missing_w: false,
@@ -371,8 +403,10 @@ impl PdfFont {
 
     fn parse_type3(doc: &Document, fd: &PdfObj) -> Result<Self> {
         let mut code_to_name = default_winansi_encoding();
+        let mut t3_diff_codes = [false; 256];
+        let mut t3_has_base = false;
         if let Some(enc_raw) = fd.dict_get(b"Encoding") {
-            apply_pdf_encoding(doc, enc_raw, &mut code_to_name);
+            t3_has_base = apply_pdf_encoding(doc, enc_raw, &mut code_to_name, &mut t3_diff_codes);
         }
         let font_matrix = fd
             .dict_get(b"FontMatrix")
@@ -436,7 +470,8 @@ impl PdfFont {
             is_unicode_cjk_cmap: false,
             cid_to_gid: None,
             code_to_name,
-            has_pdf_encoding: fd.dict_get(b"Encoding").is_some(),
+            has_pdf_encoding: t3_has_base,
+            diff_codes: t3_diff_codes,
             first_char,
             widths,
             has_explicit_missing_w: false,
@@ -578,7 +613,8 @@ impl PdfFont {
                     (path, adv)
                 }
                 FontProgram::Cff(cff) => {
-                    let gid = if !self.has_pdf_encoding {
+                    let use_builtin = !self.has_pdf_encoding && !self.diff_codes[code as usize];
+                    let gid = if use_builtin {
                         cff.encoding
                             .as_ref()
                             .and_then(|enc| enc[code as usize])
@@ -823,7 +859,8 @@ impl PdfFont {
                     });
                 }
                 FontProgram::Cff(cff) => {
-                    let gid = if !self.has_pdf_encoding {
+                    let use_builtin = !self.has_pdf_encoding && !self.diff_codes[code as usize];
+                    let gid = if use_builtin {
                         cff.encoding
                             .as_ref()
                             .and_then(|enc| enc[code as usize])
@@ -1080,10 +1117,11 @@ fn load_cjk_or_standard_fallback(
             };
             let mut found: Option<(Arc<TrueTypeFont>, Arc<CffFont>)> = None;
             for &p in paths {
-                if let Ok(bytes) = std::fs::read(p) {
-                    if let Ok(tt) = TrueTypeFont::parse(&bytes) {
+                if let Ok(backing) = crate::mmap::FileBacking::open(std::path::Path::new(p)) {
+                    let fb = FontBytes::Mapped(Arc::new(backing));
+                    if let Ok(tt) = TrueTypeFont::parse_bytes(fb.clone()) {
                         if let Some((off, len)) = tt.cff_range {
-                            if let Ok(cff) = CffFont::parse(&bytes[off..off + len]) {
+                            if let Ok(cff) = CffFont::parse_slice(fb, off, len) {
                                 found = Some((Arc::new(tt), Arc::new(cff)));
                                 break;
                             }
@@ -1176,10 +1214,11 @@ fn load_cjk_or_standard_fallback(
         };
         let mut found: Option<FontProgram> = None;
         for &p in paths {
-            if let Ok(bytes) = std::fs::read(p) {
-                if let Ok(tt) = TrueTypeFont::parse(&bytes) {
+            if let Ok(backing) = crate::mmap::FileBacking::open(std::path::Path::new(p)) {
+                let fb = FontBytes::Mapped(Arc::new(backing));
+                if let Ok(tt) = TrueTypeFont::parse_bytes(fb.clone()) {
                     if let Some((off, len)) = tt.cff_range {
-                        if let Ok(cff) = CffFont::parse(&bytes[off..off + len]) {
+                        if let Ok(cff) = CffFont::parse_slice(fb, off, len) {
                             found = Some(FontProgram::OpenTypeCff(Arc::new(tt), Arc::new(cff)));
                             break;
                         }
@@ -1392,8 +1431,9 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
 
     let mut loaded = None;
     for p in paths {
-        if let Ok(bytes) = std::fs::read(p) {
-            if let Ok(tt) = TrueTypeFont::parse_ttc_matching(&bytes, bold, italic) {
+        if let Ok(backing) = crate::mmap::FileBacking::open(std::path::Path::new(p)) {
+            let fb = FontBytes::Mapped(Arc::new(backing));
+            if let Ok(tt) = TrueTypeFont::parse_ttc_matching_bytes(fb, bold, italic) {
                 loaded = Some(Arc::new(tt));
                 break;
             }
@@ -1406,9 +1446,15 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
     loaded
 }
 
-fn apply_pdf_encoding(doc: &Document, enc_raw: &PdfObj, map: &mut [Option<String>; 256]) {
+/// Returns `true` if `/Encoding` was a predefined name or dictionary with explicit `/BaseEncoding`.
+fn apply_pdf_encoding(
+    doc: &Document,
+    enc_raw: &PdfObj,
+    map: &mut [Option<String>; 256],
+    diff_codes: &mut [bool; 256],
+) -> bool {
     let Ok(enc) = doc.resolve(enc_raw) else {
-        return;
+        return false;
     };
     if let Some(name) = enc.as_name() {
         if name == b"MacRomanEncoding" {
@@ -1416,13 +1462,15 @@ fn apply_pdf_encoding(doc: &Document, enc_raw: &PdfObj, map: &mut [Option<String
         } else if name == b"WinAnsiEncoding" {
             *map = default_winansi_encoding();
         }
-        return;
+        return true;
     }
+    let mut has_base = false;
     if let Some(base_name) = enc
         .dict_get(b"BaseEncoding")
         .and_then(|o| doc.resolve(o).ok())
         .and_then(|o| o.as_name().map(|s| s.to_vec()))
     {
+        has_base = true;
         if base_name == b"MacRomanEncoding" {
             *map = default_macroman_encoding();
         } else if base_name == b"WinAnsiEncoding" {
@@ -1442,11 +1490,13 @@ fn apply_pdf_encoding(doc: &Document, enc_raw: &PdfObj, map: &mut [Option<String
             } else if let Some(gn) = item.as_name() {
                 if code < 256 {
                     map[code] = Some(String::from_utf8_lossy(gn).into_owned());
+                    diff_codes[code] = true;
                     code += 1;
                 }
             }
         }
     }
+    has_base
 }
 
 fn parse_cid_widths(doc: &Document, obj: &PdfObj, out: &mut HashMap<u32, f64>) {

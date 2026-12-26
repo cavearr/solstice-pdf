@@ -2997,7 +2997,7 @@ impl<'a> Interpreter<'a> {
             }
             // Color spaces & colors (ISO 32000-1 §8.6.3 Table 74 initial color values)
             b"CS" if !args.is_empty() => {
-                if let Ok(cs) = ColorSpace::from_obj(self.doc, &args[0], Some(resources)) {
+                if let Ok(cs) = self.resolve_colorspace_cached(&args[0], resources) {
                     let init = cs.initial_color();
                     self.state.stroke_cs = cs;
                     self.state.stroke_color = init;
@@ -3006,7 +3006,7 @@ impl<'a> Interpreter<'a> {
                 return;
             }
             b"cs" if !args.is_empty() => {
-                if let Ok(cs) = ColorSpace::from_obj(self.doc, &args[0], Some(resources)) {
+                if let Ok(cs) = self.resolve_colorspace_cached(&args[0], resources) {
                     let init = cs.initial_color();
                     self.state.fill_cs = cs;
                     self.state.fill_color = init;
@@ -3779,24 +3779,30 @@ impl<'a> Interpreter<'a> {
                         && gmat.0[1].abs() < 1e-6
                         && gmat.0[2].abs() < 1e-6
                     {
-                        // Adaptive subpixel-quantized analytical glyph alpha mask cache up to 180 px
-                        // (eliminates 5,000+ per-page glyph rasterizations on 4000px `ampliar`!).
-                        let (sub_steps, sub_inv, flat_tol) = if scale_px < 14.0 {
-                            (8.0f64, 0.125f64, 0.05)
-                        } else if scale_px < 40.0 {
-                            (4.0f64, 0.25f64, 0.07)
+                        // Adaptive subpixel-quantized analytical glyph alpha mask cache up to 180 px:
+                        // - `< 14 px`: 4×4 subpixel grid (crisp small text, exact Fidelidad)
+                        // - `14..32 px`: 4×2 subpixel grid (2× fewer misses than 4×4, exact Fidelidad)
+                        // - `>= 32 px` (`@4000` zoom): 2×1 subpixel grid (2× fewer misses than 2×2!)
+                        let (sx_steps, sy_steps, flat_tol) = if scale_px < 14.0 {
+                            (4.0f64, 4.0f64, 0.06)
+                        } else if scale_px < 32.0 {
+                            (4.0f64, 2.0f64, 0.08)
                         } else {
-                            (2.0f64, 0.5f64, 0.10)
+                            (2.0f64, 1.0f64, 0.14)
                         };
                         let sx_q = (gmat.0[0] * 10000.0).round() as i32;
                         let sy_q = (gmat.0[3] * 10000.0).round() as i32;
                         let ix = gmat.0[4].floor() as i32;
-                        let iy = gmat.0[5].floor() as i32;
-                        let max_sub = (sub_steps as i32) - 1;
-                        let sub_x = (((gmat.0[4] - ix as f64) * sub_steps).floor() as i32)
-                            .clamp(0, max_sub) as u8;
-                        let sub_y = (((gmat.0[5] - iy as f64) * sub_steps).floor() as i32)
-                            .clamp(0, max_sub) as u8;
+                        let sub_x = (((gmat.0[4] - ix as f64) * sx_steps).floor() as i32)
+                            .clamp(0, sx_steps as i32 - 1) as u8;
+                        let (iy, sub_y) = if sy_steps <= 1.0 {
+                            (gmat.0[5].floor() as i32, 0u8)
+                        } else {
+                            let i = gmat.0[5].floor() as i32;
+                            let s = (((gmat.0[5] - i as f64) * sy_steps).floor() as i32)
+                                .clamp(0, sy_steps as i32 - 1) as u8;
+                            (i, s)
+                        };
                         let mkey = (font_ptr, key_id, sx_q, sy_q, sub_x, sub_y);
 
                         let gmask = if let Some(cached) = interp.cache.glyph_masks.get(&mkey) {
@@ -3804,8 +3810,8 @@ impl<'a> Interpreter<'a> {
                         } else {
                             // Dynamically compute tight raster box from `cg.bbox` (zero wasted 192×192 alloc,
                             // and supports glyphs up to 180 px cleanly at 4000px zoom!).
-                            let off_x = (sub_x as f64 + 0.5) * sub_inv;
-                            let off_y = (sub_y as f64 + 0.5) * sub_inv;
+                            let off_x = (sub_x as f64 + 0.5) / sx_steps;
+                            let off_y = (sub_y as f64 + 0.5) / sy_steps;
                             let x_a = cg.bbox[0] * gmat.0[0] + off_x;
                             let x_b = cg.bbox[2] * gmat.0[0] + off_x;
                             let y_a = cg.bbox[1] * gmat.0[3] + off_y;
@@ -3828,12 +3834,17 @@ impl<'a> Interpreter<'a> {
                             let entry = if let Some(cm) =
                                 rasterize_subpaths(&subs, rw, rh, [0, 0, rw, rh], FillRule::NonZero)
                             {
+                                let cov_u8: Vec<u8> = cm
+                                    .cov
+                                    .iter()
+                                    .map(|&c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+                                    .collect();
                                 Arc::new(CachedGlyphMask {
                                     dx: cm.x0 as i32 + min_gx,
                                     dy: cm.y0 as i32 + min_gy,
                                     w: cm.x1 - cm.x0,
                                     h: cm.y1 - cm.y0,
-                                    cov: cm.cov,
+                                    cov: cov_u8,
                                 })
                             } else {
                                 Arc::new(CachedGlyphMask {
@@ -3844,7 +3855,7 @@ impl<'a> Interpreter<'a> {
                                     cov: Vec::new(),
                                 })
                             };
-                            if interp.cache.glyph_masks.len() < 12288 {
+                            if interp.cache.glyph_masks.len() < 16384 {
                                 interp.cache.glyph_masks.insert(mkey, Arc::clone(&entry));
                             }
                             entry
@@ -3872,30 +3883,32 @@ impl<'a> Interpreter<'a> {
                                 let sr_u8 = (rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                                 let sg_u8 = (rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                                 let sb_u8 = (rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                const INV255: f32 = 1.0 / 255.0;
                                 if let Some(ref mut rgb8) = interp.surface.rgb8 {
                                     if clip_ref.is_none() && opacity >= 0.999 {
+                                        let sr32 = sr_u8 as u32;
+                                        let sg32 = sg_u8 as u32;
+                                        let sb32 = sb_u8 as u32;
                                         for dr in 0..vis_h {
                                             let py = dy_lo + dr;
                                             let srow = py * sw + dx_lo;
                                             let mrow = (mr_start + dr) * gmask.w + mc_start;
                                             let cov_row = &gmask.cov[mrow..mrow + vis_w];
-                                            for (dc, &c) in cov_row.iter().enumerate() {
-                                                if c <= 1e-6 {
+                                            for (dc, &c8) in cov_row.iter().enumerate() {
+                                                if c8 == 0 {
                                                     continue;
                                                 }
                                                 let off = (srow + dc) * 3;
-                                                if c >= 0.99999 {
+                                                if c8 == 255 {
                                                     rgb8[off] = sr_u8;
                                                     rgb8[off + 1] = sg_u8;
                                                     rgb8[off + 2] = sb_u8;
                                                 } else {
-                                                    blend_rgb8_pixel(
-                                                        &mut rgb8[off..off + 3],
-                                                        rgb[0],
-                                                        rgb[1],
-                                                        rgb[2],
-                                                        c,
-                                                    );
+                                                    let a = c8 as u32;
+                                                    let inv = 255u32 - a;
+                                                    rgb8[off] = ((sr32 * a + rgb8[off] as u32 * inv + 127) / 255) as u8;
+                                                    rgb8[off + 1] = ((sg32 * a + rgb8[off + 1] as u32 * inv + 127) / 255) as u8;
+                                                    rgb8[off + 2] = ((sb32 * a + rgb8[off + 2] as u32 * inv + 127) / 255) as u8;
                                                 }
                                             }
                                         }
@@ -3905,10 +3918,11 @@ impl<'a> Interpreter<'a> {
                                             let srow = py * sw;
                                             let mrow = (mr_start + dr) * gmask.w + mc_start;
                                             for dc in 0..vis_w {
-                                                let mut c = gmask.cov[mrow + dc];
-                                                if c <= 1e-6 {
+                                                let c8 = gmask.cov[mrow + dc];
+                                                if c8 == 0 {
                                                     continue;
                                                 }
+                                                let mut c = c8 as f32 * INV255;
                                                 let px = dx_lo + dc;
                                                 if let Some(cl) = clip_ref {
                                                     c *= cl.alpha_at(px, py);
@@ -3944,10 +3958,11 @@ impl<'a> Interpreter<'a> {
                                         let srow = py * sw;
                                         let mrow = (mr_start + dr) * gmask.w + mc_start;
                                         for dc in 0..vis_w {
-                                            let mut c = gmask.cov[mrow + dc];
-                                            if c <= 1e-6 {
+                                            let c8 = gmask.cov[mrow + dc];
+                                            if c8 == 0 {
                                                 continue;
                                             }
+                                            let mut c = c8 as f32 * INV255;
                                             let px = dx_lo + dc;
                                             if let Some(cl) = clip_ref {
                                                 c *= cl.alpha_at(px, py);
@@ -4089,7 +4104,8 @@ impl<'a> Interpreter<'a> {
         let glyphs = font.decode_glyphs(bytes);
         let mut combined_dev_path = Path::new();
 
-        for g in glyphs {
+        for (gi, g) in glyphs.into_iter().enumerate() {
+            let is_space = bytes.get(gi) == Some(&0x20);
             let trm = self
                 .state
                 .ctm
@@ -4148,10 +4164,11 @@ impl<'a> Interpreter<'a> {
                 }
             }
 
+            let w_add = if is_space { ws } else { 0.0 };
             let (tx, ty) = if vertical {
-                (0.0, (g.advance.1 / 1000.0) * fs + cs)
+                (0.0, (g.advance.1 / 1000.0) * fs + cs + w_add)
             } else {
-                (((g.advance.0 / 1000.0) * fs + cs) * hs, 0.0)
+                (((g.advance.0 / 1000.0) * fs + cs + w_add) * hs, 0.0)
             };
             self.state.text.text_matrix = self
                 .state
@@ -4272,7 +4289,7 @@ impl<'a> Interpreter<'a> {
             || self.surface.knockout;
 
         if !needs_knockout {
-            self.paint_fill(rule, resources);
+            self.paint_fill_inner(rule, resources, false);
             self.paint_stroke(resources);
             return;
         }
@@ -4283,7 +4300,7 @@ impl<'a> Interpreter<'a> {
         let child_surf = Surface::new_group(&self.surface, false, true);
         let parent_surf = std::mem::replace(&mut self.surface, child_surf);
 
-        self.paint_fill(rule, resources);
+        self.paint_fill_inner(rule, resources, false);
         self.paint_stroke(resources);
 
         let finished_child = std::mem::replace(&mut self.surface, parent_surf);
@@ -4296,7 +4313,48 @@ impl<'a> Interpreter<'a> {
         self.state.soft_mask = saved_smask;
     }
 
+    fn resolve_colorspace_cached(&mut self, obj: &PdfObj, resources: &PdfObj) -> Result<ColorSpace> {
+        let mut cache_key: Option<u32> = None;
+        if let Some((n, _)) = obj.as_ref() {
+            cache_key = Some(n);
+        } else if let Some(name) = obj.as_name() {
+            if !matches!(name, b"DeviceGray" | b"G" | b"DeviceRGB" | b"RGB" | b"DeviceCMYK" | b"CMYK" | b"Pattern") {
+                if let Some(cs_dict_raw) = resources.dict_get(b"ColorSpace") {
+                    if let Ok(cs_dict) = self.doc.resolve(cs_dict_raw) {
+                        if let Some(entry) = cs_dict.dict_get(name) {
+                            if let Some((n, _)) = entry.as_ref() {
+                                cache_key = Some(n);
+                            } else if let Some(arr) = entry.as_array() {
+                                if arr.len() >= 2 && arr[0].as_name() == Some(b"ICCBased") {
+                                    if let Some((n, _)) = arr[1].as_ref() {
+                                        cache_key = Some(n | 0x8000_0000);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(k) = cache_key {
+            if let Some(hit) = self.cache.color_spaces.get(&k) {
+                return Ok(hit.clone());
+            }
+        }
+        let cs = ColorSpace::from_obj(self.doc, obj, Some(resources))?;
+        if let Some(k) = cache_key {
+            if self.cache.color_spaces.len() < 1024 {
+                self.cache.color_spaces.insert(k, cs.clone());
+            }
+        }
+        Ok(cs)
+    }
+
     fn paint_fill(&mut self, rule: FillRule, resources: &PdfObj) {
+        self.paint_fill_inner(rule, resources, true);
+    }
+
+    fn paint_fill_inner(&mut self, rule: FillRule, resources: &PdfObj, allow_batch: bool) {
         if self.path.is_empty() {
             return;
         }
@@ -4329,7 +4387,8 @@ impl<'a> Interpreter<'a> {
 
         // Defer complex filled paths on RGB8 canvases (`>= 250k px`, covering both `@1000` scroll
         // and `@4000` zoom!) into a 10-core parallel batch (`pergamino` 1008px & 4032px!).
-        if fast_solid
+        if allow_batch
+            && fast_solid
             && self.state.clip.is_none()
             && self.surface.rgb8.is_some()
             && self.surface.width * self.surface.height >= 250_000
@@ -5951,7 +6010,7 @@ impl<'a> Interpreter<'a> {
                 .and_then(|o| o.as_i64())
                 .map(|v| v.clamp(1, 16) as usize);
             let screen_span = screen_w.max(screen_h);
-            let hint = ((screen_span * 1.15).ceil() as usize)
+            let hint = ((screen_span * 0.80).ceil() as usize)
                 .clamp(128, self.surface.width.max(self.surface.height).max(1024));
             let Ok(jpx_img) = crate::filter::jpx::decode_jpx_image(
                 &payload,
@@ -6078,42 +6137,86 @@ impl<'a> Interpreter<'a> {
             self.draw_giant_flate_image(st, w as usize, h as usize, resources);
             return;
         }
-        // Exact 1/2× and 1/4× box-IDCT fast path for large direct `/DCTDecode` JPEGs drawn much
-        // smaller than native resolution (e.g. 4084×2533 photo drawn at 707×438 in `1449238:1`!).
-        let direct_dct = dict_get(&st.dict, b"Filter")
+        // Exact 1/2× and 1/4× box-IDCT fast path for large `/DCTDecode` and `[ /FlateDecode /DCTDecode ]`
+        // JPEGs drawn smaller than native resolution (e.g. 4084×2533 -> 707×438 in `1449238|1`,
+        // `[Flate DCT] 4093×1390` in `3949713|19`!).
+        let dct_mode: u8 = dict_get(&st.dict, b"Filter")
             .and_then(|o| self.doc.resolve(o).ok())
             .map(|o| match o {
-                PdfObj::Name(n) => n == b"DCTDecode" || n == b"DCT",
+                PdfObj::Name(n) if n == b"DCTDecode" || n == b"DCT" => 1,
                 PdfObj::Array(a) if a.len() == 1 => {
-                    matches!(a[0].as_name(), Some(b"DCTDecode" | b"DCT"))
+                    if matches!(a[0].as_name(), Some(b"DCTDecode" | b"DCT")) { 1 } else { 0 }
                 }
-                _ => false,
+                PdfObj::Array(a) if a.len() == 2 => {
+                    if matches!(a[0].as_name(), Some(b"FlateDecode" | b"Fl"))
+                        && matches!(a[1].as_name(), Some(b"DCTDecode" | b"DCT"))
+                    {
+                        2
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
             })
-            .unwrap_or(false);
-        if direct_dct
+            .unwrap_or(0);
+        let parms_ok_for_scaled_dct = match dict_get(&st.dict, b"DecodeParms")
+            .and_then(|o| self.doc.resolve(o).ok())
+        {
+            None | Some(PdfObj::Null) => true,
+            Some(PdfObj::Dict(_)) if dct_mode == 1 => {
+                // Allow DCT DecodeParms that only carry harmless metadata like /Quality (no ColorTransform)
+                dict_get(&st.dict, b"DecodeParms")
+                    .and_then(|o| self.doc.resolve(o).ok())
+                    .and_then(|d| d.dict_get(b"ColorTransform").cloned())
+                    .is_none()
+            }
+            Some(PdfObj::Array(a)) => {
+                let mut ok = true;
+                for item in &a {
+                    if let Ok(d) = self.doc.resolve(item) {
+                        if d.dict_get(b"Predictor").and_then(|p| p.as_i64()).unwrap_or(1) > 1
+                            || d.dict_get(b"ColorTransform").is_some()
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                ok
+            }
+            _ => false,
+        };
+        if dct_mode != 0
             && !is_img_mask
             && pixels <= MAX_IMAGE_PIXELS
-            && pixels >= 250_000
+            && pixels >= 200_000
             && w >= 256
             && h >= 256
-            && dict_get(&st.dict, b"DecodeParms").is_none()
+            && parms_ok_for_scaled_dct
         {
             let ratio_x = w as f64 / screen_w.max(1.0);
             let ratio_y = h as f64 / screen_h.max(1.0);
-            let scale_shift = if ratio_x >= 6.0 && ratio_y >= 6.0 {
+            let scale_shift = if ratio_x >= 3.5 && ratio_y >= 3.5 {
                 2
-            } else if ratio_x >= 3.0 && ratio_y >= 3.0 {
+            } else if ratio_x >= 2.1 && ratio_y >= 2.1 {
                 1
             } else {
                 0
             };
             if scale_shift > 0 {
-                let payload = self.doc.stream_decrypted_bytes(st);
-                if let Ok((dw, dh, _nf, data)) =
-                    crate::filter::jpeg::decode_jpeg_scaled(&payload, scale_shift, 256 * 1024 * 1024)
-                {
-                    self.blit_image(&st.dict, &data, dw, dh, resources);
-                    return;
+                let raw_payload = self.doc.stream_decrypted_bytes(st);
+                let jpeg_bytes_opt = if dct_mode == 1 {
+                    Some(raw_payload)
+                } else {
+                    crate::filter::flate::inflate_zlib(&raw_payload, 64 * 1024 * 1024).ok()
+                };
+                if let Some(payload) = jpeg_bytes_opt {
+                    if let Ok((dw, dh, _nf, data)) =
+                        crate::filter::jpeg::decode_jpeg_scaled(&payload, scale_shift, 256 * 1024 * 1024)
+                    {
+                        self.blit_image(&st.dict, &data, dw, dh, resources);
+                        return;
+                    }
                 }
             }
         }
@@ -7981,9 +8084,177 @@ impl<'a> Interpreter<'a> {
                 .as_mut()
                 .map_or(0, |v| v.as_mut_ptr() as usize);
 
+            // Precompute 1D horizontal source-span LUT ONCE for axis-aligned box-filter (`use_box_filter`)
+            // and 1D `ix_lut` ONCE for axis-aligned direct upscale (`!use_box_filter`) — eliminates
+            // millions of redundant `inv.transform` calls and `u8 -> f32 -> u8` round-trips at `@4000`!
+            let box_x_lut: Vec<(usize, usize, usize, f32)> = if use_box_filter {
+                let mut v = Vec::with_capacity(dst_w);
+                let py_mid = y0 as f64 + 0.5;
+                for px in x0..x1 {
+                    let (u0_raw, _) = inv.transform(px as f64, py_mid);
+                    let (u1_raw, _) = inv.transform((px + 1) as f64, py_mid);
+                    let u_span = (u1_raw - u0_raw).abs();
+                    let u_lo = u0_raw.min(u1_raw).clamp(0.0, 1.0);
+                    let u_hi = u0_raw.max(u1_raw).clamp(0.0, 1.0);
+                    if u_hi <= u_lo || u_span <= 1e-12 {
+                        v.push((0, 0, 1, 0.0));
+                    } else {
+                        let frac_x = ((u_hi - u_lo) / u_span).clamp(0.0, 1.0) as f32;
+                        let ix0 = ((u_lo * eff_w as f64).floor() as usize).min(eff_w - 1);
+                        let ix1 = ((u_hi * eff_w as f64).ceil() as usize).clamp(ix0 + 1, eff_w);
+                        let step_x = ((ix1 - ix0) / 8).max(1);
+                        v.push((ix0, ix1, step_x, frac_x));
+                    }
+                }
+                v
+            } else {
+                Vec::new()
+            };
+
+            let direct_rgb8_fast = !use_box_filter
+                && is_rgb8_surf
+                && is_axis_aligned
+                && !is_mask
+                && ck_opt.is_none()
+                && em_opt.is_none()
+                && ism_opt.is_none()
+                && sm_opt.is_none()
+                && img_matte.is_none()
+                && fill_alpha >= 0.9999
+                && ((fast_rgb8_src && data.len() >= ih * row_bytes)
+                    || (lut_ref.is_some() && bpc == 8 && data.len() >= ih * row_bytes));
+
+            let ix_lut: Vec<i32> = if direct_rgb8_fast {
+                let mut v = Vec::with_capacity(dst_w);
+                let py_mid = y0 as f64 + 0.5;
+                for px in x0..x1 {
+                    let (u, _) = inv.transform(px as f64 + 0.5, py_mid);
+                    if u < 0.0 || u > 1.0 {
+                        v.push(-1);
+                    } else {
+                        let ix = ((u * iw as f64).floor() as usize).min(iw - 1);
+                        v.push(ix as i32);
+                    }
+                }
+                v
+            } else {
+                Vec::new()
+            };
+
+            let lut_u8: Option<[[u8; 3]; 256]> = if direct_rgb8_fast {
+                lut_ref.map(|lut| {
+                    let mut tbl = [[0u8; 3]; 256];
+                    for i in 0..256 {
+                        tbl[i] = [
+                            (lut[i][0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            (lut[i][1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            (lut[i][2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                        ];
+                    }
+                    tbl
+                })
+            } else {
+                None
+            };
+
+            let box_x_ref = &box_x_lut;
+            let ix_lut_ref = &ix_lut;
+            let lut_u8_ref = lut_u8.as_ref();
+
             crate::pool::parallel_for(n_bands, |tid| {
                 let ry0 = y0 + tid * rows_per;
                 let ry1 = (ry0 + rows_per).min(y1);
+
+                // Ultra-fast zero-float direct 3-byte RGB8 / 1ch-LUT copy for axis-aligned opaque images!
+                // Eliminates `inv.transform` + `u8 -> f32 -> clamp -> u8` on 12M pixels at `@4000`!
+                if direct_rgb8_fast {
+                    let x0_f = x0 as f64 + 0.5;
+                    for py in ry0..ry1 {
+                        let (_, v) = inv.transform(x0_f, py as f64 + 0.5);
+                        if v < 0.0 || v > 1.0 {
+                            continue;
+                        }
+                        let iy = (((1.0 - v) * ih as f64).floor() as usize).min(ih - 1);
+                        let src_row = &data[iy * row_bytes..iy * row_bytes + row_bytes];
+                        let dst_row = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (surf_ptr as *mut u8).add((py * w_surf + x0) * 3),
+                                dst_w * 3,
+                            )
+                        };
+                        if let Some(tbl) = lut_u8_ref {
+                            if let Some(cl) = clip_opt {
+                                for dx in 0..dst_w {
+                                    let ix = ix_lut_ref[dx];
+                                    if ix < 0 { continue; }
+                                    let ca = cl.alpha_at(x0 + dx, py);
+                                    if ca <= 0.0 { continue; }
+                                    let c = tbl[src_row[ix as usize] as usize];
+                                    let o = dx * 3;
+                                    if ca >= 0.9999 {
+                                        dst_row[o] = c[0];
+                                        dst_row[o + 1] = c[1];
+                                        dst_row[o + 2] = c[2];
+                                    } else {
+                                        const INV255: f32 = 1.0 / 255.0;
+                                        blend_rgb8_pixel(
+                                            &mut dst_row[o..o + 3],
+                                            c[0] as f32 * INV255,
+                                            c[1] as f32 * INV255,
+                                            c[2] as f32 * INV255,
+                                            ca,
+                                        );
+                                    }
+                                }
+                            } else {
+                                for dx in 0..dst_w {
+                                    let ix = ix_lut_ref[dx];
+                                    if ix < 0 { continue; }
+                                    let c = tbl[src_row[ix as usize] as usize];
+                                    let o = dx * 3;
+                                    dst_row[o] = c[0];
+                                    dst_row[o + 1] = c[1];
+                                    dst_row[o + 2] = c[2];
+                                }
+                            }
+                        } else if let Some(cl) = clip_opt {
+                            for dx in 0..dst_w {
+                                let ix = ix_lut_ref[dx];
+                                if ix < 0 { continue; }
+                                let ca = cl.alpha_at(x0 + dx, py);
+                                if ca <= 0.0 { continue; }
+                                let so = (ix as usize) * 3;
+                                let o = dx * 3;
+                                if ca >= 0.9999 {
+                                    dst_row[o] = src_row[so];
+                                    dst_row[o + 1] = src_row[so + 1];
+                                    dst_row[o + 2] = src_row[so + 2];
+                                } else {
+                                    const INV255: f32 = 1.0 / 255.0;
+                                    blend_rgb8_pixel(
+                                        &mut dst_row[o..o + 3],
+                                        src_row[so] as f32 * INV255,
+                                        src_row[so + 1] as f32 * INV255,
+                                        src_row[so + 2] as f32 * INV255,
+                                        ca,
+                                    );
+                                }
+                            }
+                        } else {
+                            for dx in 0..dst_w {
+                                let ix = ix_lut_ref[dx];
+                                if ix < 0 { continue; }
+                                let so = (ix as usize) * 3;
+                                let o = dx * 3;
+                                dst_row[o] = src_row[so];
+                                dst_row[o + 1] = src_row[so + 1];
+                                dst_row[o + 2] = src_row[so + 2];
+                            }
+                        }
+                    }
+                    return;
+                }
+
                 let mut l_raw = [0u32; 8];
                 let mut l_vals = [0.0f64; 8];
                 let write_px = |idx: usize, rgb: [f32; 3], cov_a: f32, alpha_in: f32| {
@@ -8036,6 +8307,14 @@ impl<'a> Interpreter<'a> {
                 };
 
                 if use_box_filter {
+                    let fast_box_rgb8 = fast_rgb8_src
+                        && ck_opt.is_none()
+                        && em_opt.is_none()
+                        && ism_opt.is_none()
+                        && img_matte.is_none()
+                        && eff_w == iw
+                        && eff_h == ih
+                        && data.len() >= ih * row_bytes;
                     for py in ry0..ry1 {
                         let srow = py * w_surf;
                         let (_, v0_raw) = inv.transform(x0 as f64 + 0.5, py as f64);
@@ -8049,8 +8328,71 @@ impl<'a> Interpreter<'a> {
                         let frac_y = ((v_hi - v_lo) / v_span).clamp(0.0, 1.0) as f32;
                         let iy0 = (((1.0 - v_hi) * eff_h as f64).floor() as usize).min(eff_h - 1);
                         let iy1 = (((1.0 - v_lo) * eff_h as f64).ceil() as usize).clamp(iy0 + 1, eff_h);
+                        let step_y = ((iy1 - iy0) / 8).max(1);
 
-                        for px in x0..x1 {
+                        // Pure integer `u32` RGB8 box-filter fast path (zero float per source sample!)
+                        if fast_box_rgb8 {
+                            for dx in 0..dst_w {
+                                let px = x0 + dx;
+                                let (ix0, ix1, step_x, frac_x) = box_x_ref[dx];
+                                if ix0 >= ix1 {
+                                    continue;
+                                }
+                                let clip_a = match clip_opt {
+                                    Some(cl) => cl.alpha_at(px, py),
+                                    None => 1.0,
+                                };
+                                if clip_a <= 0.0 {
+                                    continue;
+                                }
+                                let (mut r_u, mut g_u, mut b_u, mut cnt_u) = (0u32, 0u32, 0u32, 0u32);
+                                let mut ey = iy0;
+                                while ey < iy1 {
+                                    let roff = ey * row_bytes;
+                                    let mut ex = ix0;
+                                    while ex < ix1 {
+                                        let off = roff + ex * 3;
+                                        r_u += data[off] as u32;
+                                        g_u += data[off + 1] as u32;
+                                        b_u += data[off + 2] as u32;
+                                        cnt_u += 1;
+                                        ex += step_x;
+                                    }
+                                    ey += step_y;
+                                }
+                                if cnt_u > 0 {
+                                    let half = cnt_u >> 1;
+                                    let r8 = ((r_u + half) / cnt_u) as u8;
+                                    let g8 = ((g_u + half) / cnt_u) as u8;
+                                    let b8 = ((b_u + half) / cnt_u) as u8;
+                                    let cov = (frac_x * frac_y * clip_a).clamp(0.0, 1.0);
+                                    if is_rgb8_surf && sm_opt.is_none() && cov >= 0.9999 && fill_alpha >= 0.9999 {
+                                        unsafe {
+                                            let p = (surf_ptr as *mut u8).add((srow + px) * 3);
+                                            *p = r8;
+                                            *p.add(1) = g8;
+                                            *p.add(2) = b8;
+                                        }
+                                    } else {
+                                        const INV255: f32 = 1.0 / 255.0;
+                                        write_px(
+                                            srow + px,
+                                            [r8 as f32 * INV255, g8 as f32 * INV255, b8 as f32 * INV255],
+                                            cov,
+                                            fill_alpha,
+                                        );
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+
+                        for dx in 0..dst_w {
+                            let px = x0 + dx;
+                            let (ix0, ix1, step_x, frac_x) = box_x_ref[dx];
+                            if ix0 >= ix1 {
+                                continue;
+                            }
                             let clip_a = match clip_opt {
                                 Some(cl) => cl.alpha_at(px, py),
                                 None => 1.0,
@@ -8058,19 +8400,6 @@ impl<'a> Interpreter<'a> {
                             if clip_a <= 0.0 {
                                 continue;
                             }
-                            let (u0_raw, _) = inv.transform(px as f64, py as f64 + 0.5);
-                            let (u1_raw, _) = inv.transform((px + 1) as f64, py as f64 + 0.5);
-                            let u_span = (u1_raw - u0_raw).abs();
-                            let u_lo = u0_raw.min(u1_raw).clamp(0.0, 1.0);
-                            let u_hi = u0_raw.max(u1_raw).clamp(0.0, 1.0);
-                            if u_hi <= u_lo || u_span <= 1e-12 {
-                                continue;
-                            }
-                            let frac_x = ((u_hi - u_lo) / u_span).clamp(0.0, 1.0) as f32;
-                            let ix0 = ((u_lo * eff_w as f64).floor() as usize).min(eff_w - 1);
-                            let ix1 = ((u_hi * eff_w as f64).ceil() as usize).clamp(ix0 + 1, eff_w);
-                            let step_x = ((ix1 - ix0) / 8).max(1);
-                            let step_y = ((iy1 - iy0) / 8).max(1);
 
                             // Ultra-fast DeviceCMYK 8-bit box filter: average C,M,Y,K in integer
                             // first and run the tetralineal SWOP LUT ONCE per output pixel!

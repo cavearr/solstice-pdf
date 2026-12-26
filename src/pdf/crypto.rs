@@ -38,7 +38,8 @@ impl SecurityHandler {
         let v = enc.dict_get(b"V").and_then(|o| o.as_i64()).unwrap_or(0);
         let r = enc.dict_get(b"R").and_then(|o| o.as_i64()).unwrap_or(2);
 
-        // ISO 32000-2 §7.6.4.3.3: AES-256 (/V 5, /R 5 or /R 6)
+        // ISO 32000-2 §7.6.4.3.3 Algorithm 2.A: AES-256 (/V 5, /R 5 or /R 6)
+        // Authenticate empty password against /U (user) first, then /O (owner) if /U doesn't match.
         if v == 5 {
             let u_entry = enc
                 .dict_get(b"U")
@@ -51,14 +52,38 @@ impl SecurityHandler {
             if u_entry.len() < 48 || ue_entry.len() < 32 {
                 return Err(PdfError::Crypto("truncated /U or /UE in /V 5".into()));
             }
-            let key_salt = &u_entry[40..48];
-            let intermediate_key: [u8; 32] = if r == 5 {
-                sha256(key_salt)
-            } else {
-                // R == 6 (Algorithm 2.B) with empty user password
-                hash_r6_algo_2b(b"", key_salt, b"")
+            let hash_v5 = |salt: &[u8], u_data: &[u8]| -> [u8; 32] {
+                if r == 5 {
+                    let mut buf = Vec::with_capacity(salt.len() + u_data.len());
+                    buf.extend_from_slice(salt);
+                    buf.extend_from_slice(u_data);
+                    sha256(&buf)
+                } else {
+                    hash_r6_algo_2b(b"", salt, u_data)
+                }
             };
-            let file_key = aes256_cbc_decrypt_no_pad(&intermediate_key, &[0u8; 16], &ue_entry[..32]);
+            let user_ok = hash_v5(&u_entry[32..40], b"") == u_entry[..32];
+            let file_key = if user_ok {
+                let intermediate_key = hash_v5(&u_entry[40..48], b"");
+                aes256_cbc_decrypt_no_pad(&intermediate_key, &[0u8; 16], &ue_entry[..32])
+            } else if let (Some(o_entry), Some(oe_entry)) = (
+                enc.dict_get(b"O").and_then(|o| o.as_str()),
+                enc.dict_get(b"OE").and_then(|o| o.as_str()),
+            ) {
+                if o_entry.len() >= 48
+                    && oe_entry.len() >= 32
+                    && hash_v5(&o_entry[32..40], &u_entry[..48]) == o_entry[..32]
+                {
+                    let intermediate_key = hash_v5(&o_entry[40..48], &u_entry[..48]);
+                    aes256_cbc_decrypt_no_pad(&intermediate_key, &[0u8; 16], &oe_entry[..32])
+                } else {
+                    let intermediate_key = hash_v5(&u_entry[40..48], b"");
+                    aes256_cbc_decrypt_no_pad(&intermediate_key, &[0u8; 16], &ue_entry[..32])
+                }
+            } else {
+                let intermediate_key = hash_v5(&u_entry[40..48], b"");
+                aes256_cbc_decrypt_no_pad(&intermediate_key, &[0u8; 16], &ue_entry[..32])
+            };
             let resolve_cf_v5 = |cf_name: &[u8]| -> CryptMethod {
                 if cf_name == b"Identity" {
                     return CryptMethod::None;
@@ -869,6 +894,7 @@ fn hash_r6_algo_2b(password: &[u8], salt: &[u8], u_data: &[u8]) -> [u8; 32] {
         };
         round += 1;
         let last = *e.last().unwrap_or(&0) as usize;
+        // ISO 32000-2 §7.6.4.3.4 Algorithm 2.B: stop after round >= 64 when E[last] <= round - 32.
         if round >= 64 && last <= round - 32 {
             break;
         }
