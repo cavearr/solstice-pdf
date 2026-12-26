@@ -554,50 +554,14 @@ impl Surface {
     }
 
     pub fn new_group(parent: &Surface, isolated: bool, knockout: bool) -> Self {
-        let n = parent.width * parent.height;
-        let pixels = if isolated {
-            vec![[0.0, 0.0, 0.0, 0.0]; n]
-        } else {
-            parent.pixels.clone()
-        };
-        let initial_backdrop = if !isolated || knockout {
-            Some(if isolated {
-                vec![[0.0, 0.0, 0.0, 0.0]; n]
-            } else {
-                parent.pixels.clone()
-            })
-        } else {
-            None
-        };
-        let group_shape = if knockout || !isolated {
-            Some(vec![0.0f32; n])
-        } else {
-            None
-        };
-        let group_alpha = if !isolated {
-            Some(vec![0.0f32; n])
-        } else {
-            None
-        };
-        Self {
-            width: parent.width,
-            height: parent.height,
-            pixels,
-            rgb8: None,
-            initial_backdrop,
-            group_shape,
-            group_alpha,
-            isolated,
-            knockout,
-            pending_bg: None,
-            premul: false,
-            dirty_y0: 0,
-            dirty_y1: parent.height,
-        }
+        Self::new_group_cropped(parent, isolated, knockout, 0, 0, parent.width, parent.height)
     }
 
     /// Allocate a tightly cropped transparency group surface covering only `[x0..x0+gw, y0..y0+gh)`!
-    /// Avoids allocating/copying/compositing 190–450 MB full-page surfaces for localized Form groups!
+    /// Uses zero-copy backdrop elision (`initial_backdrop = None` when `!knockout`, reading `b0`
+    /// directly from the frozen parent in `composite_group_cropped`), zero `group_shape`, and
+    /// multi-core parallel backdrop initialization directly from `parent.rgb8` without promoting
+    /// the parent canvas to 192 MB `f32`!
     pub fn new_group_cropped(
         parent: &Surface,
         isolated: bool,
@@ -610,26 +574,111 @@ impl Surface {
         let n = gw * gh;
         let pixels = if isolated {
             vec![[0.0, 0.0, 0.0, 0.0]; n]
+        } else if let Some(bg) = parent.pending_bg {
+            let mut buf = Vec::with_capacity(n);
+            unsafe {
+                buf.set_len(n);
+            }
+            if n >= 65_536 && gh >= 16 && crate::pool::available_threads() >= 2 {
+                let nt = crate::pool::available_threads().min(gh);
+                let rpb = (gh + nt - 1) / nt;
+                let nb = (gh + rpb - 1) / rpb;
+                let dst_ptr = buf.as_mut_ptr() as usize;
+                crate::pool::parallel_for(nb, |tid| {
+                    let dy0 = tid * rpb;
+                    let dy1 = (dy0 + rpb).min(gh);
+                    let sl = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (dst_ptr as *mut [f32; 4]).add(dy0 * gw),
+                            (dy1 - dy0) * gw,
+                        )
+                    };
+                    sl.fill(bg);
+                });
+            } else {
+                buf.fill(bg);
+            }
+            buf
+        } else if let Some(ref src_rgb8) = parent.rgb8 {
+            const INV255: f32 = 1.0 / 255.0;
+            let mut buf = Vec::with_capacity(n);
+            unsafe {
+                buf.set_len(n);
+            }
+            let pw = parent.width;
+            let src_sl = src_rgb8.as_slice();
+            let dst_ptr = buf.as_mut_ptr() as usize;
+            let do_rows = |dy0: usize, dy1: usize| {
+                for dy in dy0..dy1 {
+                    let s_off = ((y0 + dy) * pw + x0) * 3;
+                    let src_row = &src_sl[s_off..s_off + gw * 3];
+                    let dst_row = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (dst_ptr as *mut [f32; 4]).add(dy * gw),
+                            gw,
+                        )
+                    };
+                    for (px, out) in src_row.chunks_exact(3).zip(dst_row.iter_mut()) {
+                        *out = [
+                            px[0] as f32 * INV255,
+                            px[1] as f32 * INV255,
+                            px[2] as f32 * INV255,
+                            1.0,
+                        ];
+                    }
+                }
+            };
+            if n >= 65_536 && gh >= 16 && crate::pool::available_threads() >= 2 {
+                let nt = crate::pool::available_threads().min(gh);
+                let rpb = (gh + nt - 1) / nt;
+                let nb = (gh + rpb - 1) / rpb;
+                crate::pool::parallel_for(nb, |tid| {
+                    let dy0 = tid * rpb;
+                    let dy1 = (dy0 + rpb).min(gh);
+                    do_rows(dy0, dy1);
+                });
+            } else {
+                do_rows(0, gh);
+            }
+            buf
         } else {
             let mut buf = Vec::with_capacity(n);
+            unsafe {
+                buf.set_len(n);
+            }
             let pw = parent.width;
-            for dy in 0..gh {
-                let src_off = (y0 + dy) * pw + x0;
-                buf.extend_from_slice(&parent.pixels[src_off..src_off + gw]);
+            let src_sl = parent.pixels.as_slice();
+            let dst_ptr = buf.as_mut_ptr() as usize;
+            let do_rows = |dy0: usize, dy1: usize| {
+                for dy in dy0..dy1 {
+                    let src_off = (y0 + dy) * pw + x0;
+                    let dst_row = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (dst_ptr as *mut [f32; 4]).add(dy * gw),
+                            gw,
+                        )
+                    };
+                    dst_row.copy_from_slice(&src_sl[src_off..src_off + gw]);
+                }
+            };
+            if n >= 65_536 && gh >= 16 && crate::pool::available_threads() >= 2 {
+                let nt = crate::pool::available_threads().min(gh);
+                let rpb = (gh + nt - 1) / nt;
+                let nb = (gh + rpb - 1) / rpb;
+                crate::pool::parallel_for(nb, |tid| {
+                    let dy0 = tid * rpb;
+                    let dy1 = (dy0 + rpb).min(gh);
+                    do_rows(dy0, dy1);
+                });
+            } else {
+                do_rows(0, gh);
             }
             buf
         };
-        let initial_backdrop = if !isolated || knockout {
-            Some(if isolated {
-                vec![[0.0, 0.0, 0.0, 0.0]; n]
-            } else {
-                pixels.clone()
-            })
-        } else {
-            None
-        };
-        let group_shape = if knockout || !isolated {
-            Some(vec![0.0f32; n])
+        // Only knockout non-isolated groups need a dedicated `initial_backdrop` copy during child
+        // execution; non-knockout groups read `b0` directly from the frozen parent in `composite_group_cropped`!
+        let initial_backdrop = if knockout && !isolated {
+            Some(pixels.clone())
         } else {
             None
         };
@@ -644,7 +693,7 @@ impl Surface {
             pixels,
             rgb8: None,
             initial_backdrop,
-            group_shape,
+            group_shape: None,
             group_alpha,
             isolated,
             knockout,
@@ -821,10 +870,10 @@ impl Surface {
         let q_g = group_opacity.clamp(0.0, 1.0);
 
         // Zero-promotion Direct RGB8 fast-path (parallelized across cores!):
-        // When parent is opaque Direct RGB8 (`isolated && !knockout`) and child is isolated with
-        // Normal or Multiply blend, compose directly onto `self.rgb8` without promoting to 192 MB `f32`!
+        // When parent is opaque Direct RGB8 (`isolated && !knockout`) and blend is Normal or Multiply,
+        // compose BOTH isolated AND non-isolated child groups directly onto `self.rgb8` without
+        // ever promoting the 16M-pixel parent canvas to 192 MB `f32`!
         if self.rgb8.is_some()
-            && child.isolated
             && self.isolated
             && !self.knockout
             && (mode == BlendMode::Normal || mode == BlendMode::Multiply)
@@ -832,40 +881,87 @@ impl Surface {
             self.ensure_bg();
             if let Some(ref mut dst_rgb8) = self.rgb8 {
                 let child_px = child.pixels.as_slice();
+                let child_iso = child.isolated;
+                let cga_opt = child.group_alpha.as_deref();
                 let is_mul = mode == BlendMode::Multiply;
                 let area = cw.saturating_mul(ch);
                 let do_band = |dy0: usize, dy1: usize, dst_ptr: usize| {
                     const INV255: f32 = 1.0 / 255.0;
-                    for dy in dy0..dy1 {
-                        let crow = dy * cw;
-                        let prow = (oy + dy) * pw + ox;
-                        for dx in 0..cw {
-                            let cp = child_px[crow + dx];
-                            if cp[3] <= 0.0 {
-                                continue;
+                    if child_iso {
+                        for dy in dy0..dy1 {
+                            let crow = dy * cw;
+                            let prow = (oy + dy) * pw + ox;
+                            for dx in 0..cw {
+                                let cp = child_px[crow + dx];
+                                if cp[3] <= 0.0 {
+                                    continue;
+                                }
+                                let pidx = prow + dx;
+                                let mut a_s = cp[3].clamp(0.0, 1.0) * q_g;
+                                if let Some(sm) = smask {
+                                    a_s *= sm.sample_idx(pidx);
+                                }
+                                if a_s <= 1e-6 {
+                                    continue;
+                                }
+                                let off = pidx * 3;
+                                let p = unsafe {
+                                    std::slice::from_raw_parts_mut((dst_ptr as *mut u8).add(off), 3)
+                                };
+                                if !is_mul {
+                                    blend_rgb8_pixel(p, cp[0], cp[1], cp[2], a_s);
+                                } else {
+                                    let dr = p[0] as f32 * INV255;
+                                    let dg = p[1] as f32 * INV255;
+                                    let db = p[2] as f32 * INV255;
+                                    let inv = 1.0 - a_s;
+                                    p[0] = ((dr * (inv + a_s * cp[0])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                    p[1] = ((dg * (inv + a_s * cp[1])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                    p[2] = ((db * (inv + a_s * cp[2])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                }
                             }
-                            let pidx = prow + dx;
-                            let mut a_s = cp[3].clamp(0.0, 1.0) * q_g;
-                            if let Some(sm) = smask {
-                                a_s *= sm.sample_idx(pidx);
-                            }
-                            if a_s <= 1e-6 {
-                                continue;
-                            }
-                            let off = pidx * 3;
-                            let p = unsafe {
-                                std::slice::from_raw_parts_mut((dst_ptr as *mut u8).add(off), 3)
-                            };
-                            if !is_mul {
-                                blend_rgb8_pixel(p, cp[0], cp[1], cp[2], a_s);
-                            } else {
+                        }
+                    } else if let Some(cga_buf) = cga_opt {
+                        for dy in dy0..dy1 {
+                            let crow = dy * cw;
+                            let prow = (oy + dy) * pw + ox;
+                            for dx in 0..cw {
+                                let cidx = crow + dx;
+                                let a_g = cga_buf[cidx];
+                                if a_g <= 1e-6 {
+                                    continue;
+                                }
+                                let pidx = prow + dx;
+                                let mut a_s = a_g.clamp(0.0, 1.0) * q_g;
+                                if let Some(sm) = smask {
+                                    a_s *= sm.sample_idx(pidx);
+                                }
+                                if a_s <= 1e-6 {
+                                    continue;
+                                }
+                                let off = pidx * 3;
+                                let p = unsafe {
+                                    std::slice::from_raw_parts_mut((dst_ptr as *mut u8).add(off), 3)
+                                };
                                 let dr = p[0] as f32 * INV255;
                                 let dg = p[1] as f32 * INV255;
                                 let db = p[2] as f32 * INV255;
+                                let cn = child_px[cidx];
+                                // ISO 32000-1 §11.4.5 backdrop removal with opaque parent (a_0 = 1.0)
+                                let factor = (1.0 / a_g) - 1.0;
+                                let cgr = (cn[0] + (cn[0] - dr) * factor).clamp(0.0, 1.0);
+                                let cgg = (cn[1] + (cn[1] - dg) * factor).clamp(0.0, 1.0);
+                                let cgb = (cn[2] + (cn[2] - db) * factor).clamp(0.0, 1.0);
                                 let inv = 1.0 - a_s;
-                                p[0] = ((dr * (inv + a_s * cp[0])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                                p[1] = ((dg * (inv + a_s * cp[1])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                                p[2] = ((db * (inv + a_s * cp[2])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                if !is_mul {
+                                    p[0] = ((cgr * a_s + dr * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                    p[1] = ((cgg * a_s + dg * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                    p[2] = ((cgb * a_s + db * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                } else {
+                                    p[0] = ((dr * (inv + a_s * cgr)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                    p[1] = ((dg * (inv + a_s * cgg)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                    p[2] = ((db * (inv + a_s * cgb)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                }
                             }
                         }
                     }
@@ -920,6 +1016,8 @@ impl Surface {
                     let prow = (oy + dy) * pw + ox;
                     for dx in 0..cw {
                         let cidx = crow + dx;
+                        let pidx = prow + dx;
+                        let d = unsafe { &mut *(dst_ptr as *mut [f32; 4]).add(pidx) };
                         let (src_rgb, f_s) = if child_iso {
                             let cp = child_px[cidx];
                             if cp[3] <= 0.0 {
@@ -927,14 +1025,16 @@ impl Surface {
                             }
                             ([cp[0], cp[1], cp[2]], cp[3].clamp(0.0, 1.0))
                         } else {
-                            let Some(b0_buf) = b0_opt else { continue; };
                             let Some(cga_buf) = cga_opt else { continue; };
                             let a_g = cga_buf[cidx];
                             if a_g <= 1e-6 {
                                 continue;
                             }
                             let cn = child_px[cidx];
-                            let b0 = b0_buf[cidx];
+                            let b0 = match b0_opt {
+                                Some(b0_buf) => b0_buf[cidx],
+                                None => *d,
+                            };
                             let a_0 = b0[3];
                             let factor = (a_0 / a_g) - a_0;
                             let cg = [
@@ -944,7 +1044,6 @@ impl Surface {
                             ];
                             (cg, a_g.clamp(0.0, 1.0))
                         };
-                        let pidx = prow + dx;
                         let mut q_s = q_g;
                         if let Some(sm) = smask {
                             q_s *= sm.sample_idx(pidx);
@@ -953,7 +1052,6 @@ impl Surface {
                         if a_s <= 0.0 {
                             continue;
                         }
-                        let d = unsafe { &mut *(dst_ptr as *mut [f32; 4]).add(pidx) };
                         if premul && mode == BlendMode::Normal {
                             blend_f32_pixel(d, src_rgb, a_s, true);
                         } else {
@@ -1014,12 +1112,13 @@ impl Surface {
                 }
             }
         } else {
-            let Some(b0_buf) = child.initial_backdrop.as_ref() else {
-                return;
-            };
             let Some(ga_buf) = child.group_alpha.as_ref() else {
                 return;
             };
+            let b0_opt = child.initial_backdrop.as_deref();
+            if b0_opt.is_none() {
+                self.promote_to_f32();
+            }
             for dy in 0..ch {
                 let crow = dy * cw;
                 let prow = (oy + dy) * pw + ox;
@@ -1029,8 +1128,12 @@ impl Surface {
                     if a_g <= 1e-6 {
                         continue;
                     }
+                    let pidx = prow + dx;
                     let cn = child.pixels[cidx];
-                    let b0 = b0_buf[cidx];
+                    let b0 = match b0_opt {
+                        Some(b0_buf) => b0_buf[cidx],
+                        None => self.pixels[pidx],
+                    };
                     let a_0 = b0[3];
                     let factor = (a_0 / a_g) - a_0;
                     let cg = [
@@ -1038,7 +1141,7 @@ impl Surface {
                         (cn[1] + (cn[1] - b0[1]) * factor).clamp(0.0, 1.0),
                         (cn[2] + (cn[2] - b0[2]) * factor).clamp(0.0, 1.0),
                     ];
-                    self.composite_pixel(prow + dx, cg, a_g, group_opacity, mode, smask);
+                    self.composite_pixel(pidx, cg, a_g, group_opacity, mode, smask);
                 }
             }
         }

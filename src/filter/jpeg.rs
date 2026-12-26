@@ -972,32 +972,93 @@ fn decode_jpeg_inner(
                     }
                 }
             } else if nf == 4 {
-                let mut sy = [0usize; 4];
-                for c in 0..4 {
-                    let (pw, ph, _) = &planes[c];
-                    sy[c] = ((y * v_samps[c]) / max_v).min(ph.saturating_sub(1)) * *pw;
-                }
-                for x in 0..out_w {
-                    let mut v = [0u8; 4];
-                    for c in 0..4 {
-                        let (pw, _, ref pl) = planes[c];
-                        let sx = ((x * h_samps[c]) / max_h).min(pw.saturating_sub(1));
-                        v[c] = pl[sy[c] + sx];
-                    }
-                    let o = x * 4;
-                    if adobe_transform == Some(2) {
-                        let yy = v[0] as f32;
-                        let cb = v[1] as f32 - 128.0;
-                        let cr = v[2] as f32 - 128.0;
-                        dst_row[o] = (255.0 - (yy + 1.402 * cr)).round().clamp(0.0, 255.0) as u8;
-                        dst_row[o + 1] = (255.0 - (yy - 0.344136 * cb - 0.714136 * cr))
-                            .round()
-                            .clamp(0.0, 255.0) as u8;
-                        dst_row[o + 2] =
-                            (255.0 - (yy + 1.772 * cb)).round().clamp(0.0, 255.0) as u8;
-                        dst_row[o + 3] = v[3];
+                let (pw0, ph0, ref p0) = planes[0];
+                let (pw1, ph1, ref p1) = planes[1];
+                let (pw2, ph2, ref p2) = planes[2];
+                let (pw3, ph3, ref p3) = planes[3];
+                let sy0 = ((y * v_samps[0]) / max_v).min(ph0.saturating_sub(1)) * pw0;
+                let sy1 = ((y * v_samps[1]) / max_v).min(ph1.saturating_sub(1)) * pw1;
+                let sy2 = ((y * v_samps[2]) / max_v).min(ph2.saturating_sub(1)) * pw2;
+                let sy3 = ((y * v_samps[3]) / max_v).min(ph3.saturating_sub(1)) * pw3;
+                let is_ycck = adobe_transform == Some(2);
+                let max0 = pw0.saturating_sub(1);
+                let max1 = pw1.saturating_sub(1);
+                let max2 = pw2.saturating_sub(1);
+                let max3 = pw3.saturating_sub(1);
+                let r0 = &p0[sy0..];
+                let r1 = &p1[sy1..];
+                let r2 = &p2[sy2..];
+                let r3 = &p3[sy3..];
+                if max_h == 1 {
+                    // Fast 4:4:4:4 CMYK / YCCK (zero divisions, 16-bit fixed-point YCCK -> CMYK!)
+                    if is_ycck {
+                        for x in 0..out_w {
+                            let yy = (r0[x.min(max0)] as i32) << 16;
+                            let cb = r1[x.min(max1)] as i32 - 128;
+                            let cr = r2[x.min(max2)] as i32 - 128;
+                            let o = x * 4;
+                            dst_row[o] = (255 - ((yy + 91881 * cr + 32768) >> 16).clamp(0, 255)) as u8;
+                            dst_row[o + 1] =
+                                (255 - ((yy - 22553 * cb - 46802 * cr + 32768) >> 16).clamp(0, 255)) as u8;
+                            dst_row[o + 2] = (255 - ((yy + 116130 * cb + 32768) >> 16).clamp(0, 255)) as u8;
+                            dst_row[o + 3] = r3[x.min(max3)];
+                        }
                     } else {
-                        dst_row[o..o + 4].copy_from_slice(&v);
+                        for x in 0..out_w {
+                            let o = x * 4;
+                            dst_row[o] = r0[x.min(max0)];
+                            dst_row[o + 1] = r1[x.min(max1)];
+                            dst_row[o + 2] = r2[x.min(max2)];
+                            dst_row[o + 3] = r3[x.min(max3)];
+                        }
+                    }
+                } else if max_h == 2 && h_samps[0] == 2 && h_samps[1] == 1 && h_samps[2] == 1 && h_samps[3] == 2 {
+                    // Fast 4:2:0:4 / 4:2:2:4 YCCK / CMYK (shift x >> 1, 16-bit fixed-point!)
+                    if is_ycck {
+                        for x in 0..out_w {
+                            let cx = x >> 1;
+                            let yy = (r0[x.min(max0)] as i32) << 16;
+                            let cb = r1[cx.min(max1)] as i32 - 128;
+                            let cr = r2[cx.min(max2)] as i32 - 128;
+                            let o = x * 4;
+                            dst_row[o] = (255 - ((yy + 91881 * cr + 32768) >> 16).clamp(0, 255)) as u8;
+                            dst_row[o + 1] =
+                                (255 - ((yy - 22553 * cb - 46802 * cr + 32768) >> 16).clamp(0, 255)) as u8;
+                            dst_row[o + 2] = (255 - ((yy + 116130 * cb + 32768) >> 16).clamp(0, 255)) as u8;
+                            dst_row[o + 3] = r3[x.min(max3)];
+                        }
+                    } else {
+                        for x in 0..out_w {
+                            let cx = x >> 1;
+                            let o = x * 4;
+                            dst_row[o] = r0[x.min(max0)];
+                            dst_row[o + 1] = r1[cx.min(max1)];
+                            dst_row[o + 2] = r2[cx.min(max2)];
+                            dst_row[o + 3] = r3[x.min(max3)];
+                        }
+                    }
+                } else {
+                    for x in 0..out_w {
+                        let sx0 = ((x * h_samps[0]) / max_h).min(max0);
+                        let sx1 = ((x * h_samps[1]) / max_h).min(max1);
+                        let sx2 = ((x * h_samps[2]) / max_h).min(max2);
+                        let sx3 = ((x * h_samps[3]) / max_h).min(max3);
+                        let o = x * 4;
+                        if is_ycck {
+                            let yy = (r0[sx0] as i32) << 16;
+                            let cb = r1[sx1] as i32 - 128;
+                            let cr = r2[sx2] as i32 - 128;
+                            dst_row[o] = (255 - ((yy + 91881 * cr + 32768) >> 16).clamp(0, 255)) as u8;
+                            dst_row[o + 1] =
+                                (255 - ((yy - 22553 * cb - 46802 * cr + 32768) >> 16).clamp(0, 255)) as u8;
+                            dst_row[o + 2] = (255 - ((yy + 116130 * cb + 32768) >> 16).clamp(0, 255)) as u8;
+                            dst_row[o + 3] = r3[sx3];
+                        } else {
+                            dst_row[o] = r0[sx0];
+                            dst_row[o + 1] = r1[sx1];
+                            dst_row[o + 2] = r2[sx2];
+                            dst_row[o + 3] = r3[sx3];
+                        }
                     }
                 }
             } else {

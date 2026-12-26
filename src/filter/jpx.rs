@@ -655,40 +655,86 @@ const FLAG_SIGN: u8 = 2; // 1 = negative
 const FLAG_VISITED: u8 = 4;
 const FLAG_REFINE: u8 = 8;
 
+/// Compile-time 1-cycle ZC context LUT indexed by `[subband][nb_byte]` where
+/// `nb_byte = h | (v << 2) | (d << 4)` (`h <= 2, v <= 2, d <= 4`, always `< 128`).
+const ZC_LUT: [[u8; 128]; 4] = {
+    let mut t = [[0u8; 128]; 4];
+    let mut sb = 0usize;
+    while sb < 4 {
+        let mut nb = 0usize;
+        while nb < 128 {
+            let h = (nb & 3) as u8;
+            let v = ((nb >> 2) & 3) as u8;
+            let d = (nb >> 4) as u8;
+            let ctx: u8 = match sb {
+                0 | 1 => {
+                    if h >= 2 { 8 }
+                    else if h == 1 {
+                        if v >= 1 { 7 } else if d >= 1 { 6 } else { 5 }
+                    } else if v >= 2 { 4 }
+                    else if v == 1 { 3 }
+                    else if d >= 2 { 2 }
+                    else if d == 1 { 1 }
+                    else { 0 }
+                }
+                2 => {
+                    if v >= 2 { 8 }
+                    else if v == 1 {
+                        if h >= 1 { 7 } else if d >= 1 { 6 } else { 5 }
+                    } else if h >= 2 { 4 }
+                    else if h == 1 { 3 }
+                    else if d >= 2 { 2 }
+                    else if d == 1 { 1 }
+                    else { 0 }
+                }
+                _ => {
+                    let hv = h + v;
+                    if d >= 3 { 8 }
+                    else if d == 2 { if hv >= 1 { 7 } else { 6 } }
+                    else if d == 1 { if hv >= 2 { 5 } else if hv == 1 { 4 } else { 3 } }
+                    else if hv >= 2 { 2 }
+                    else if hv == 1 { 1 }
+                    else { 0 }
+                }
+            };
+            t[sb][nb] = ctx;
+            nb += 1;
+        }
+        sb += 1;
+    }
+    t
+};
+
 #[inline(always)]
-fn zc_context(subband: u8, h: u8, v: u8, d: u8) -> usize {
-    match subband {
-        // LL (0) and LH (1)
-        0 | 1 => {
-            if h >= 2 { 8 }
-            else if h == 1 {
-                if v >= 1 { 7 } else if d >= 1 { 6 } else { 5 }
-            } else if v >= 2 { 4 }
-            else if v == 1 { 3 }
-            else if d >= 2 { 2 }
-            else if d == 1 { 1 }
-            else { 0 }
-        }
-        // HL (2): swap h and v
-        2 => {
-            if v >= 2 { 8 }
-            else if v == 1 {
-                if h >= 1 { 7 } else if d >= 1 { 6 } else { 5 }
-            } else if h >= 2 { 4 }
-            else if h == 1 { 3 }
-            else if d >= 2 { 2 }
-            else if d == 1 { 1 }
-            else { 0 }
-        }
-        // HH (3)
-        _ => {
-            let hv = h + v;
-            if d >= 3 { 8 }
-            else if d == 2 { if hv >= 1 { 7 } else { 6 } }
-            else if d == 1 { if hv >= 2 { 5 } else if hv == 1 { 4 } else { 3 } }
-            else if hv >= 2 { 2 }
-            else if hv == 1 { 1 }
-            else { 0 }
+fn sign_context_at(flags: &[u8], fi: usize, fw: usize, row_in_stripe: usize, causal: bool) -> (usize, u8) {
+    #[inline(always)]
+    fn sgn(f: u8) -> i8 {
+        if (f & FLAG_SIG) == 0 { 0 } else if (f & FLAG_SIGN) != 0 { -1 } else { 1 }
+    }
+    let f_l = unsafe { *flags.get_unchecked(fi - 1) };
+    let f_r = unsafe { *flags.get_unchecked(fi + 1) };
+    let f_u = unsafe { *flags.get_unchecked(fi - fw) };
+    let f_d = if causal && row_in_stripe == 3 {
+        0
+    } else {
+        unsafe { *flags.get_unchecked(fi + fw) }
+    };
+    sc_context(sgn(f_l) + sgn(f_r), sgn(f_u) + sgn(f_d))
+}
+
+#[inline(always)]
+fn mark_sig(flags: &mut [u8], nb: &mut [u8], fi: usize, fw: usize, y: usize, causal: bool, sign: u8) {
+    unsafe {
+        *flags.get_unchecked_mut(fi) |= FLAG_SIG | if sign != 0 { FLAG_SIGN } else { 0 };
+        *nb.get_unchecked_mut(fi - 1) += 1;
+        *nb.get_unchecked_mut(fi + 1) += 1;
+        *nb.get_unchecked_mut(fi + fw) += 4;
+        *nb.get_unchecked_mut(fi + fw - 1) += 16;
+        *nb.get_unchecked_mut(fi + fw + 1) += 16;
+        if !(causal && (y & 3) == 0) {
+            *nb.get_unchecked_mut(fi - fw) += 4;
+            *nb.get_unchecked_mut(fi - fw - 1) += 16;
+            *nb.get_unchecked_mut(fi - fw + 1) += 16;
         }
     }
 }
@@ -739,30 +785,80 @@ impl CodeblockState {
 }
 
 /// Decode one EBCOT codeblock into signed integer magnitudes (in bitplane units at `bp = 0`)
-/// and return `(coeffs, lowest_decoded_bp)`.
-fn decode_codeblock(
+/// and return `lowest_decoded_bp`. Uses zero-heap-alloc stack scratch for standard `<= 64×64` blocks
+/// plus incremental neighbor significance counters (`nb[fi]`) + 1-cycle `ZC_LUT`!
+fn decode_codeblock_into(
     cb_w: usize,
     cb_h: usize,
     subband: u8,
     cb_style: u8,
     num_bps: u32,
     cb: &CodeblockState,
-) -> (Vec<i32>, u32) {
+    out: &mut [i32],
+) -> u32 {
     let n = cb_w * cb_h;
-    let mut mag = vec![0u32; n];
     if cb.total_passes == 0 || cb.zero_bps >= num_bps || n == 0 {
-        return (vec![0i32; n], 0);
+        return 0;
     }
+    let fw = cb_w + 2;
+    let fn_grid = fw * (cb_h + 2);
 
+    if n <= 4096 && fn_grid <= 4356 {
+        let mut mag = [0u32; 4096];
+        let mut flags = [0u8; 4356];
+        let mut nb = [0u8; 4356];
+        decode_codeblock_core(
+            cb_w,
+            cb_h,
+            subband,
+            cb_style,
+            num_bps,
+            cb,
+            &mut mag[..n],
+            &mut flags[..fn_grid],
+            &mut nb[..fn_grid],
+            out,
+        )
+    } else {
+        let mut mag = vec![0u32; n];
+        let mut flags = vec![0u8; fn_grid];
+        let mut nb = vec![0u8; fn_grid];
+        decode_codeblock_core(
+            cb_w,
+            cb_h,
+            subband,
+            cb_style,
+            num_bps,
+            cb,
+            &mut mag,
+            &mut flags,
+            &mut nb,
+            out,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_codeblock_core(
+    cb_w: usize,
+    cb_h: usize,
+    subband: u8,
+    cb_style: u8,
+    num_bps: u32,
+    cb: &CodeblockState,
+    mag: &mut [u32],
+    flags: &mut [u8],
+    nb: &mut [u8],
+    out: &mut [i32],
+) -> u32 {
     let bypass_mode = (cb_style & 0x01) != 0;
     let reset_ctx = (cb_style & 0x02) != 0;
     let termall = (cb_style & 0x04) != 0;
     let causal = (cb_style & 0x08) != 0;
     let segmark = (cb_style & 0x20) != 0;
 
-    // Padded flags grid `(cb_w + 2) × (cb_h + 2)` so neighbor lookups are branchless & OOB-safe!
     let fw = cb_w + 2;
-    let mut flags = vec![0u8; fw * (cb_h + 2)];
+    let zc_tbl = &ZC_LUT[(subband as usize).min(3)];
     let mut cx = init_ebcot_contexts();
 
     let is_raw_pass = |pass_idx: usize| -> bool {
@@ -770,49 +866,43 @@ fn decode_codeblock(
             return false;
         }
         let pass_type = pass_idx % 3;
-        pass_type == 1 || pass_type == 2 // SPP (1) and MRP (2) are raw in LAZY mode!
+        pass_type == 1 || pass_type == 2
     };
 
-    // Map each pass to its segment data slice
-    let mut pass_to_seg: Vec<(usize, bool)> = Vec::with_capacity(cb.total_passes);
-    for (si, seg) in cb.segments.iter().enumerate() {
-        for pi in 0..seg.num_passes {
-            pass_to_seg.push((si, pi == 0));
+    let mut pass_to_seg: [(usize, bool); 128] = [(0, false); 128];
+    let mut pass_to_seg_heap: Vec<(usize, bool)> = Vec::new();
+    let total_p = cb.total_passes;
+    let pass_slice: &[(usize, bool)] = if total_p <= 128 {
+        let mut idx = 0usize;
+        for (si, seg) in cb.segments.iter().enumerate() {
+            for pi in 0..seg.num_passes {
+                if idx < 128 {
+                    pass_to_seg[idx] = (si, pi == 0);
+                    idx += 1;
+                }
+            }
         }
-    }
-    if pass_to_seg.is_empty() {
-        return (vec![0i32; n], 0);
+        &pass_to_seg[..idx]
+    } else {
+        pass_to_seg_heap.reserve(total_p);
+        for (si, seg) in cb.segments.iter().enumerate() {
+            for pi in 0..seg.num_passes {
+                pass_to_seg_heap.push((si, pi == 0));
+            }
+        }
+        &pass_to_seg_heap
+    };
+    if pass_slice.is_empty() {
+        return 0;
     }
 
     let mut cur_mq: Option<J2kMq<'_>> = None;
     let mut cur_raw: Option<PktBitReader<'_>> = None;
     let mut cur_bp: i32 = (num_bps as i32) - 1 - (cb.zero_bps as i32);
     let mut lowest_bp: u32 = cur_bp.max(0) as u32;
-    let mut pass_type: u8 = 0; // 0 = Cleanup (first pass!), 1 = SigProp, 2 = MagRef
+    let mut pass_type: u8 = 0; // 0 = Cleanup, 1 = SigProp, 2 = MagRef
 
-    // Helpers to read neighbor stats around `(x, y)` (0-indexed in codeblock)
-    let neighbors = |flags: &[u8], x: usize, y: usize, row_in_stripe: usize| -> (u8, u8, u8, i8, i8) {
-        let fi = (y + 1) * fw + (x + 1);
-        let f_l = flags[fi - 1];
-        let f_r = flags[fi + 1];
-        let f_u = flags[fi - fw];
-        let f_ul = flags[fi - fw - 1];
-        let f_ur = flags[fi - fw + 1];
-        let (f_d, f_dl, f_dr) = if causal && row_in_stripe == 3 {
-            (0, 0, 0)
-        } else {
-            (flags[fi + fw], flags[fi + fw - 1], flags[fi + fw + 1])
-        };
-        let h = (f_l & FLAG_SIG) + (f_r & FLAG_SIG);
-        let v = (f_u & FLAG_SIG) + (f_d & FLAG_SIG);
-        let d = (f_ul & FLAG_SIG) + (f_ur & FLAG_SIG) + (f_dl & FLAG_SIG) + (f_dr & FLAG_SIG);
-        let sgn = |f: u8| -> i8 {
-            if (f & FLAG_SIG) == 0 { 0 } else if (f & FLAG_SIGN) != 0 { -1 } else { 1 }
-        };
-        (h, v, d, sgn(f_l) + sgn(f_r), sgn(f_u) + sgn(f_d))
-    };
-
-    for pass_idx in 0..pass_to_seg.len() {
+    for (pass_idx, &(seg_idx, is_seg_start)) in pass_slice.iter().enumerate() {
         if cur_bp < 0 {
             break;
         }
@@ -820,7 +910,6 @@ fn decode_codeblock(
         lowest_bp = bp_u;
         let bit_val = 1u32 << bp_u;
         let raw_pass = is_raw_pass(pass_idx);
-        let (seg_idx, is_seg_start) = pass_to_seg[pass_idx];
 
         if is_seg_start || termall || (raw_pass && cur_raw.is_none()) || (!raw_pass && cur_mq.is_none()) {
             let sdata = &cb.segments[seg_idx].data;
@@ -836,35 +925,47 @@ fn decode_codeblock(
         match pass_type {
             1 => {
                 // Significance Propagation Pass (SPP)
-                for sy in (0..cb_h).step_by(4) {
-                    let sh = (cb_h - sy).min(4);
-                    for x in 0..cb_w {
-                        for r in 0..sh {
-                            let y = sy + r;
-                            let fi = (y + 1) * fw + (x + 1);
-                            if (flags[fi] & FLAG_SIG) != 0 {
-                                continue;
+                if raw_pass {
+                    if let Some(raw) = cur_raw.as_mut() {
+                        for sy in (0..cb_h).step_by(4) {
+                            let sh = (cb_h - sy).min(4);
+                            for x in 0..cb_w {
+                                for r in 0..sh {
+                                    let y = sy + r;
+                                    let fi = (y + 1) * fw + (x + 1);
+                                    if (flags[fi] & FLAG_SIG) != 0 || nb[fi] == 0 {
+                                        continue;
+                                    }
+                                    flags[fi] |= FLAG_VISITED;
+                                    if raw.read_bit().unwrap_or(0) != 0 {
+                                        let sign = raw.read_bit().unwrap_or(0) as u8;
+                                        mark_sig(flags, nb, fi, fw, y, causal, sign);
+                                        mag[y * cb_w + x] |= bit_val;
+                                    }
+                                }
                             }
-                            let (h, v, d, hc, vc) = neighbors(&flags, x, y, r);
-                            if h + v + d == 0 {
-                                continue;
-                            }
-                            flags[fi] |= FLAG_VISITED;
-                            let sig = if raw_pass {
-                                cur_raw.as_mut().and_then(|r| r.read_bit()).unwrap_or(0) as u8
-                            } else {
-                                let zctx = zc_context(subband, h, v, d);
-                                cur_mq.as_mut().map(|m| m.decode(&mut cx[zctx])).unwrap_or(0)
-                            };
-                            if sig != 0 {
-                                let sign = if raw_pass {
-                                    cur_raw.as_mut().and_then(|r| r.read_bit()).unwrap_or(0) as u8
-                                } else {
-                                    let (sctx, xbit) = sc_context(hc, vc);
-                                    cur_mq.as_mut().map(|m| m.decode(&mut cx[sctx]) ^ xbit).unwrap_or(0)
-                                };
-                                flags[fi] |= FLAG_SIG | if sign != 0 { FLAG_SIGN } else { 0 };
-                                mag[y * cb_w + x] |= bit_val;
+                        }
+                    }
+                } else if let Some(mq) = cur_mq.as_mut() {
+                    for sy in (0..cb_h).step_by(4) {
+                        let sh = (cb_h - sy).min(4);
+                        for x in 0..cb_w {
+                            let mut fi = (sy + 1) * fw + (x + 1);
+                            for r in 0..sh {
+                                let fl = unsafe { *flags.get_unchecked(fi) };
+                                let n_v = unsafe { *nb.get_unchecked(fi) };
+                                if (fl & FLAG_SIG) == 0 && n_v != 0 {
+                                    unsafe { *flags.get_unchecked_mut(fi) = fl | FLAG_VISITED };
+                                    let zctx = unsafe { *zc_tbl.get_unchecked(n_v as usize) } as usize;
+                                    if mq.decode(&mut cx[zctx]) != 0 {
+                                        let y = sy + r;
+                                        let (sctx, xbit) = sign_context_at(flags, fi, fw, r, causal);
+                                        let sign = mq.decode(&mut cx[sctx]) ^ xbit;
+                                        mark_sig(flags, nb, fi, fw, y, causal, sign);
+                                        mag[y * cb_w + x] |= bit_val;
+                                    }
+                                }
+                                fi += fw;
                             }
                         }
                     }
@@ -872,30 +973,47 @@ fn decode_codeblock(
             }
             2 => {
                 // Magnitude Refinement Pass (MRP)
-                for sy in (0..cb_h).step_by(4) {
-                    let sh = (cb_h - sy).min(4);
-                    for x in 0..cb_w {
-                        for r in 0..sh {
-                            let y = sy + r;
-                            let fi = (y + 1) * fw + (x + 1);
-                            let fl = flags[fi];
-                            if (fl & FLAG_SIG) == 0 || (fl & FLAG_VISITED) != 0 {
-                                continue;
+                if raw_pass {
+                    if let Some(raw) = cur_raw.as_mut() {
+                        for sy in (0..cb_h).step_by(4) {
+                            let sh = (cb_h - sy).min(4);
+                            for x in 0..cb_w {
+                                for r in 0..sh {
+                                    let y = sy + r;
+                                    let fi = (y + 1) * fw + (x + 1);
+                                    let fl = flags[fi];
+                                    if (fl & (FLAG_SIG | FLAG_VISITED)) != FLAG_SIG {
+                                        continue;
+                                    }
+                                    flags[fi] = fl | FLAG_REFINE;
+                                    if raw.read_bit().unwrap_or(0) != 0 {
+                                        mag[y * cb_w + x] |= bit_val;
+                                    }
+                                }
                             }
-                            let bit = if raw_pass {
-                                cur_raw.as_mut().and_then(|r| r.read_bit()).unwrap_or(0) as u8
-                            } else {
-                                let mctx = if (fl & FLAG_REFINE) != 0 {
-                                    16
-                                } else {
-                                    let (h, v, d, _, _) = neighbors(&flags, x, y, r);
-                                    if h + v + d > 0 { 15 } else { 14 }
-                                };
-                                cur_mq.as_mut().map(|m| m.decode(&mut cx[mctx])).unwrap_or(0)
-                            };
-                            flags[fi] |= FLAG_REFINE;
-                            if bit != 0 {
-                                mag[y * cb_w + x] |= bit_val;
+                        }
+                    }
+                } else if let Some(mq) = cur_mq.as_mut() {
+                    for sy in (0..cb_h).step_by(4) {
+                        let sh = (cb_h - sy).min(4);
+                        for x in 0..cb_w {
+                            let mut fi = (sy + 1) * fw + (x + 1);
+                            for r in 0..sh {
+                                let fl = unsafe { *flags.get_unchecked(fi) };
+                                if (fl & (FLAG_SIG | FLAG_VISITED)) == FLAG_SIG {
+                                    let mctx = if (fl & FLAG_REFINE) != 0 {
+                                        16
+                                    } else if unsafe { *nb.get_unchecked(fi) } != 0 {
+                                        15
+                                    } else {
+                                        14
+                                    };
+                                    unsafe { *flags.get_unchecked_mut(fi) = fl | FLAG_REFINE };
+                                    if mq.decode(&mut cx[mctx]) != 0 {
+                                        mag[(sy + r) * cb_w + x] |= bit_val;
+                                    }
+                                }
+                                fi += fw;
                             }
                         }
                     }
@@ -909,56 +1027,51 @@ fn decode_codeblock(
                 for sy in (0..cb_h).step_by(4) {
                     let sh = (cb_h - sy).min(4);
                     for x in 0..cb_w {
+                        let fi0 = (sy + 1) * fw + (x + 1);
                         let mut r = 0usize;
                         if sh == 4 {
-                            // Check if all 4 samples in stripe column are insignificant, unvisited, and have 0 sig neighbors
-                            let mut can_rlc = true;
-                            for k in 0..4 {
-                                let fi = (sy + k + 1) * fw + (x + 1);
-                                if (flags[fi] & (FLAG_SIG | FLAG_VISITED)) != 0 {
-                                    can_rlc = false;
-                                    break;
+                            let f0 = unsafe { *flags.get_unchecked(fi0) };
+                            let f1 = unsafe { *flags.get_unchecked(fi0 + fw) };
+                            let f2 = unsafe { *flags.get_unchecked(fi0 + fw * 2) };
+                            let f3 = unsafe { *flags.get_unchecked(fi0 + fw * 3) };
+                            if ((f0 | f1 | f2 | f3) & (FLAG_SIG | FLAG_VISITED)) == 0 {
+                                let n0 = unsafe { *nb.get_unchecked(fi0) };
+                                let n1 = unsafe { *nb.get_unchecked(fi0 + fw) };
+                                let n2 = unsafe { *nb.get_unchecked(fi0 + fw * 2) };
+                                let n3 = unsafe { *nb.get_unchecked(fi0 + fw * 3) };
+                                if (n0 | n1 | n2 | n3) == 0 {
+                                    if mq.decode(&mut cx[17]) == 0 {
+                                        continue;
+                                    }
+                                    let b1 = mq.decode(&mut cx[18]) as usize;
+                                    let b0 = mq.decode(&mut cx[18]) as usize;
+                                    r = (b1 << 1) | b0;
+                                    let y = sy + r;
+                                    let fi = fi0 + r * fw;
+                                    let (sctx, xbit) = sign_context_at(flags, fi, fw, r, causal);
+                                    let sign = mq.decode(&mut cx[sctx]) ^ xbit;
+                                    mark_sig(flags, nb, fi, fw, y, causal, sign);
+                                    mag[y * cb_w + x] |= bit_val;
+                                    r += 1;
                                 }
-                                let (h, v, d, _, _) = neighbors(&flags, x, sy + k, k);
-                                if h + v + d != 0 {
-                                    can_rlc = false;
-                                    break;
-                                }
-                            }
-                            if can_rlc {
-                                if mq.decode(&mut cx[17]) == 0 {
-                                    // All 4 remain insignificant!
-                                    continue;
-                                }
-                                // Decode 2-bit offset of first significant sample via UNI (ctx 18)
-                                let b1 = mq.decode(&mut cx[18]) as usize;
-                                let b0 = mq.decode(&mut cx[18]) as usize;
-                                r = (b1 << 1) | b0;
-                                // Sample at `r` is KNOWN to become significant!
-                                let y = sy + r;
-                                let fi = (y + 1) * fw + (x + 1);
-                                let (_, _, _, hc, vc) = neighbors(&flags, x, y, r);
-                                let (sctx, xbit) = sc_context(hc, vc);
-                                let sign = mq.decode(&mut cx[sctx]) ^ xbit;
-                                flags[fi] |= FLAG_SIG | if sign != 0 { FLAG_SIGN } else { 0 };
-                                mag[y * cb_w + x] |= bit_val;
-                                r += 1;
                             }
                         }
+                        let mut fi = fi0 + r * fw;
                         while r < sh {
-                            let y = sy + r;
-                            let fi = (y + 1) * fw + (x + 1);
-                            if (flags[fi] & (FLAG_SIG | FLAG_VISITED)) == 0 {
-                                let (h, v, d, hc, vc) = neighbors(&flags, x, y, r);
-                                let zctx = zc_context(subband, h, v, d);
+                            let fl = unsafe { *flags.get_unchecked(fi) };
+                            if (fl & (FLAG_SIG | FLAG_VISITED)) == 0 {
+                                let n_v = unsafe { *nb.get_unchecked(fi) };
+                                let zctx = unsafe { *zc_tbl.get_unchecked(n_v as usize) } as usize;
                                 if mq.decode(&mut cx[zctx]) != 0 {
-                                    let (sctx, xbit) = sc_context(hc, vc);
+                                    let y = sy + r;
+                                    let (sctx, xbit) = sign_context_at(flags, fi, fw, r, causal);
                                     let sign = mq.decode(&mut cx[sctx]) ^ xbit;
-                                    flags[fi] |= FLAG_SIG | if sign != 0 { FLAG_SIGN } else { 0 };
+                                    mark_sig(flags, nb, fi, fw, y, causal, sign);
                                     mag[y * cb_w + x] |= bit_val;
                                 }
                             }
                             r += 1;
+                            fi += fw;
                         }
                     }
                 }
@@ -967,8 +1080,7 @@ fn decode_codeblock(
                         let _ = mq.decode(&mut cx[18]);
                     }
                 }
-                // Clear VISITED flags at end of Cleanup pass (end of bitplane!)
-                for f in &mut flags {
+                for f in flags.iter_mut() {
                     *f &= !FLAG_VISITED;
                 }
             }
@@ -977,7 +1089,6 @@ fn decode_codeblock(
         if reset_ctx {
             cx = init_ebcot_contexts();
         }
-        // Advance pass type and bitplane: Cleanup (0) ends bitplane -> next bitplane SPP (1) -> MRP (2) -> Cleanup (0)
         if pass_type == 0 {
             cur_bp -= 1;
             pass_type = 1;
@@ -988,22 +1099,23 @@ fn decode_codeblock(
         }
     }
 
-    let mut out = vec![0i32; n];
     for y in 0..cb_h {
+        let mrow = y * cb_w;
+        let frow = (y + 1) * fw + 1;
         for x in 0..cb_w {
-            let m = mag[y * cb_w + x];
+            let m = mag[mrow + x];
             if m != 0 {
-                let fi = (y + 1) * fw + (x + 1);
-                let signed_v = if (flags[fi] & FLAG_SIGN) != 0 {
+                out[mrow + x] = if (flags[frow + x] & FLAG_SIGN) != 0 {
                     -(m as i32)
                 } else {
                     m as i32
                 };
-                out[y * cb_w + x] = signed_v;
+            } else {
+                out[mrow + x] = 0;
             }
         }
     }
-    (out, lowest_bp)
+    lowest_bp
 }
 
 // ============================================================================
@@ -1078,8 +1190,8 @@ fn idwt_1d_53(low: &[i32], high: &[i32], out: &mut [i32], cas: usize) {
     }
 }
 
-/// 1D inverse 9-7 irreversible lifting (`cas = x0 & 1`, ISO 15444-1 Annex F.3.8.2).
-fn idwt_1d_97(low: &[f64], high: &[f64], out: &mut [f64], cas: usize) {
+/// Branch-free 1D inverse 9-7 irreversible lifting (`f32`, `cas = x0 & 1`, ISO 15444-1 Annex F.3.8.2).
+fn idwt_1d_97_f32(low: &[f32], high: &[f32], out: &mut [f32], cas: usize) {
     let n = out.len();
     if n == 0 {
         return;
@@ -1088,12 +1200,12 @@ fn idwt_1d_97(low: &[f64], high: &[f64], out: &mut [f64], cas: usize) {
         out[0] = if cas == 0 { low[0] } else { high[0] * 0.5 };
         return;
     }
-    const ALPHA: f64 = -1.586134342059924;
-    const BETA: f64 = -0.052980118572961;
-    const GAMMA: f64 = 0.882911075530934;
-    const DELTA: f64 = 0.443506852043971;
-    const K: f64 = 1.230174104914001;
-    const INV_K: f64 = 1.0 / K;
+    const ALPHA: f32 = -1.586134342059924;
+    const BETA: f32 = -0.052980118572961;
+    const GAMMA: f32 = 0.882911075530934;
+    const DELTA: f32 = 0.443506852043971;
+    const K: f32 = 1.230174104914001;
+    const INV_K: f32 = 1.0 / K;
 
     let even_start = cas;
     let odd_start = 1 - cas;
@@ -1114,25 +1226,239 @@ fn idwt_1d_97(low: &[f64], high: &[f64], out: &mut [f64], cas: usize) {
         }
     }
 
-    for i in (even_start..n).step_by(2) {
-        let l = out[mirror_idx(i as isize - 1, n)];
-        let r = out[mirror_idx(i as isize + 1, n)];
-        out[i] -= DELTA * (l + r);
+    #[inline(always)]
+    fn lift_step(out: &mut [f32], start: usize, coeff: f32) {
+        let n = out.len();
+        let mut i = start;
+        if i == 0 {
+            out[0] -= coeff * (out[1] + out[1]);
+            i = 2;
+        }
+        while i + 1 < n {
+            out[i] -= coeff * (out[i - 1] + out[i + 1]);
+            i += 2;
+        }
+        if i == n - 1 {
+            out[i] -= coeff * (out[i - 1] + out[i - 1]);
+        }
     }
-    for i in (odd_start..n).step_by(2) {
-        let l = out[mirror_idx(i as isize - 1, n)];
-        let r = out[mirror_idx(i as isize + 1, n)];
-        out[i] -= GAMMA * (l + r);
+
+    lift_step(out, even_start, DELTA);
+    lift_step(out, odd_start, GAMMA);
+    lift_step(out, even_start, BETA);
+    lift_step(out, odd_start, ALPHA);
+}
+
+/// Cache-resident row-wise 2D vertical 9-7 IDWT over a column strip `[bx0..bx1)` in 64-wide L1 tiles!
+/// Eliminates strided column gather/scatter cache misses and enables NEON `fmls v.4s` auto-vectorization.
+fn idwt_2d_vert_97_strip(
+    top: &[f32],
+    bot: &[f32],
+    next_ptr: usize,
+    nw: usize,
+    ll_h: usize,
+    lh_h: usize,
+    nh: usize,
+    cas_y: usize,
+    bx0: usize,
+    bx1: usize,
+) {
+    if nh == 0 || bx0 >= bx1 {
+        return;
     }
-    for i in (even_start..n).step_by(2) {
-        let l = out[mirror_idx(i as isize - 1, n)];
-        let r = out[mirror_idx(i as isize + 1, n)];
-        out[i] -= BETA * (l + r);
+    const ALPHA: f32 = -1.586134342059924;
+    const BETA: f32 = -0.052980118572961;
+    const GAMMA: f32 = 0.882911075530934;
+    const DELTA: f32 = 0.443506852043971;
+    const K: f32 = 1.230174104914001;
+    const INV_K: f32 = 1.0 / K;
+
+    let base = next_ptr as *mut f32;
+    if nh == 1 {
+        let dst = unsafe { std::slice::from_raw_parts_mut(base.add(bx0), bx1 - bx0) };
+        if cas_y == 0 {
+            dst.copy_from_slice(&top[bx0..bx1]);
+        } else {
+            for (d, &s) in dst.iter_mut().zip(&bot[bx0..bx1]) {
+                *d = s * 0.5;
+            }
+        }
+        return;
     }
-    for i in (odd_start..n).step_by(2) {
-        let l = out[mirror_idx(i as isize - 1, n)];
-        let r = out[mirror_idx(i as isize + 1, n)];
-        out[i] -= ALPHA * (l + r);
+
+    let even_start = cas_y;
+    let odd_start = 1 - cas_y;
+    const TILE: usize = 64;
+
+    let mut tx0 = bx0;
+    while tx0 < bx1 {
+        let tx1 = (tx0 + TILE).min(bx1);
+        let tw = tx1 - tx0;
+        if cas_y == 0 {
+            for y in 0..ll_h {
+                let dy = 2 * y;
+                if dy < nh {
+                    let src = &top[y * nw + tx0..y * nw + tx1];
+                    let dst = unsafe { std::slice::from_raw_parts_mut(base.add(dy * nw + tx0), tw) };
+                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                        *d = s * K;
+                    }
+                }
+            }
+            for y in 0..lh_h {
+                let dy = 2 * y + 1;
+                if dy < nh {
+                    let src = &bot[y * nw + tx0..y * nw + tx1];
+                    let dst = unsafe { std::slice::from_raw_parts_mut(base.add(dy * nw + tx0), tw) };
+                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                        *d = s * INV_K;
+                    }
+                }
+            }
+        } else {
+            for y in 0..lh_h {
+                let dy = 2 * y;
+                if dy < nh {
+                    let src = &bot[y * nw + tx0..y * nw + tx1];
+                    let dst = unsafe { std::slice::from_raw_parts_mut(base.add(dy * nw + tx0), tw) };
+                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                        *d = s * INV_K;
+                    }
+                }
+            }
+            for y in 0..ll_h {
+                let dy = 2 * y + 1;
+                if dy < nh {
+                    let src = &top[y * nw + tx0..y * nw + tx1];
+                    let dst = unsafe { std::slice::from_raw_parts_mut(base.add(dy * nw + tx0), tw) };
+                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                        *d = s * K;
+                    }
+                }
+            }
+        }
+
+        let lift_rows = |start: usize, coeff: f32| {
+            let mut y = start;
+            while y < nh {
+                let ym = if y == 0 { 1 } else { y - 1 };
+                let yp = if y + 1 == nh { nh - 2 } else { y + 1 };
+                unsafe {
+                    let cur = std::slice::from_raw_parts_mut(base.add(y * nw + tx0), tw);
+                    let prev = std::slice::from_raw_parts(base.add(ym * nw + tx0), tw);
+                    let nxt = std::slice::from_raw_parts(base.add(yp * nw + tx0), tw);
+                    for i in 0..tw {
+                        cur[i] -= coeff * (prev[i] + nxt[i]);
+                    }
+                }
+                y += 2;
+            }
+        };
+        lift_rows(even_start, DELTA);
+        lift_rows(odd_start, GAMMA);
+        lift_rows(even_start, BETA);
+        lift_rows(odd_start, ALPHA);
+
+        tx0 = tx1;
+    }
+}
+
+/// Cache-resident row-wise 2D vertical 5-3 reversible IDWT over a column strip `[bx0..bx1)`.
+fn idwt_2d_vert_53_strip(
+    top: &[i32],
+    bot: &[i32],
+    next_ptr: usize,
+    nw: usize,
+    ll_h: usize,
+    lh_h: usize,
+    nh: usize,
+    cas_y: usize,
+    bx0: usize,
+    bx1: usize,
+) {
+    if nh == 0 || bx0 >= bx1 {
+        return;
+    }
+    let base = next_ptr as *mut i32;
+    if nh == 1 {
+        let dst = unsafe { std::slice::from_raw_parts_mut(base.add(bx0), bx1 - bx0) };
+        if cas_y == 0 {
+            dst.copy_from_slice(&top[bx0..bx1]);
+        } else {
+            for (d, &s) in dst.iter_mut().zip(&bot[bx0..bx1]) {
+                *d = s >> 1;
+            }
+        }
+        return;
+    }
+    let even_start = cas_y;
+    let odd_start = 1 - cas_y;
+    const TILE: usize = 64;
+
+    let mut tx0 = bx0;
+    while tx0 < bx1 {
+        let tx1 = (tx0 + TILE).min(bx1);
+        let tw = tx1 - tx0;
+        if cas_y == 0 {
+            for y in 0..ll_h {
+                let dy = 2 * y;
+                if dy < nh {
+                    let dst = unsafe { std::slice::from_raw_parts_mut(base.add(dy * nw + tx0), tw) };
+                    dst.copy_from_slice(&top[y * nw + tx0..y * nw + tx1]);
+                }
+            }
+            for y in 0..lh_h {
+                let dy = 2 * y + 1;
+                if dy < nh {
+                    let dst = unsafe { std::slice::from_raw_parts_mut(base.add(dy * nw + tx0), tw) };
+                    dst.copy_from_slice(&bot[y * nw + tx0..y * nw + tx1]);
+                }
+            }
+        } else {
+            for y in 0..lh_h {
+                let dy = 2 * y;
+                if dy < nh {
+                    let dst = unsafe { std::slice::from_raw_parts_mut(base.add(dy * nw + tx0), tw) };
+                    dst.copy_from_slice(&bot[y * nw + tx0..y * nw + tx1]);
+                }
+            }
+            for y in 0..ll_h {
+                let dy = 2 * y + 1;
+                if dy < nh {
+                    let dst = unsafe { std::slice::from_raw_parts_mut(base.add(dy * nw + tx0), tw) };
+                    dst.copy_from_slice(&top[y * nw + tx0..y * nw + tx1]);
+                }
+            }
+        }
+        let mut y = even_start;
+        while y < nh {
+            let ym = if y == 0 { 1 } else { y - 1 };
+            let yp = if y + 1 == nh { nh - 2 } else { y + 1 };
+            unsafe {
+                let cur = std::slice::from_raw_parts_mut(base.add(y * nw + tx0), tw);
+                let prev = std::slice::from_raw_parts(base.add(ym * nw + tx0), tw);
+                let nxt = std::slice::from_raw_parts(base.add(yp * nw + tx0), tw);
+                for i in 0..tw {
+                    cur[i] -= (prev[i] + nxt[i] + 2) >> 2;
+                }
+            }
+            y += 2;
+        }
+        let mut y = odd_start;
+        while y < nh {
+            let ym = if y == 0 { 1 } else { y - 1 };
+            let yp = if y + 1 == nh { nh - 2 } else { y + 1 };
+            unsafe {
+                let cur = std::slice::from_raw_parts_mut(base.add(y * nw + tx0), tw);
+                let prev = std::slice::from_raw_parts(base.add(ym * nw + tx0), tw);
+                let nxt = std::slice::from_raw_parts(base.add(yp * nw + tx0), tw);
+                for i in 0..tw {
+                    cur[i] += (prev[i] + nxt[i]) >> 1;
+                }
+            }
+            y += 2;
+        }
+        tx0 = tx1;
     }
 }
 
@@ -1742,99 +2068,69 @@ fn parse_tile_packets(
     }
 }
 
-fn decode_subband_i32(sb: &SubbandGeom, cb_style: u8) -> Vec<i32> {
-    let sw = sb.x1.saturating_sub(sb.x0) as usize;
-    let sh = sb.y1.saturating_sub(sb.y0) as usize;
-    let mut out = vec![0i32; sw * sh];
-    if sw == 0 || sh == 0 {
-        return out;
+fn decode_cb_to_i32(sb: &SubbandGeom, idx: usize, cb_style: u8, out_ptr: usize, sw: usize) {
+    let cy = idx / sb.ncbx;
+    let cx = idx - cy * sb.ncbx;
+    let by0 = ((sb.cb_y0 + cy as u32) * sb.cb_h).max(sb.y0);
+    let by1 = ((sb.cb_y0 + cy as u32 + 1) * sb.cb_h).min(sb.y1);
+    let ch = by1.saturating_sub(by0) as usize;
+    let bx0 = ((sb.cb_x0 + cx as u32) * sb.cb_w).max(sb.x0);
+    let bx1 = ((sb.cb_x0 + cx as u32 + 1) * sb.cb_w).min(sb.x1);
+    let cw = bx1.saturating_sub(bx0) as usize;
+    if cw == 0 || ch == 0 {
+        return;
     }
-    // Map subband_type (0=LL, 1=HL, 2=LH, 3=HH) -> ZC subband id (0=LL, 1=LH, 2=HL, 3=HH)
+    let cb = &sb.cbs[idx];
+    if cb.total_passes == 0 {
+        return;
+    }
     let zc_sb = match sb.subband_type {
         0 => 0,
-        1 => 2, // HL
-        2 => 1, // LH
-        _ => 3, // HH
+        1 => 2,
+        2 => 1,
+        _ => 3,
     };
     let num_bps = (sb.guard_bits as u32 + sb.step_exp as u32).saturating_sub(1);
-
-    let ncb_total = sb.ncbx * sb.ncby;
-    if ncb_total >= 2 && crate::pool::available_threads() >= 2 {
-        let out_ptr = out.as_mut_ptr() as usize;
-        let n_threads = crate::pool::available_threads().min(ncb_total);
-        let per = (ncb_total + n_threads - 1) / n_threads;
-        let n_jobs = (ncb_total + per - 1) / per;
-        crate::pool::parallel_for(n_jobs, |tid| {
-            let start = tid * per;
-            let end = (start + per).min(ncb_total);
-            for idx in start..end {
-                let cy = idx / sb.ncbx;
-                let cx = idx - cy * sb.ncbx;
-                let by0 = ((sb.cb_y0 + cy as u32) * sb.cb_h).max(sb.y0);
-                let by1 = ((sb.cb_y0 + cy as u32 + 1) * sb.cb_h).min(sb.y1);
-                let ch = by1.saturating_sub(by0) as usize;
-                let bx0 = ((sb.cb_x0 + cx as u32) * sb.cb_w).max(sb.x0);
-                let bx1 = ((sb.cb_x0 + cx as u32 + 1) * sb.cb_w).min(sb.x1);
-                let cw = bx1.saturating_sub(bx0) as usize;
-                if cw == 0 || ch == 0 {
-                    continue;
-                }
-                let cb = &sb.cbs[idx];
-                if cb.total_passes == 0 {
-                    continue;
-                }
-                let (vals, _) = decode_codeblock(cw, ch, zc_sb, cb_style, num_bps, cb);
-                let ox = (bx0 - sb.x0) as usize;
-                let oy = (by0 - sb.y0) as usize;
-                for y in 0..ch {
-                    let dst_row = (oy + y) * sw + ox;
-                    let src_row = y * cw;
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            vals.as_ptr().add(src_row),
-                            (out_ptr as *mut i32).add(dst_row),
-                            cw,
-                        );
-                    }
-                }
-            }
-        });
-        return out;
-    }
-    for cy in 0..sb.ncby {
-        let by0 = ((sb.cb_y0 + cy as u32) * sb.cb_h).max(sb.y0);
-        let by1 = ((sb.cb_y0 + cy as u32 + 1) * sb.cb_h).min(sb.y1);
-        let ch = by1.saturating_sub(by0) as usize;
-        for cx in 0..sb.ncbx {
-            let bx0 = ((sb.cb_x0 + cx as u32) * sb.cb_w).max(sb.x0);
-            let bx1 = ((sb.cb_x0 + cx as u32 + 1) * sb.cb_w).min(sb.x1);
-            let cw = bx1.saturating_sub(bx0) as usize;
-            if cw == 0 || ch == 0 {
-                continue;
-            }
-            let cb = &sb.cbs[cy * sb.ncbx + cx];
-            if cb.total_passes == 0 {
-                continue;
-            }
-            let (vals, _) = decode_codeblock(cw, ch, zc_sb, cb_style, num_bps, cb);
-            let ox = (bx0 - sb.x0) as usize;
-            let oy = (by0 - sb.y0) as usize;
-            for y in 0..ch {
-                let dst_row = (oy + y) * sw + ox;
-                let src_row = y * cw;
-                out[dst_row..dst_row + cw].copy_from_slice(&vals[src_row..src_row + cw]);
-            }
+    let n = cw * ch;
+    let mut stack_buf = [0i32; 4096];
+    let mut heap_buf: Vec<i32> = Vec::new();
+    let vals: &mut [i32] = if n <= 4096 {
+        &mut stack_buf[..n]
+    } else {
+        heap_buf.resize(n, 0);
+        &mut heap_buf
+    };
+    let _ = decode_codeblock_into(cw, ch, zc_sb, cb_style, num_bps, cb, vals);
+    let ox = (bx0 - sb.x0) as usize;
+    let oy = (by0 - sb.y0) as usize;
+    for y in 0..ch {
+        let dst_row = (oy + y) * sw + ox;
+        let src_row = y * cw;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                vals.as_ptr().add(src_row),
+                (out_ptr as *mut i32).add(dst_row),
+                cw,
+            );
         }
     }
-    out
 }
 
-fn decode_subband_f64(sb: &SubbandGeom, cb_style: u8, bpc: u8) -> Vec<f64> {
-    let sw = sb.x1.saturating_sub(sb.x0) as usize;
-    let sh = sb.y1.saturating_sub(sb.y0) as usize;
-    let mut out = vec![0.0f64; sw * sh];
-    if sw == 0 || sh == 0 {
-        return out;
+fn decode_cb_to_f32(sb: &SubbandGeom, idx: usize, cb_style: u8, bpc: u8, out_ptr: usize, sw: usize) {
+    let cy = idx / sb.ncbx;
+    let cx = idx - cy * sb.ncbx;
+    let by0 = ((sb.cb_y0 + cy as u32) * sb.cb_h).max(sb.y0);
+    let by1 = ((sb.cb_y0 + cy as u32 + 1) * sb.cb_h).min(sb.y1);
+    let ch = by1.saturating_sub(by0) as usize;
+    let bx0 = ((sb.cb_x0 + cx as u32) * sb.cb_w).max(sb.x0);
+    let bx1 = ((sb.cb_x0 + cx as u32 + 1) * sb.cb_w).min(sb.x1);
+    let cw = bx1.saturating_sub(bx0) as usize;
+    if cw == 0 || ch == 0 {
+        return;
+    }
+    let cb = &sb.cbs[idx];
+    if cb.total_passes == 0 {
+        return;
     }
     let zc_sb = match sb.subband_type {
         0 => 0,
@@ -1843,100 +2139,190 @@ fn decode_subband_f64(sb: &SubbandGeom, cb_style: u8, bpc: u8) -> Vec<f64> {
         _ => 3,
     };
     let gain_log2: i32 = match sb.subband_type {
-        0 => 0,     // LL
-        1 | 2 => 1, // HL, LH
-        _ => 2,     // HH
+        0 => 0,
+        1 | 2 => 1,
+        _ => 2,
     };
     let num_bps = (sb.guard_bits as u32 + sb.step_exp as u32).saturating_sub(1);
-    let delta = 2.0f64.powi(bpc as i32 + gain_log2 - sb.step_exp as i32)
-        * (1.0 + sb.step_mant as f64 / 2048.0);
-
-    let ncb_total = sb.ncbx * sb.ncby;
-    if ncb_total >= 2 && crate::pool::available_threads() >= 2 {
-        let out_ptr = out.as_mut_ptr() as usize;
-        let n_threads = crate::pool::available_threads().min(ncb_total);
-        let per = (ncb_total + n_threads - 1) / n_threads;
-        let n_jobs = (ncb_total + per - 1) / per;
-        crate::pool::parallel_for(n_jobs, |tid| {
-            let start = tid * per;
-            let end = (start + per).min(ncb_total);
-            for idx in start..end {
-                let cy = idx / sb.ncbx;
-                let cx = idx - cy * sb.ncbx;
-                let by0 = ((sb.cb_y0 + cy as u32) * sb.cb_h).max(sb.y0);
-                let by1 = ((sb.cb_y0 + cy as u32 + 1) * sb.cb_h).min(sb.y1);
-                let ch = by1.saturating_sub(by0) as usize;
-                let bx0 = ((sb.cb_x0 + cx as u32) * sb.cb_w).max(sb.x0);
-                let bx1 = ((sb.cb_x0 + cx as u32 + 1) * sb.cb_w).min(sb.x1);
-                let cw = bx1.saturating_sub(bx0) as usize;
-                if cw == 0 || ch == 0 {
-                    continue;
-                }
-                let cb = &sb.cbs[idx];
-                if cb.total_passes == 0 {
-                    continue;
-                }
-                let (vals, lowest_bp) = decode_codeblock(cw, ch, zc_sb, cb_style, num_bps, cb);
-                let mid = if lowest_bp > 0 { 0.5 * (1u64 << lowest_bp) as f64 } else { 0.0 };
-                let ox = (bx0 - sb.x0) as usize;
-                let oy = (by0 - sb.y0) as usize;
-                for y in 0..ch {
-                    let dst_row = (oy + y) * sw + ox;
-                    let src_row = y * cw;
-                    unsafe {
-                        let dst = std::slice::from_raw_parts_mut(
-                            (out_ptr as *mut f64).add(dst_row),
-                            cw,
-                        );
-                        for x in 0..cw {
-                            let v = vals[src_row + x];
-                            if v > 0 {
-                                dst[x] = (v as f64 + mid) * delta;
-                            } else if v < 0 {
-                                dst[x] = (v as f64 - mid) * delta;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        return out;
-    }
-
-    for cy in 0..sb.ncby {
-        let by0 = ((sb.cb_y0 + cy as u32) * sb.cb_h).max(sb.y0);
-        let by1 = ((sb.cb_y0 + cy as u32 + 1) * sb.cb_h).min(sb.y1);
-        let ch = by1.saturating_sub(by0) as usize;
-        for cx in 0..sb.ncbx {
-            let bx0 = ((sb.cb_x0 + cx as u32) * sb.cb_w).max(sb.x0);
-            let bx1 = ((sb.cb_x0 + cx as u32 + 1) * sb.cb_w).min(sb.x1);
-            let cw = bx1.saturating_sub(bx0) as usize;
-            if cw == 0 || ch == 0 {
-                continue;
-            }
-            let cb = &sb.cbs[cy * sb.ncbx + cx];
-            if cb.total_passes == 0 {
-                continue;
-            }
-            let (vals, lowest_bp) = decode_codeblock(cw, ch, zc_sb, cb_style, num_bps, cb);
-            let mid = if lowest_bp > 0 { 0.5 * (1u64 << lowest_bp) as f64 } else { 0.0 };
-            let ox = (bx0 - sb.x0) as usize;
-            let oy = (by0 - sb.y0) as usize;
-            for y in 0..ch {
-                let dst_row = (oy + y) * sw + ox;
-                let src_row = y * cw;
-                for x in 0..cw {
-                    let v = vals[src_row + x];
-                    if v > 0 {
-                        out[dst_row + x] = (v as f64 + mid) * delta;
-                    } else if v < 0 {
-                        out[dst_row + x] = (v as f64 - mid) * delta;
-                    }
+    let delta = (2.0f64.powi(bpc as i32 + gain_log2 - sb.step_exp as i32)
+        * (1.0 + sb.step_mant as f64 / 2048.0)) as f32;
+    let n = cw * ch;
+    let mut stack_buf = [0i32; 4096];
+    let mut heap_buf: Vec<i32> = Vec::new();
+    let vals: &mut [i32] = if n <= 4096 {
+        &mut stack_buf[..n]
+    } else {
+        heap_buf.resize(n, 0);
+        &mut heap_buf
+    };
+    let lowest_bp = decode_codeblock_into(cw, ch, zc_sb, cb_style, num_bps, cb, vals);
+    let mid = if lowest_bp > 0 { 0.5 * (1u64 << lowest_bp) as f32 } else { 0.0 };
+    let ox = (bx0 - sb.x0) as usize;
+    let oy = (by0 - sb.y0) as usize;
+    for y in 0..ch {
+        let dst_row = (oy + y) * sw + ox;
+        let src_row = y * cw;
+        unsafe {
+            let dst = std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(dst_row), cw);
+            for x in 0..cw {
+                let v = vals[src_row + x];
+                if v > 0 {
+                    dst[x] = (v as f32 + mid) * delta;
+                } else if v < 0 {
+                    dst[x] = (v as f32 - mid) * delta;
                 }
             }
         }
     }
+}
+
+fn decode_subband_i32(sb: &SubbandGeom, cb_style: u8) -> Vec<i32> {
+    let sw = sb.x1.saturating_sub(sb.x0) as usize;
+    let sh = sb.y1.saturating_sub(sb.y0) as usize;
+    let mut out = vec![0i32; sw * sh];
+    if sw == 0 || sh == 0 {
+        return out;
+    }
+    let out_ptr = out.as_mut_ptr() as usize;
+    let ncb = sb.ncbx * sb.ncby;
+    if ncb >= 4 && crate::pool::available_threads() >= 2 {
+        crate::pool::parallel_for(ncb, |idx| {
+            decode_cb_to_i32(sb, idx, cb_style, out_ptr, sw);
+        });
+    } else {
+        for idx in 0..ncb {
+            decode_cb_to_i32(sb, idx, cb_style, out_ptr, sw);
+        }
+    }
     out
+}
+
+fn decode_subband_f32(sb: &SubbandGeom, cb_style: u8, bpc: u8) -> Vec<f32> {
+    let sw = sb.x1.saturating_sub(sb.x0) as usize;
+    let sh = sb.y1.saturating_sub(sb.y0) as usize;
+    let mut out = vec![0.0f32; sw * sh];
+    if sw == 0 || sh == 0 {
+        return out;
+    }
+    let out_ptr = out.as_mut_ptr() as usize;
+    let ncb = sb.ncbx * sb.ncby;
+    if ncb >= 4 && crate::pool::available_threads() >= 2 {
+        crate::pool::parallel_for(ncb, |idx| {
+            decode_cb_to_f32(sb, idx, cb_style, bpc, out_ptr, sw);
+        });
+    } else {
+        for idx in 0..ncb {
+            decode_cb_to_f32(sb, idx, cb_style, bpc, out_ptr, sw);
+        }
+    }
+    out
+}
+
+/// Decode HL + LH + HH subbands of one resolution level in ONE dynamic work-stealing `parallel_for`!
+fn decode_3_subbands_i32(
+    s0: &SubbandGeom,
+    s1: &SubbandGeom,
+    s2: &SubbandGeom,
+    cb_style: u8,
+) -> (Vec<i32>, Vec<i32>, Vec<i32>) {
+    let sw0 = s0.x1.saturating_sub(s0.x0) as usize;
+    let sh0 = s0.y1.saturating_sub(s0.y0) as usize;
+    let sw1 = s1.x1.saturating_sub(s1.x0) as usize;
+    let sh1 = s1.y1.saturating_sub(s1.y0) as usize;
+    let sw2 = s2.x1.saturating_sub(s2.x0) as usize;
+    let sh2 = s2.y1.saturating_sub(s2.y0) as usize;
+    let mut o0 = vec![0i32; sw0 * sh0];
+    let mut o1 = vec![0i32; sw1 * sh1];
+    let mut o2 = vec![0i32; sw2 * sh2];
+    let mut jobs: Vec<(u8, usize)> = Vec::with_capacity(
+        s0.ncbx * s0.ncby + s1.ncbx * s1.ncby + s2.ncbx * s2.ncby,
+    );
+    if sw0 > 0 && sh0 > 0 {
+        for i in 0..(s0.ncbx * s0.ncby) {
+            if s0.cbs[i].total_passes > 0 { jobs.push((0, i)); }
+        }
+    }
+    if sw1 > 0 && sh1 > 0 {
+        for i in 0..(s1.ncbx * s1.ncby) {
+            if s1.cbs[i].total_passes > 0 { jobs.push((1, i)); }
+        }
+    }
+    if sw2 > 0 && sh2 > 0 {
+        for i in 0..(s2.ncbx * s2.ncby) {
+            if s2.cbs[i].total_passes > 0 { jobs.push((2, i)); }
+        }
+    }
+    let ptrs = [o0.as_mut_ptr() as usize, o1.as_mut_ptr() as usize, o2.as_mut_ptr() as usize];
+    let sws = [sw0, sw1, sw2];
+    let sbs = [s0, s1, s2];
+    if jobs.len() >= 4 && crate::pool::available_threads() >= 2 {
+        let jobs_ref = &jobs;
+        crate::pool::parallel_for(jobs_ref.len(), |ji| {
+            let (which, idx) = jobs_ref[ji];
+            let w = which as usize;
+            decode_cb_to_i32(sbs[w], idx, cb_style, ptrs[w], sws[w]);
+        });
+    } else {
+        for &(which, idx) in &jobs {
+            let w = which as usize;
+            decode_cb_to_i32(sbs[w], idx, cb_style, ptrs[w], sws[w]);
+        }
+    }
+    (o0, o1, o2)
+}
+
+/// Decode HL + LH + HH subbands (`f32`) of one resolution level in ONE dynamic work-stealing `parallel_for`!
+fn decode_3_subbands_f32(
+    s0: &SubbandGeom,
+    s1: &SubbandGeom,
+    s2: &SubbandGeom,
+    cb_style: u8,
+    bpc: u8,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let sw0 = s0.x1.saturating_sub(s0.x0) as usize;
+    let sh0 = s0.y1.saturating_sub(s0.y0) as usize;
+    let sw1 = s1.x1.saturating_sub(s1.x0) as usize;
+    let sh1 = s1.y1.saturating_sub(s1.y0) as usize;
+    let sw2 = s2.x1.saturating_sub(s2.x0) as usize;
+    let sh2 = s2.y1.saturating_sub(s2.y0) as usize;
+    let mut o0 = vec![0.0f32; sw0 * sh0];
+    let mut o1 = vec![0.0f32; sw1 * sh1];
+    let mut o2 = vec![0.0f32; sw2 * sh2];
+    let mut jobs: Vec<(u8, usize)> = Vec::with_capacity(
+        s0.ncbx * s0.ncby + s1.ncbx * s1.ncby + s2.ncbx * s2.ncby,
+    );
+    if sw0 > 0 && sh0 > 0 {
+        for i in 0..(s0.ncbx * s0.ncby) {
+            if s0.cbs[i].total_passes > 0 { jobs.push((0, i)); }
+        }
+    }
+    if sw1 > 0 && sh1 > 0 {
+        for i in 0..(s1.ncbx * s1.ncby) {
+            if s1.cbs[i].total_passes > 0 { jobs.push((1, i)); }
+        }
+    }
+    if sw2 > 0 && sh2 > 0 {
+        for i in 0..(s2.ncbx * s2.ncby) {
+            if s2.cbs[i].total_passes > 0 { jobs.push((2, i)); }
+        }
+    }
+    let ptrs = [o0.as_mut_ptr() as usize, o1.as_mut_ptr() as usize, o2.as_mut_ptr() as usize];
+    let sws = [sw0, sw1, sw2];
+    let sbs = [s0, s1, s2];
+    if jobs.len() >= 4 && crate::pool::available_threads() >= 2 {
+        let jobs_ref = &jobs;
+        crate::pool::parallel_for(jobs_ref.len(), |ji| {
+            let (which, idx) = jobs_ref[ji];
+            let w = which as usize;
+            decode_cb_to_f32(sbs[w], idx, cb_style, bpc, ptrs[w], sws[w]);
+        });
+    } else {
+        for &(which, idx) in &jobs {
+            let w = which as usize;
+            decode_cb_to_f32(sbs[w], idx, cb_style, bpc, ptrs[w], sws[w]);
+        }
+    }
+    (o0, o1, o2)
 }
 
 /// Reconstruct one tile-component up to resolution `target_res` (`<= num_decomp`) via 2D inverse DWT.
@@ -1945,7 +2331,7 @@ fn reconstruct_component(
     cod: &CodingParams,
     bpc: u8,
     target_res: usize,
-) -> (usize, usize, Vec<f64>) {
+) -> (usize, usize, Vec<f32>) {
     if res_list.is_empty() {
         return (0, 0, Vec::new());
     }
@@ -1967,112 +2353,100 @@ fn reconstruct_component(
                 ll_h = nh;
                 continue;
             }
-            let hl = decode_subband_i32(&rg.subbands[0], cod.cb_style);
-            let lh = decode_subband_i32(&rg.subbands[1], cod.cb_style);
-            let hh = decode_subband_i32(&rg.subbands[2], cod.cb_style);
+            let (hl, lh, hh) = decode_3_subbands_i32(
+                &rg.subbands[0],
+                &rg.subbands[1],
+                &rg.subbands[2],
+                cod.cb_style,
+            );
             let hl_w = rg.subbands[0].x1.saturating_sub(rg.subbands[0].x0) as usize;
             let lh_h = rg.subbands[1].y1.saturating_sub(rg.subbands[1].y0) as usize;
             let cas_x = (rg.x0 & 1) as usize;
             let cas_y = (rg.y0 & 1) as usize;
 
-            // Horizontal 1D IDWT on low-y rows (LL+HL -> top) and high-y rows (LH+HH -> bottom)
-            let mut top = vec![0i32; ll_h * nw];
-            let mut bot = vec![0i32; lh_h * nw];
-            if nw * nh >= 32_768 && ll_h >= 16 {
-                let n_threads = crate::pool::num_threads();
+            // Combined single-barrier Horizontal 1D IDWT (top + bot)
+            let mut top = Vec::with_capacity(ll_h * nw);
+            unsafe { top.set_len(ll_h * nw); }
+            let mut bot = Vec::with_capacity(lh_h * nw);
+            unsafe { bot.set_len(lh_h * nw); }
+            let tot_rows = ll_h + lh_h;
+            if nw * nh >= 65_536 && tot_rows >= 32 && crate::pool::available_threads() >= 2 {
+                let n_threads = crate::pool::available_threads().min(tot_rows);
+                let rpb = (tot_rows + n_threads - 1) / n_threads;
+                let nb = (tot_rows + rpb - 1) / rpb;
                 let ll_ref = &ll;
                 let hl_ref = &hl;
                 let lh_ref = &lh;
                 let hh_ref = &hh;
                 let top_ptr = top.as_mut_ptr() as usize;
                 let bot_ptr = bot.as_mut_ptr() as usize;
-                let rows_t = (ll_h + n_threads - 1) / n_threads;
-                let n_bt = (ll_h + rows_t - 1) / rows_t;
-                crate::pool::parallel_for(n_bt, |tid| {
-                    let y0 = tid * rows_t;
-                    let y1 = (y0 + rows_t).min(ll_h);
-                    for y in y0..y1 {
-                        let l_row = &ll_ref[y * ll_w..(y + 1) * ll_w];
-                        let h_row = &hl_ref[y * hl_w..(y + 1) * hl_w];
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut((top_ptr as *mut i32).add(y * nw), nw)
-                        };
-                        idwt_1d_53(l_row, h_row, dst, cas_x);
-                    }
-                });
-                let rows_b = (lh_h + n_threads - 1) / n_threads;
-                let n_bb = (lh_h + rows_b - 1) / rows_b;
-                crate::pool::parallel_for(n_bb, |tid| {
-                    let y0 = tid * rows_b;
-                    let y1 = (y0 + rows_b).min(lh_h);
-                    for y in y0..y1 {
-                        let l_row = &lh_ref[y * ll_w..(y + 1) * ll_w];
-                        let h_row = &hh_ref[y * hl_w..(y + 1) * hl_w];
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut((bot_ptr as *mut i32).add(y * nw), nw)
-                        };
-                        idwt_1d_53(l_row, h_row, dst, cas_x);
-                    }
-                });
-            } else {
-                for y in 0..ll_h {
-                    let l_row = &ll[y * ll_w..(y + 1) * ll_w];
-                    let h_row = &hl[y * hl_w..(y + 1) * hl_w];
-                    idwt_1d_53(l_row, h_row, &mut top[y * nw..(y + 1) * nw], cas_x);
-                }
-                for y in 0..lh_h {
-                    let l_row = &lh[y * ll_w..(y + 1) * ll_w];
-                    let h_row = &hh[y * hl_w..(y + 1) * hl_w];
-                    idwt_1d_53(l_row, h_row, &mut bot[y * nw..(y + 1) * nw], cas_x);
-                }
-            }
-            // Vertical 1D IDWT per column
-            let mut next = vec![0i32; nh * nw];
-            if nw * nh >= 32_768 && nw >= 32 {
-                let n_threads = crate::pool::num_threads().min(nw);
-                let cols_per = (nw + n_threads - 1) / n_threads;
-                let n_bands = (nw + cols_per - 1) / cols_per;
-                let top_ref = &top;
-                let bot_ref = &bot;
-                let next_ptr = next.as_mut_ptr() as usize;
-                crate::pool::parallel_for(n_bands, |tid| {
-                    let x0 = tid * cols_per;
-                    let x1 = (x0 + cols_per).min(nw);
-                    let mut col_l = vec![0i32; ll_h];
-                    let mut col_h = vec![0i32; lh_h];
-                    let mut col_out = vec![0i32; nh];
-                    for x in x0..x1 {
-                        for y in 0..ll_h { col_l[y] = top_ref[y * nw + x]; }
-                        for y in 0..lh_h { col_h[y] = bot_ref[y * nw + x]; }
-                        idwt_1d_53(&col_l, &col_h, &mut col_out, cas_y);
-                        unsafe {
-                            let base = next_ptr as *mut i32;
-                            for y in 0..nh {
-                                *base.add(y * nw + x) = col_out[y];
-                            }
+                crate::pool::parallel_for(nb, |tid| {
+                    let y0 = tid * rpb;
+                    let y1 = (y0 + rpb).min(tot_rows);
+                    for ry in y0..y1 {
+                        if ry < ll_h {
+                            let l_row = &ll_ref[ry * ll_w..(ry + 1) * ll_w];
+                            let h_row = &hl_ref[ry * hl_w..(ry + 1) * hl_w];
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut((top_ptr as *mut i32).add(ry * nw), nw)
+                            };
+                            idwt_1d_53(l_row, h_row, dst, cas_x);
+                        } else {
+                            let y = ry - ll_h;
+                            let l_row = &lh_ref[y * ll_w..(y + 1) * ll_w];
+                            let h_row = &hh_ref[y * hl_w..(y + 1) * hl_w];
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut((bot_ptr as *mut i32).add(y * nw), nw)
+                            };
+                            idwt_1d_53(l_row, h_row, dst, cas_x);
                         }
                     }
                 });
             } else {
-                let mut col_l = vec![0i32; ll_h];
-                let mut col_h = vec![0i32; lh_h];
-                let mut col_out = vec![0i32; nh];
-                for x in 0..nw {
-                    for y in 0..ll_h { col_l[y] = top[y * nw + x]; }
-                    for y in 0..lh_h { col_h[y] = bot[y * nw + x]; }
-                    idwt_1d_53(&col_l, &col_h, &mut col_out, cas_y);
-                    for y in 0..nh { next[y * nw + x] = col_out[y]; }
+                for y in 0..ll_h {
+                    idwt_1d_53(
+                        &ll[y * ll_w..(y + 1) * ll_w],
+                        &hl[y * hl_w..(y + 1) * hl_w],
+                        &mut top[y * nw..(y + 1) * nw],
+                        cas_x,
+                    );
                 }
+                for y in 0..lh_h {
+                    idwt_1d_53(
+                        &lh[y * ll_w..(y + 1) * ll_w],
+                        &hh[y * hl_w..(y + 1) * hl_w],
+                        &mut bot[y * nw..(y + 1) * nw],
+                        cas_x,
+                    );
+                }
+            }
+            // Cache-resident row-wise vertical 5-3 IDWT
+            let mut next = Vec::with_capacity(nh * nw);
+            unsafe { next.set_len(nh * nw); }
+            let next_ptr = next.as_mut_ptr() as usize;
+            if nw * nh >= 65_536 && nw >= 64 && crate::pool::available_threads() >= 2 {
+                let n_threads = crate::pool::available_threads().min(nw / 32).max(1);
+                let cols_per = (nw + n_threads - 1) / n_threads;
+                let n_bands = (nw + cols_per - 1) / cols_per;
+                let top_ref = &top;
+                let bot_ref = &bot;
+                crate::pool::parallel_for(n_bands, |tid| {
+                    let x0 = tid * cols_per;
+                    let x1 = (x0 + cols_per).min(nw);
+                    idwt_2d_vert_53_strip(top_ref, bot_ref, next_ptr, nw, ll_h, lh_h, nh, cas_y, x0, x1);
+                });
+            } else {
+                idwt_2d_vert_53_strip(&top, &bot, next_ptr, nw, ll_h, lh_h, nh, cas_y, 0, nw);
             }
             ll = next;
             ll_w = nw;
             ll_h = nh;
         }
-        let out_f: Vec<f64> = ll.into_iter().map(|v| v as f64).collect();
+        let out_f: Vec<f32> = ll.into_iter().map(|v| v as f32).collect();
         (ll_w, ll_h, out_f)
     } else {
-        // 9-7 Irreversible floating-point DWT
-        let mut ll = decode_subband_f64(&r0.subbands[0], cod.cb_style, bpc);
+        // 9-7 Irreversible floating-point DWT (`f32` SIMD + L1-tiled row-wise vertical lifting!)
+        let mut ll = decode_subband_f32(&r0.subbands[0], cod.cb_style, bpc);
         for r in 1..=tr {
             let rg = &res_list[r];
             let nw = rg.x1.saturating_sub(rg.x0) as usize;
@@ -2083,100 +2457,89 @@ fn reconstruct_component(
                 ll_h = nh;
                 continue;
             }
-            let hl = decode_subband_f64(&rg.subbands[0], cod.cb_style, bpc);
-            let lh = decode_subband_f64(&rg.subbands[1], cod.cb_style, bpc);
-            let hh = decode_subband_f64(&rg.subbands[2], cod.cb_style, bpc);
+            let (hl, lh, hh) = decode_3_subbands_f32(
+                &rg.subbands[0],
+                &rg.subbands[1],
+                &rg.subbands[2],
+                cod.cb_style,
+                bpc,
+            );
             let hl_w = rg.subbands[0].x1.saturating_sub(rg.subbands[0].x0) as usize;
             let lh_h = rg.subbands[1].y1.saturating_sub(rg.subbands[1].y0) as usize;
             let cas_x = (rg.x0 & 1) as usize;
             let cas_y = (rg.y0 & 1) as usize;
 
-            let mut top = vec![0.0f64; ll_h * nw];
-            let mut bot = vec![0.0f64; lh_h * nw];
-            if nw * nh >= 32_768 && ll_h >= 16 {
-                let n_threads = crate::pool::num_threads();
+            let mut top = Vec::with_capacity(ll_h * nw);
+            unsafe { top.set_len(ll_h * nw); }
+            let mut bot = Vec::with_capacity(lh_h * nw);
+            unsafe { bot.set_len(lh_h * nw); }
+            let tot_rows = ll_h + lh_h;
+            if nw * nh >= 65_536 && tot_rows >= 32 && crate::pool::available_threads() >= 2 {
+                let n_threads = crate::pool::available_threads().min(tot_rows);
+                let rpb = (tot_rows + n_threads - 1) / n_threads;
+                let nb = (tot_rows + rpb - 1) / rpb;
                 let ll_ref = &ll;
                 let hl_ref = &hl;
                 let lh_ref = &lh;
                 let hh_ref = &hh;
                 let top_ptr = top.as_mut_ptr() as usize;
                 let bot_ptr = bot.as_mut_ptr() as usize;
-                let rows_t = (ll_h + n_threads - 1) / n_threads;
-                let n_bt = (ll_h + rows_t - 1) / rows_t;
-                crate::pool::parallel_for(n_bt, |tid| {
-                    let y0 = tid * rows_t;
-                    let y1 = (y0 + rows_t).min(ll_h);
-                    for y in y0..y1 {
-                        let l_row = &ll_ref[y * ll_w..(y + 1) * ll_w];
-                        let h_row = &hl_ref[y * hl_w..(y + 1) * hl_w];
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut((top_ptr as *mut f64).add(y * nw), nw)
-                        };
-                        idwt_1d_97(l_row, h_row, dst, cas_x);
-                    }
-                });
-                let rows_b = (lh_h + n_threads - 1) / n_threads;
-                let n_bb = (lh_h + rows_b - 1) / rows_b;
-                crate::pool::parallel_for(n_bb, |tid| {
-                    let y0 = tid * rows_b;
-                    let y1 = (y0 + rows_b).min(lh_h);
-                    for y in y0..y1 {
-                        let l_row = &lh_ref[y * ll_w..(y + 1) * ll_w];
-                        let h_row = &hh_ref[y * hl_w..(y + 1) * hl_w];
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut((bot_ptr as *mut f64).add(y * nw), nw)
-                        };
-                        idwt_1d_97(l_row, h_row, dst, cas_x);
-                    }
-                });
-            } else {
-                for y in 0..ll_h {
-                    let l_row = &ll[y * ll_w..(y + 1) * ll_w];
-                    let h_row = &hl[y * hl_w..(y + 1) * hl_w];
-                    idwt_1d_97(l_row, h_row, &mut top[y * nw..(y + 1) * nw], cas_x);
-                }
-                for y in 0..lh_h {
-                    let l_row = &lh[y * ll_w..(y + 1) * ll_w];
-                    let h_row = &hh[y * hl_w..(y + 1) * hl_w];
-                    idwt_1d_97(l_row, h_row, &mut bot[y * nw..(y + 1) * nw], cas_x);
-                }
-            }
-            let mut next = vec![0.0f64; nh * nw];
-            if nw * nh >= 32_768 && nw >= 32 {
-                let n_threads = crate::pool::num_threads().min(nw);
-                let cols_per = (nw + n_threads - 1) / n_threads;
-                let n_bands = (nw + cols_per - 1) / cols_per;
-                let top_ref = &top;
-                let bot_ref = &bot;
-                let next_ptr = next.as_mut_ptr() as usize;
-                crate::pool::parallel_for(n_bands, |tid| {
-                    let x0 = tid * cols_per;
-                    let x1 = (x0 + cols_per).min(nw);
-                    let mut col_l = vec![0.0f64; ll_h];
-                    let mut col_h = vec![0.0f64; lh_h];
-                    let mut col_out = vec![0.0f64; nh];
-                    for x in x0..x1 {
-                        for y in 0..ll_h { col_l[y] = top_ref[y * nw + x]; }
-                        for y in 0..lh_h { col_h[y] = bot_ref[y * nw + x]; }
-                        idwt_1d_97(&col_l, &col_h, &mut col_out, cas_y);
-                        unsafe {
-                            let base = next_ptr as *mut f64;
-                            for y in 0..nh {
-                                *base.add(y * nw + x) = col_out[y];
-                            }
+                crate::pool::parallel_for(nb, |tid| {
+                    let y0 = tid * rpb;
+                    let y1 = (y0 + rpb).min(tot_rows);
+                    for ry in y0..y1 {
+                        if ry < ll_h {
+                            let l_row = &ll_ref[ry * ll_w..(ry + 1) * ll_w];
+                            let h_row = &hl_ref[ry * hl_w..(ry + 1) * hl_w];
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut((top_ptr as *mut f32).add(ry * nw), nw)
+                            };
+                            idwt_1d_97_f32(l_row, h_row, dst, cas_x);
+                        } else {
+                            let y = ry - ll_h;
+                            let l_row = &lh_ref[y * ll_w..(y + 1) * ll_w];
+                            let h_row = &hh_ref[y * hl_w..(y + 1) * hl_w];
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut((bot_ptr as *mut f32).add(y * nw), nw)
+                            };
+                            idwt_1d_97_f32(l_row, h_row, dst, cas_x);
                         }
                     }
                 });
             } else {
-                let mut col_l = vec![0.0f64; ll_h];
-                let mut col_h = vec![0.0f64; lh_h];
-                let mut col_out = vec![0.0f64; nh];
-                for x in 0..nw {
-                    for y in 0..ll_h { col_l[y] = top[y * nw + x]; }
-                    for y in 0..lh_h { col_h[y] = bot[y * nw + x]; }
-                    idwt_1d_97(&col_l, &col_h, &mut col_out, cas_y);
-                    for y in 0..nh { next[y * nw + x] = col_out[y]; }
+                for y in 0..ll_h {
+                    idwt_1d_97_f32(
+                        &ll[y * ll_w..(y + 1) * ll_w],
+                        &hl[y * hl_w..(y + 1) * hl_w],
+                        &mut top[y * nw..(y + 1) * nw],
+                        cas_x,
+                    );
                 }
+                for y in 0..lh_h {
+                    idwt_1d_97_f32(
+                        &lh[y * ll_w..(y + 1) * ll_w],
+                        &hh[y * hl_w..(y + 1) * hl_w],
+                        &mut bot[y * nw..(y + 1) * nw],
+                        cas_x,
+                    );
+                }
+            }
+            let mut next = Vec::with_capacity(nh * nw);
+            unsafe { next.set_len(nh * nw); }
+            let next_ptr = next.as_mut_ptr() as usize;
+            if nw * nh >= 65_536 && nw >= 64 && crate::pool::available_threads() >= 2 {
+                let n_threads = crate::pool::available_threads().min(nw / 32).max(1);
+                let cols_per = (nw + n_threads - 1) / n_threads;
+                let n_bands = (nw + cols_per - 1) / cols_per;
+                let top_ref = &top;
+                let bot_ref = &bot;
+                crate::pool::parallel_for(n_bands, |tid| {
+                    let x0 = tid * cols_per;
+                    let x1 = (x0 + cols_per).min(nw);
+                    idwt_2d_vert_97_strip(top_ref, bot_ref, next_ptr, nw, ll_h, lh_h, nh, cas_y, x0, x1);
+                });
+            } else {
+                idwt_2d_vert_97_strip(&top, &bot, next_ptr, nw, ll_h, lh_h, nh, cas_y, 0, nw);
             }
             ll = next;
             ll_w = nw;
@@ -2541,10 +2904,10 @@ pub fn decode_jpx_image(
     let ntx = siz.num_tiles_x();
     let nty = siz.num_tiles_y();
     let single_tile = ntx == 1 && nty == 1;
-    let mut planes: Vec<Vec<f64>> = if single_tile {
+    let mut planes: Vec<Vec<f32>> = if single_tile {
         Vec::new()
     } else {
-        (0..ncomp).map(|_| vec![0.0f64; out_w * out_h]).collect()
+        (0..ncomp).map(|_| vec![0.0f32; out_w * out_h]).collect()
     };
     let ox_base = ceil_div_pow2(siz.xosiz, discard);
     let oy_base = ceil_div_pow2(siz.yosiz, discard);
@@ -2585,11 +2948,11 @@ pub fn decode_jpx_image(
 
             parse_tile_packets(&t.data, &cod_per_comp, &mut comps_res, &siz, tx0, ty0, tx1, ty1);
 
-            let mut tile_planes: Vec<(usize, usize, Vec<f64>)> = if ncomp >= 2
+            let mut tile_planes: Vec<(usize, usize, Vec<f32>)> = if ncomp >= 2
                 && (out_w as u64) * (out_h as u64) <= 600_000
                 && crate::pool::available_threads() >= 2
             {
-                let mut slots: Vec<(usize, usize, Vec<f64>)> = (0..ncomp)
+                let mut slots: Vec<(usize, usize, Vec<f32>)> = (0..ncomp)
                     .map(|_| (0usize, 0usize, Vec::new()))
                     .collect();
                 let slots_ptr = slots.as_mut_ptr() as usize;
@@ -2605,7 +2968,7 @@ pub fn decode_jpx_image(
                         tr,
                     );
                     unsafe {
-                        *(slots_ptr as *mut (usize, usize, Vec<f64>)).add(c) = p;
+                        *(slots_ptr as *mut (usize, usize, Vec<f32>)).add(c) = p;
                     }
                 });
                 slots
@@ -2641,9 +3004,9 @@ pub fn decode_jpx_image(
                             let g = y - ((cb + cr) >> 2);
                             let r = cr + g;
                             let b = cb + g;
-                            c0[i] = r as f64;
-                            c1[i] = g as f64;
-                            c2[i] = b as f64;
+                            c0[i] = r as f32;
+                            c1[i] = g as f32;
+                            c2[i] = b as f32;
                         }
                     } else {
                         // ICT (9-7 irreversible)
@@ -2651,9 +3014,9 @@ pub fn decode_jpx_image(
                             let y = c0[i];
                             let cb = c1[i];
                             let cr = c2[i];
-                            c0[i] = y + 1.402 * cr;
-                            c1[i] = y - 0.344136 * cb - 0.714136 * cr;
-                            c2[i] = y + 1.772 * cb;
+                            c0[i] = y + 1.402f32 * cr;
+                            c1[i] = y - 0.344136f32 * cb - 0.714136f32 * cr;
+                            c2[i] = y + 1.772f32 * cb;
                         }
                     }
                 }
@@ -2672,25 +3035,25 @@ pub fn decode_jpx_image(
                 for c in 0..ncomp {
                     let (cw, ch, mut vals) = std::mem::take(&mut take_planes[c]);
                     let ci = siz.comps[c];
-                    let max_val = ((1u64 << ci.bpc.min(16)) - 1) as f64;
-                    let shift = if ci.signed { 0.0 } else { (1u64 << (ci.bpc.min(16) - 1)) as f64 };
+                    let max_val = ((1u64 << ci.bpc.min(16)) - 1) as f32;
+                    let shift = if ci.signed { 0.0f32 } else { (1u64 << (ci.bpc.min(16) - 1)) as f32 };
                     if cw == out_w && ch == out_h && dst_tx0 == 0 && dst_ty0 == 0 && vals.len() == out_w * out_h {
                         if vals.len() >= 131_072 && crate::pool::available_threads() >= 2 {
                             let nt = crate::pool::available_threads();
                             let chunk = (vals.len() + nt - 1) / nt;
                             crate::pool::parallel_chunks_mut(&mut vals, chunk, |_, sl| {
                                 for v in sl.iter_mut() {
-                                    *v = (*v + shift).round().clamp(0.0, max_val);
+                                    *v = (*v + shift).clamp(0.0, max_val);
                                 }
                             });
                         } else {
                             for v in vals.iter_mut() {
-                                *v = (*v + shift).round().clamp(0.0, max_val);
+                                *v = (*v + shift).clamp(0.0, max_val);
                             }
                         }
                         planes.push(vals);
                     } else {
-                        let mut p = vec![0.0f64; out_w * out_h];
+                        let mut p = vec![0.0f32; out_w * out_h];
                         let tw = dst_tx1.saturating_sub(dst_tx0);
                         let th = dst_ty1.saturating_sub(dst_ty0);
                         if cw > 0 && ch > 0 && !vals.is_empty() && tw > 0 && th > 0 {
@@ -2700,7 +3063,7 @@ pub fn decode_jpx_image(
                                 let src_row = sy * cw;
                                 for dx in 0..tw {
                                     let sx = ((dx * cw) / tw).min(cw - 1);
-                                    p[dst_row + dx] = (vals[src_row + sx] + shift).round().clamp(0.0, max_val);
+                                    p[dst_row + dx] = (vals[src_row + sx] + shift).clamp(0.0, max_val);
                                 }
                             }
                         }
@@ -2714,8 +3077,8 @@ pub fn decode_jpx_image(
                         continue;
                     }
                     let ci = siz.comps[c];
-                    let max_val = ((1u64 << ci.bpc.min(16)) - 1) as f64;
-                    let shift = if ci.signed { 0.0 } else { (1u64 << (ci.bpc.min(16) - 1)) as f64 };
+                    let max_val = ((1u64 << ci.bpc.min(16)) - 1) as f32;
+                    let shift = if ci.signed { 0.0f32 } else { (1u64 << (ci.bpc.min(16) - 1)) as f32 };
                     let tw = dst_tx1.saturating_sub(dst_tx0);
                     let th = dst_ty1.saturating_sub(dst_ty0);
                     if tw == 0 || th == 0 {
@@ -2726,7 +3089,7 @@ pub fn decode_jpx_image(
                             let dst_row = (dst_ty0 + dy) * out_w + dst_tx0;
                             let src_row = dy * cw;
                             for dx in 0..tw {
-                                planes[c][dst_row + dx] = (vals[src_row + dx] + shift).round().clamp(0.0, max_val);
+                                planes[c][dst_row + dx] = (vals[src_row + dx] + shift).clamp(0.0, max_val);
                             }
                         }
                     } else {
@@ -2736,7 +3099,7 @@ pub fn decode_jpx_image(
                             let src_row = sy * cw;
                             for dx in 0..tw {
                                 let sx = ((dx * cw) / tw).min(cw - 1);
-                                let v = (vals[src_row + sx] + shift).round().clamp(0.0, max_val);
+                                let v = (vals[src_row + sx] + shift).clamp(0.0, max_val);
                                 planes[c][dst_row + dx] = v;
                             }
                         }
@@ -2763,10 +3126,10 @@ pub fn decode_jpx_image(
                         mapped.push(final_planes[ci].clone());
                     } else if mtyp == 1 && (pcol as usize) < pal.col_bits.len() {
                         mbpc = pal.col_bits[pcol as usize] as usize;
-                        let mut ch = vec![0.0f64; out_w * out_h];
+                        let mut ch = vec![0.0f32; out_w * out_h];
                         for (dst, &idx_f) in ch.iter_mut().zip(final_planes[ci].iter()) {
-                            let ei = (idx_f as usize).min(pal.entries.len() - 1);
-                            *dst = pal.entries[ei][pcol as usize] as f64;
+                            let ei = ((idx_f + 0.5) as usize).min(pal.entries.len() - 1);
+                            *dst = pal.entries[ei][pcol as usize] as f32;
                         }
                         mapped.push(ch);
                     }
@@ -2790,7 +3153,7 @@ pub fn decode_jpx_image(
             .collect();
         if !color_chans.is_empty() && color_chans.len() < final_planes.len() {
             if pdf_ncomp.map_or(true, |pn| pn == color_chans.len()) {
-                let filtered: Vec<Vec<f64>> = color_chans.into_iter().map(|i| final_planes[i].clone()).collect();
+                let filtered: Vec<Vec<f32>> = color_chans.into_iter().map(|i| final_planes[i].clone()).collect();
                 final_planes = filtered;
             }
         }
@@ -2804,24 +3167,24 @@ pub fn decode_jpx_image(
     // sYCC -> sRGB conversion (enum_cs == 18) when PDF didn't override ColorSpace
     let is_sycc = meta.enum_cs == Some(18);
     if is_sycc && pdf_ncomp.is_none() && final_planes.len() >= 3 {
-        let max_v = ((1u64 << final_bpc.min(16)) - 1) as f64;
-        let half = (1u64 << (final_bpc.min(16) - 1)) as f64;
+        let max_v = ((1u64 << final_bpc.min(16)) - 1) as f32;
+        let half = (1u64 << (final_bpc.min(16) - 1)) as f32;
         for i in 0..(out_w * out_h) {
             let y = final_planes[0][i];
             let cb = final_planes[1][i] - half;
             let cr = final_planes[2][i] - half;
-            final_planes[0][i] = (y + 1.402 * cr).round().clamp(0.0, max_v);
-            final_planes[1][i] = (y - 0.344136 * cb - 0.714136 * cr).round().clamp(0.0, max_v);
-            final_planes[2][i] = (y + 1.772 * cb).round().clamp(0.0, max_v);
+            final_planes[0][i] = (y + 1.402f32 * cr).clamp(0.0, max_v);
+            final_planes[1][i] = (y - 0.344136f32 * cb - 0.714136f32 * cr).clamp(0.0, max_v);
+            final_planes[2][i] = (y + 1.772f32 * cb).clamp(0.0, max_v);
         }
     }
 
     // Pack into interleaved byte buffer at `target_bpc` (matching PDF `/BitsPerComponent` if specified!)
     let out_ncomp = final_planes.len();
     let target_bpc = pdf_bpc.unwrap_or(final_bpc).clamp(1, 16);
-    let src_max = ((1u64 << final_bpc.min(16)) - 1).max(1) as f64;
-    let dst_max = ((1u64 << target_bpc) - 1) as f64;
-    let scale = if target_bpc == final_bpc { 1.0 } else { dst_max / src_max };
+    let src_max = ((1u64 << final_bpc.min(16)) - 1).max(1) as f32;
+    let dst_max = ((1u64 << target_bpc) - 1) as f32;
+    let scale = if target_bpc == final_bpc { 1.0f32 } else { dst_max / src_max };
 
     let row_bytes = (out_w * out_ncomp * target_bpc + 7) / 8;
     let total_bytes = row_bytes
@@ -2848,10 +3211,34 @@ pub fn decode_jpx_image(
                     let out_row = unsafe {
                         std::slice::from_raw_parts_mut((data_ptr as *mut u8).add(drow), row_bytes)
                     };
-                    for x in 0..out_w {
-                        for c in 0..out_ncomp {
-                            let v = (planes_ref[c][srow + x] * scale).round().clamp(0.0, 255.0) as u8;
-                            out_row[x * out_ncomp + c] = v;
+                    if out_ncomp == 4 {
+                        let p0 = &planes_ref[0][srow..srow + out_w];
+                        let p1 = &planes_ref[1][srow..srow + out_w];
+                        let p2 = &planes_ref[2][srow..srow + out_w];
+                        let p3 = &planes_ref[3][srow..srow + out_w];
+                        for x in 0..out_w {
+                            let o = x * 4;
+                            out_row[o] = (p0[x] * scale + 0.5).clamp(0.0, 255.0) as u8;
+                            out_row[o + 1] = (p1[x] * scale + 0.5).clamp(0.0, 255.0) as u8;
+                            out_row[o + 2] = (p2[x] * scale + 0.5).clamp(0.0, 255.0) as u8;
+                            out_row[o + 3] = (p3[x] * scale + 0.5).clamp(0.0, 255.0) as u8;
+                        }
+                    } else if out_ncomp == 3 {
+                        let p0 = &planes_ref[0][srow..srow + out_w];
+                        let p1 = &planes_ref[1][srow..srow + out_w];
+                        let p2 = &planes_ref[2][srow..srow + out_w];
+                        for x in 0..out_w {
+                            let o = x * 3;
+                            out_row[o] = (p0[x] * scale + 0.5).clamp(0.0, 255.0) as u8;
+                            out_row[o + 1] = (p1[x] * scale + 0.5).clamp(0.0, 255.0) as u8;
+                            out_row[o + 2] = (p2[x] * scale + 0.5).clamp(0.0, 255.0) as u8;
+                        }
+                    } else {
+                        for x in 0..out_w {
+                            for c in 0..out_ncomp {
+                                out_row[x * out_ncomp + c] =
+                                    (planes_ref[c][srow + x] * scale + 0.5).clamp(0.0, 255.0) as u8;
+                            }
                         }
                     }
                 }
@@ -2862,7 +3249,7 @@ pub fn decode_jpx_image(
                 let srow = y * out_w;
                 for x in 0..out_w {
                     for c in 0..out_ncomp {
-                        let v = (final_planes[c][srow + x] * scale).round().clamp(0.0, 255.0) as u8;
+                        let v = (final_planes[c][srow + x] * scale + 0.5).clamp(0.0, 255.0) as u8;
                         data[drow + x * out_ncomp + c] = v;
                     }
                 }
@@ -2874,7 +3261,7 @@ pub fn decode_jpx_image(
             let srow = y * out_w;
             for x in 0..out_w {
                 for c in 0..out_ncomp {
-                    let v = (final_planes[c][srow + x] * scale).round().clamp(0.0, 65535.0) as u16;
+                    let v = (final_planes[c][srow + x] * scale + 0.5).clamp(0.0, 65535.0) as u16;
                     let off = drow + (x * out_ncomp + c) * 2;
                     data[off] = (v >> 8) as u8;
                     data[off + 1] = (v & 0xFF) as u8;
@@ -2890,7 +3277,7 @@ pub fn decode_jpx_image(
             let mut bit_pos = 0usize;
             for x in 0..out_w {
                 for c in 0..out_ncomp {
-                    let v = ((final_planes[c][srow + x] * scale).round().clamp(0.0, dst_max) as u32) & mask;
+                    let v = ((final_planes[c][srow + x] * scale + 0.5).clamp(0.0, dst_max) as u32) & mask;
                     for b in (0..target_bpc).rev() {
                         if ((v >> b) & 1) != 0 {
                             data[drow + (bit_pos >> 3)] |= 1u8 << (7 - (bit_pos & 7));

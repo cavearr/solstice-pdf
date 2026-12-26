@@ -97,6 +97,9 @@ pub struct RenderCache {
     pub fonts: HashMap<u32, Arc<PdfFont>>,
     /// Keyed by `(form_obj_num, target_w, target_h, inherited_state_hash)` for isolated transparency group Forms (`fractal`, `infinito`).
     pub isolated_forms: HashMap<(u32, usize, usize, u64), Arc<CachedFormSurface>>,
+    /// Tracks `obj_num`s of isolated Forms already invoked once, so one-shot Forms never pay
+    /// 3.5× oversampling + mipmap pyramid construction while repeated DAG Forms (`fractal`, `infinito`) cache immediately!
+    pub seen_isolated_forms: std::collections::HashSet<u32>,
     /// Keyed by `(form_obj_num, page_w, page_h, ctm_q, inherited_state_hash)` for shared page-level Form stamps (`pergamino`).
     pub page_forms: HashMap<(u32, usize, usize, [i64; 6], u64), Arc<CompactStamp>>,
     /// Subpixel-quantized glyph alpha mask cache `(font_ptr, key, sx_q, sy_q, sub_x, sub_y)`.

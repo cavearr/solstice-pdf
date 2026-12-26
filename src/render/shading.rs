@@ -747,16 +747,18 @@ fn paint_type3(
 
     let inv_2a = if a.abs() >= 1e-12 { 1.0 / (2.0 * a) } else { 0.0 };
 
-    // Parallel multi-core Type 3 radial shading for large regions (including SoftMask radial shadings!)
+    // Parallel multi-core Type 3 radial shading for large regions (including non-isolated groups & SoftMask radial shadings!)
     if let Some(ref tbl) = lut {
         if bw.saturating_mul(bh) >= 32_768
             && bh >= 16
-            && surface.isolated
             && !surface.knockout
             && mode == BlendMode::Normal
             && crate::pool::available_threads() >= 2
         {
             surface.ensure_bg();
+            if !surface.isolated {
+                surface.promote_to_f32();
+            }
             let is_rgb8 = surface.rgb8.is_some();
             let premul = surface.premul;
             let surf_ptr: usize = if let Some(ref mut rgb8) = surface.rgb8 {
@@ -765,6 +767,10 @@ fn paint_type3(
                 surface.mark_dirty_rows(bbox[1], bbox[3]);
                 surface.pixels.as_mut_ptr() as usize
             };
+            let ga_ptr: usize = surface
+                .group_alpha
+                .as_mut()
+                .map_or(0usize, |v| v.as_mut_ptr() as usize);
             let nt = crate::pool::available_threads().min(bh);
             let rpb = (bh + nt - 1) / nt;
             let nb = (bh + rpb - 1) / rpb;
@@ -796,6 +802,10 @@ fn paint_type3(
                         unsafe {
                             let d = &mut *(surf_ptr as *mut [f32; 4]).add(idx);
                             crate::render::blend::blend_f32_pixel(d, rgb, a_s, premul);
+                            if ga_ptr != 0 {
+                                let ga = &mut *(ga_ptr as *mut f32).add(idx);
+                                *ga = *ga + a_s - *ga * a_s;
+                            }
                         }
                     }
                 };

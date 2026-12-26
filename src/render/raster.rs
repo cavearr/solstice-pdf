@@ -877,7 +877,7 @@ pub fn fill_surface_solid(
         && surface.group_alpha.is_none();
 
     if fast_normal {
-        if opacity < 0.999 {
+        if opacity < 0.04 {
             surface.promote_to_f32();
         } else {
             surface.ensure_bg();
@@ -1007,6 +1007,91 @@ pub fn fill_surface_solid(
         return;
     }
 
+    // Parallel 10-core `f32` compositing for large non-knockout masks (non-isolated groups, non-Normal blends, SMasks!)
+    let bh = mask.y1 - mask.y0;
+    if !surface.knockout
+        && bw.saturating_mul(bh) >= 32_768
+        && bh >= 16
+        && crate::pool::available_threads() >= 2
+    {
+        surface.promote_to_f32();
+        surface.dirty_y0 = 0;
+        surface.dirty_y1 = surface.height;
+        let nt = crate::pool::available_threads().min(bh);
+        let rpb = (bh + nt - 1) / nt;
+        let nb = (bh + rpb - 1) / rpb;
+        let cov_ref = &mask.cov;
+        let x0 = mask.x0;
+        let x1 = mask.x1;
+        let y0 = mask.y0;
+        let dst_ptr = surface.pixels.as_mut_ptr() as usize;
+        let ga_ptr = surface
+            .group_alpha
+            .as_mut()
+            .map_or(0usize, |v| v.as_mut_ptr() as usize);
+        let q_base = opacity.clamp(0.0, 1.0);
+        crate::pool::parallel_for(nb, |tid| {
+            let r_start = tid * rpb;
+            let r_cnt = (bh - r_start).min(rpb);
+            for dr in 0..r_cnt {
+                let y = y0 + r_start + dr;
+                let mrow = (r_start + dr) * bw;
+                let srow = y * w;
+                for x in x0..x1 {
+                    let mut f_s = cov_ref[mrow + (x - x0)];
+                    if f_s <= 0.0 {
+                        continue;
+                    }
+                    if let Some(cl) = clip {
+                        f_s *= cl.alpha_at(x, y);
+                        if f_s <= 0.0 {
+                            continue;
+                        }
+                    }
+                    f_s = f_s.clamp(0.0, 1.0);
+                    let idx = srow + x;
+                    let mut q_s = q_base;
+                    if let Some(sm) = smask {
+                        q_s *= sm.sample_idx(idx);
+                    }
+                    let a_s = f_s * q_s;
+                    if a_s <= 0.0 {
+                        continue;
+                    }
+                    let d = unsafe { &mut *(dst_ptr as *mut [f32; 4]).add(idx) };
+                    let dst = *d;
+                    let a_b = dst[3];
+                    let a_r = a_b + a_s - a_b * a_s;
+                    if a_r > 1e-7 {
+                        let blended = if mode == BlendMode::Normal || a_b <= 1e-7 {
+                            rgb
+                        } else {
+                            crate::render::blend::blend_rgb(mode, [dst[0], dst[1], dst[2]], rgb)
+                        };
+                        let inv_ar = 1.0 / a_r;
+                        let k_b = (1.0 - a_s) * a_b;
+                        let k_s_plain = (1.0 - a_b) * a_s;
+                        let k_s_blend = a_b * a_s;
+                        *d = [
+                            ((k_b * dst[0] + k_s_plain * rgb[0] + k_s_blend * blended[0]) * inv_ar)
+                                .clamp(0.0, 1.0),
+                            ((k_b * dst[1] + k_s_plain * rgb[1] + k_s_blend * blended[1]) * inv_ar)
+                                .clamp(0.0, 1.0),
+                            ((k_b * dst[2] + k_s_plain * rgb[2] + k_s_blend * blended[2]) * inv_ar)
+                                .clamp(0.0, 1.0),
+                            a_r.clamp(0.0, 1.0),
+                        ];
+                    }
+                    if ga_ptr != 0 {
+                        let ga = unsafe { &mut *(ga_ptr as *mut f32).add(idx) };
+                        *ga = *ga + a_s - *ga * a_s;
+                    }
+                }
+            }
+        });
+        return;
+    }
+
     for y in mask.y0..mask.y1 {
         let mrow = (y - mask.y0) * bw;
         let srow = y * w;
@@ -1075,10 +1160,24 @@ pub fn flush_clip_pending_fill(
     if pending.is_none() && ring.is_none() {
         return;
     }
-    surface.promote_to_f32();
-    let w = surface.width;
     let rb = deferred.ring_bbox;
     deferred.ring_bbox = [usize::MAX, usize::MAX, 0, 0];
+
+    // Fast Direct RGB8 rectangular clip flush (avoids promoting 192 MB canvas to `f32`!)
+    if ring.is_none() && surface.rgb8.is_some() {
+        if let (Some(rgb), Some(cl)) = (pending, clip) {
+            if !cl.is_empty() {
+                if let Some([rx0, ry0, rx1, ry1]) = cl.rect {
+                    if cl.is_rect() {
+                        fill_rect_fast(surface, rx0, ry0, rx1, ry1, rgb, 1.0, cl.bbox, None);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    let w = surface.width;
 
     let has_clip_pending = pending.is_some() && clip.map_or(false, |c| !c.is_empty());
     let has_ring = ring.is_some() && rb[0] < rb[2] && rb[1] < rb[3];
@@ -1098,6 +1197,71 @@ pub fn flush_clip_pending_fill(
     if x0 >= x1 || y0 >= y1 {
         return;
     }
+
+    // Zero-promotion Direct RGB8 path (parallelized across cores for large clips!)
+    if surface.rgb8.is_some() {
+        surface.ensure_bg();
+        if let Some(ref mut rgb8) = surface.rgb8 {
+            let total_rows = y1 - y0;
+            let area = (x1 - x0).saturating_mul(total_rows);
+            let dst_ptr = rgb8.as_mut_ptr() as usize;
+            let ring_ref = ring.as_deref();
+            let do_rows = |r0: usize, r1: usize| {
+                for y in (y0 + r0)..(y0 + r1) {
+                    let row = y * w;
+                    for x in x0..x1 {
+                        let idx = row + x;
+                        let mut pr = 0.0f32;
+                        let mut pg = 0.0f32;
+                        let mut pb = 0.0f32;
+                        let mut pa = 0.0f32;
+                        if let Some(rbuf) = ring_ref {
+                            let ra = rbuf[idx];
+                            pr = ra[0];
+                            pg = ra[1];
+                            pb = ra[2];
+                            pa = ra[3];
+                        }
+                        if let (Some(rgb), Some(cl)) = (pending, clip) {
+                            let rem = cl.alpha_at(x, y);
+                            if rem > 0.0 {
+                                pr += rem * rgb[0];
+                                pg += rem * rgb[1];
+                                pb += rem * rgb[2];
+                                pa += rem;
+                            }
+                        }
+                        if pa <= 1e-6 {
+                            continue;
+                        }
+                        let a_s = pa.clamp(0.0, 1.0);
+                        let sr = (pr / pa).clamp(0.0, 1.0);
+                        let sg = (pg / pa).clamp(0.0, 1.0);
+                        let sb = (pb / pa).clamp(0.0, 1.0);
+                        let p = unsafe {
+                            std::slice::from_raw_parts_mut((dst_ptr as *mut u8).add(idx * 3), 3)
+                        };
+                        blend_rgb8_pixel(p, sr, sg, sb, a_s);
+                    }
+                }
+            };
+            if area >= 65_536 && total_rows >= 16 && crate::pool::available_threads() >= 2 {
+                let nt = crate::pool::available_threads().min(total_rows);
+                let rpb = (total_rows + nt - 1) / nt;
+                let nb = (total_rows + rpb - 1) / rpb;
+                crate::pool::parallel_for(nb, |tid| {
+                    let r0 = tid * rpb;
+                    let r1 = (r0 + rpb).min(total_rows);
+                    do_rows(r0, r1);
+                });
+            } else {
+                do_rows(0, total_rows);
+            }
+            return;
+        }
+    }
+
+    surface.promote_to_f32();
 
     for y in y0..y1 {
         let row = y * w;
@@ -1279,7 +1443,7 @@ pub fn intersect_clip_mask(
     let cy0 = clip.bbox[1];
     let cy1 = clip.bbox[3];
     let by0 = py0.max(cy0).min(cy1);
-    let by1 = py1.min(cy1);
+    let by1 = py1.clamp(by0, cy1);
 
     let pending = deferred.pending_fill;
 
@@ -1827,6 +1991,60 @@ pub fn fill_rect_fast(
             }
             return;
         }
+        // Parallel multi-core fallback on Direct RGB8 for large rectangles with non-rect clip masks!
+        let bbox_rows = by1 - by0;
+        let bbox_area = (bx1 - bx0).saturating_mul(bbox_rows);
+        if !rect_only_clip && bbox_area >= 65_536 && bbox_rows >= 16 && crate::pool::available_threads() >= 2 {
+            let nt = crate::pool::available_threads().min(bbox_rows);
+            let rpb = (bbox_rows + nt - 1) / nt;
+            let nb = (bbox_rows + rpb - 1) / rpb;
+            let base_ptr = rgb8.as_mut_ptr() as usize;
+            let opaque_src = opacity >= 0.9999;
+            crate::pool::parallel_for(nb, |tid| {
+                let r0 = by0 + tid * rpb;
+                let r1 = (r0 + rpb).min(by1);
+                for y in r0..r1 {
+                    let cy = ((y as f64 + 1.0).min(ry1) - (y as f64).max(ry0)).clamp(0.0, 1.0) as f32;
+                    if cy <= 0.0 {
+                        continue;
+                    }
+                    let row = y * w;
+                    let full_y = y >= iy0 && y < iy1;
+                    for x in bx0..bx1 {
+                        let mut c = if full_y && x >= ix0 && x < ix1 {
+                            1.0f32
+                        } else {
+                            let cx = ((x as f64 + 1.0).min(rx1) - (x as f64).max(rx0)).clamp(0.0, 1.0) as f32;
+                            cx * cy
+                        };
+                        if c <= 0.0 {
+                            continue;
+                        }
+                        if let Some(cl) = clip {
+                            c *= cl.alpha_at(x, y);
+                            if c <= 0.0 {
+                                continue;
+                            }
+                        }
+                        let off = (row + x) * 3;
+                        let p = unsafe {
+                            std::slice::from_raw_parts_mut((base_ptr as *mut u8).add(off), 3)
+                        };
+                        if opaque_src && c >= 0.9999 {
+                            p[0] = sr;
+                            p[1] = sg;
+                            p[2] = sb;
+                        } else {
+                            let a_s = (c * opacity).clamp(0.0, 1.0);
+                            if a_s > 0.0 {
+                                blend_rgb8_pixel(p, rgb[0], rgb[1], rgb[2], a_s);
+                            }
+                        }
+                    }
+                }
+            });
+            return;
+        }
         for y in by0..by1 {
             let cy = ((y as f64 + 1.0).min(ry1) - (y as f64).max(ry0)).clamp(0.0, 1.0) as f32;
             if cy <= 0.0 { continue; }
@@ -1932,6 +2150,61 @@ pub fn fill_rect_fast(
                 x += 1;
             }
         }
+        return;
+    }
+
+    // Parallel multi-core fallback on `f32` surfaces for large rectangles with non-rect clip masks!
+    let bbox_rows_f32 = by1 - by0;
+    let bbox_area_f32 = (bx1 - bx0).saturating_mul(bbox_rows_f32);
+    if !rect_only_clip
+        && bbox_area_f32 >= 65_536
+        && bbox_rows_f32 >= 16
+        && crate::pool::available_threads() >= 2
+    {
+        let nt = crate::pool::available_threads().min(bbox_rows_f32);
+        let rpb = (bbox_rows_f32 + nt - 1) / nt;
+        let nb = (bbox_rows_f32 + rpb - 1) / rpb;
+        let base_ptr = surface.pixels.as_mut_ptr() as usize;
+        let opaque_src = opacity >= 0.9999;
+        let val = [rgb[0], rgb[1], rgb[2], 1.0];
+        crate::pool::parallel_for(nb, |tid| {
+            let r0 = by0 + tid * rpb;
+            let r1 = (r0 + rpb).min(by1);
+            for y in r0..r1 {
+                let cy = ((y as f64 + 1.0).min(ry1) - (y as f64).max(ry0)).clamp(0.0, 1.0) as f32;
+                if cy <= 0.0 {
+                    continue;
+                }
+                let row = y * w;
+                let full_y = y >= iy0 && y < iy1;
+                for x in bx0..bx1 {
+                    let mut c = if full_y && x >= ix0 && x < ix1 {
+                        1.0f32
+                    } else {
+                        let cx = ((x as f64 + 1.0).min(rx1) - (x as f64).max(rx0)).clamp(0.0, 1.0) as f32;
+                        cx * cy
+                    };
+                    if c <= 0.0 {
+                        continue;
+                    }
+                    if let Some(cl) = clip {
+                        c *= cl.alpha_at(x, y);
+                        if c <= 0.0 {
+                            continue;
+                        }
+                    }
+                    let d = unsafe { &mut *(base_ptr as *mut [f32; 4]).add(row + x) };
+                    if opaque_src && c >= 0.9999 {
+                        *d = val;
+                    } else {
+                        let a_s = (c * opacity).clamp(0.0, 1.0);
+                        if a_s > 0.0 {
+                            blend_f32_pixel(d, rgb, a_s, premul);
+                        }
+                    }
+                }
+            }
+        });
         return;
     }
 
@@ -3145,7 +3418,7 @@ pub fn fill_subpaths_micro_direct(
     if bx0 >= bx1 || by0 >= by1 {
         return true;
     }
-    if opacity < 0.999 {
+    if opacity < 0.04 {
         surface.promote_to_f32();
     }
     let bw = bx1 - bx0;

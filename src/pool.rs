@@ -45,7 +45,8 @@ pub fn available_threads() -> usize {
     }
 }
 
-/// Run `f(tid, chunk)` over `slice.chunks_mut(chunk_len)` across threads on native targets,
+/// Run `f(tid, chunk)` over `slice.chunks_mut(chunk_len)` across threads on native targets
+/// using the persistent thread pool (~2 µs latency, zero `pthread_create` overhead!),
 /// or sequentially inline on `wasm32` / single-chunk workloads.
 pub fn parallel_chunks_mut<T: Send, F>(slice: &mut [T], chunk_len: usize, f: F)
 where
@@ -60,15 +61,22 @@ where
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if slice.len() <= chunk_len {
-            f(0, slice);
+        let len = slice.len();
+        if len <= chunk_len || std::mem::size_of::<T>() == 0 {
+            for (tid, chunk) in slice.chunks_mut(chunk_len).enumerate() {
+                f(tid, chunk);
+            }
             return;
         }
-        std::thread::scope(|scope| {
-            let f_ref = &f;
-            for (tid, chunk) in slice.chunks_mut(chunk_len).enumerate() {
-                scope.spawn(move || f_ref(tid, chunk));
-            }
+        let n_chunks = (len + chunk_len - 1) / chunk_len;
+        let base_ptr = slice.as_mut_ptr() as usize;
+        parallel_for(n_chunks, |tid| {
+            let start = tid * chunk_len;
+            let cnt = (len - start).min(chunk_len);
+            let chunk = unsafe {
+                std::slice::from_raw_parts_mut((base_ptr as *mut T).add(start), cnt)
+            };
+            f(tid, chunk);
         });
     }
 }

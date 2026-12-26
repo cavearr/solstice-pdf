@@ -2355,9 +2355,9 @@ fn decode_chunk_speculative_inplace_into(
     } else {
         4 * 1024 * 1024
     };
-    // Allocate 1× `u8` output capacity (not 2×!): early convergence switches `u16 -> u8` within ~64 KB!
+    // Pre-reserve 2× `u8` capacity (reused across all waves via `buf_pool`!) to avoid Wave 0 realloc+memcpy
     raw.clear();
-    let need_cap = (est_syms + 512).max(256 * 1024);
+    let need_cap = (est_syms.saturating_mul(2) + 65536).clamp(256 * 1024, 32 * 1024 * 1024);
     if raw.capacity() < need_cap {
         raw.reserve(need_cap - raw.capacity());
     }
@@ -2375,6 +2375,10 @@ fn decode_chunk_speculative_inplace_into(
     let mut dist_tbl_obj = PackedDistTable::new();
     let mut fixed_loaded = false;
     let max_spec_total = max_chunk_out.saturating_add(32768);
+    // Exponential backoff for convergence checks: check at 64 KB, 128 KB, 256 KB, 512 KB, 1 MB...
+    // Eliminates scanning 64 KB every 48 KB on chunks with long-distance repeated echoes!
+    let mut check_step = 65536usize;
+    let mut next_check = 65536usize;
 
     loop {
         let bp = br.bit_pos();
@@ -2449,8 +2453,9 @@ fn decode_chunk_speculative_inplace_into(
                             raw.reserve(grow_syms * 2);
                         }
                         let mut out_len = sym_len;
-                        // Check early speculative-to-u8 convergence every ~48 KB even mid-block!
-                        let out_limit = (sym_len + 49152)
+                        // Run uninterrupted until `next_check` (exponentially backed off) or capacity limit!
+                        let out_limit = next_check
+                            .max(sym_len + 65536)
                             .min((raw.capacity() / 2).saturating_sub(300))
                             .min(max_spec_total.saturating_sub(300));
                         let out_ptr = raw.as_mut_ptr() as *mut u16;
@@ -2602,8 +2607,8 @@ fn decode_chunk_speculative_inplace_into(
                         if hit_eob {
                             break;
                         }
-                        // Mid-block Early-Convergence Speculative-to-u8 Handoff!
-                        if sym_len >= 65536 {
+                        // Mid-block Early-Convergence Speculative-to-u8 Handoff (with exponential backoff)!
+                        if sym_len >= next_check {
                             let win_start = sym_len - 32768;
                             let mut acc = 0u128;
                             unsafe {
@@ -2677,6 +2682,9 @@ fn decode_chunk_speculative_inplace_into(
                                     hit_stop,
                                     hit_bfinal,
                                 });
+                            } else {
+                                check_step = (check_step * 2).min(4 * 1024 * 1024);
+                                next_check = sym_len + check_step;
                             }
                         }
                         continue;
@@ -2743,7 +2751,7 @@ fn decode_chunk_speculative_inplace_into(
         // NO future LZ77 back-reference (max dist 32,768) can ever reference the unknown pre-window!
         // Save only the tiny unresolved prefix (`32768..last_u`), compact `last_u..sym_len` to `u8`,
         // and decode the remaining ~98% of the chunk directly at full `~840 MB/s` `u8` speed!
-        if sym_len >= 65536 {
+        if sym_len >= next_check {
             let win_start = sym_len - 32768;
             let mut acc = 0u128;
             unsafe {
@@ -2797,6 +2805,9 @@ fn decode_chunk_speculative_inplace_into(
                     hit_stop,
                     hit_bfinal,
                 });
+            } else {
+                check_step = (check_step * 2).min(4 * 1024 * 1024);
+                next_check = sym_len + check_step;
             }
         }
     }
@@ -3379,9 +3390,8 @@ where
     }
 
     let total_bits = payload.len() * 8;
-    // Fine-grained chunks (~750 KB compressed) aligned to exact wave multiples eliminate E-core
-    // stragglers, half-empty tail waves, and match `execute_wave_chunks`'s single-batch width!
-    let wave_n = (n_threads * 2 + 4).clamp(16, 24);
+    // Align wave width to exact multiple of `n_threads` (`2 * n_threads`) to eliminate half-empty tail waves!
+    let wave_n = (n_threads * 2).clamp(16, 24);
     let n_waves = ((payload.len() / (750 * 1024)) / wave_n).clamp(1, 8);
     let total_chunks = (n_waves * wave_n).max(wave_n);
     let chunk_bits = total_bits / total_chunks;
@@ -3592,42 +3602,55 @@ where
                 }
                 WAVE_RESOLVE_LUT.with(|cell| {
                     let mut lut = cell.borrow_mut();
-                    lut[32768..65536].copy_from_slice(ew);
-                    let lp = lut.as_ptr();
+                    let mut lut_loaded = false;
                     let mut i = 0usize;
                     unsafe {
-                        while i + 8 <= n_syms {
-                            let w0 = (sp.add(i) as *const u64).read_unaligned().to_le();
-                            let w1 = (sp.add(i + 4) as *const u64).read_unaligned().to_le();
-                            let out8 = if ((w0 | w1) & 0x8000_8000_8000_8000) == 0 {
-                                [
-                                    w0 as u8,
-                                    (w0 >> 16) as u8,
-                                    (w0 >> 32) as u8,
-                                    (w0 >> 48) as u8,
-                                    w1 as u8,
-                                    (w1 >> 16) as u8,
-                                    (w1 >> 32) as u8,
-                                    (w1 >> 48) as u8,
-                                ]
+                        while i + 16 <= n_syms {
+                            let v0 = (sp.add(i) as *const u128).read_unaligned().to_le();
+                            let v1 = (sp.add(i + 8) as *const u128).read_unaligned().to_le();
+                            if ((v0 | v1) & 0x8000_8000_8000_8000_8000_8000_8000_8000u128) == 0 {
+                                let out16 = [
+                                    v0 as u8,
+                                    (v0 >> 16) as u8,
+                                    (v0 >> 32) as u8,
+                                    (v0 >> 48) as u8,
+                                    (v0 >> 64) as u8,
+                                    (v0 >> 80) as u8,
+                                    (v0 >> 96) as u8,
+                                    (v0 >> 112) as u8,
+                                    v1 as u8,
+                                    (v1 >> 16) as u8,
+                                    (v1 >> 32) as u8,
+                                    (v1 >> 48) as u8,
+                                    (v1 >> 64) as u8,
+                                    (v1 >> 80) as u8,
+                                    (v1 >> 96) as u8,
+                                    (v1 >> 112) as u8,
+                                ];
+                                (dp.add(i) as *mut [u8; 16]).write_unaligned(out16);
                             } else {
-                                [
-                                    *lp.add((w0 & 0xFFFF) as usize),
-                                    *lp.add(((w0 >> 16) & 0xFFFF) as usize),
-                                    *lp.add(((w0 >> 32) & 0xFFFF) as usize),
-                                    *lp.add((w0 >> 48) as usize),
-                                    *lp.add((w1 & 0xFFFF) as usize),
-                                    *lp.add(((w1 >> 16) & 0xFFFF) as usize),
-                                    *lp.add(((w1 >> 32) & 0xFFFF) as usize),
-                                    *lp.add((w1 >> 48) as usize),
-                                ]
-                            };
-                            (dp.add(i) as *mut [u8; 8]).write_unaligned(out8);
-                            i += 8;
+                                if !lut_loaded {
+                                    lut[32768..65536].copy_from_slice(ew);
+                                    lut_loaded = true;
+                                }
+                                let lp = lut.as_ptr();
+                                let mut out16 = [0u8; 16];
+                                for k in 0..16 {
+                                    out16[k] = *lp.add(sp.add(i + k).read_unaligned() as usize);
+                                }
+                                (dp.add(i) as *mut [u8; 16]).write_unaligned(out16);
+                            }
+                            i += 16;
                         }
-                        while i < n_syms {
-                            *dp.add(i) = *lp.add(sp.add(i).read_unaligned() as usize);
-                            i += 1;
+                        if i < n_syms {
+                            if !lut_loaded {
+                                lut[32768..65536].copy_from_slice(ew);
+                            }
+                            let lp = lut.as_ptr();
+                            while i < n_syms {
+                                *dp.add(i) = *lp.add(sp.add(i).read_unaligned() as usize);
+                                i += 1;
+                            }
                         }
                     }
                 });
@@ -3864,14 +3887,33 @@ pub fn apply_predictor(
     }
 
     if (10..=15).contains(&predictor) {
-        // PNG predictors: each scanline starts with a 1-byte filter type
+        // PNG predictors: each scanline starts with a 1-byte filter type.
+        // Zero-copy direct output buffer (no intermediate `cur_row`/`prev_row` copies!),
+        // hoist `i < bpp` out of inner loops, and register-carried `bpp == 3` fast-paths!
         let stride = row_bytes + 1;
         let nrows = (data.len() + stride - 1) / stride;
-        let mut out = Vec::with_capacity(nrows.saturating_mul(row_bytes));
-        let mut prev_row = vec![0u8; row_bytes];
-        let mut cur_row = vec![0u8; row_bytes];
+        let mut out = vec![0u8; nrows.saturating_mul(row_bytes)];
 
         let mut offset = 0usize;
+        let mut out_len = 0usize;
+        let mut prev_start = 0usize;
+        let mut has_prev = false;
+
+        #[inline(always)]
+        fn paeth_byte(a: i32, b: i32, c: i32) -> u8 {
+            let p = a + b - c;
+            let pa = (p - a).abs();
+            let pb = (p - b).abs();
+            let pc = (p - c).abs();
+            if pa <= pb && pa <= pc {
+                a as u8
+            } else if pb <= pc {
+                b as u8
+            } else {
+                c as u8
+            }
+        }
+
         while offset < data.len() {
             let filter = data[offset];
             offset += 1;
@@ -3881,59 +3923,163 @@ pub fn apply_predictor(
             }
             let src = &data[offset..offset + avail];
             offset += avail;
-            cur_row[..avail].copy_from_slice(src);
-            if avail < row_bytes {
-                cur_row[avail..].fill(0);
+
+            let cur_start = out_len;
+            if cur_start + avail > out.len() {
+                out.resize(cur_start + avail, 0);
             }
+            let (before, rest) = out.split_at_mut(cur_start);
+            let dst = &mut rest[..avail];
+            let prev: &[u8] = if has_prev {
+                &before[prev_start..prev_start + avail.min(before.len() - prev_start)]
+            } else {
+                &[]
+            };
 
             match filter {
-                0 => {} // None
+                0 => {
+                    dst.copy_from_slice(src);
+                }
                 1 => {
                     // Sub
-                    for i in bpp..avail {
-                        cur_row[i] = cur_row[i].wrapping_add(cur_row[i - bpp]);
+                    let head = bpp.min(avail);
+                    dst[..head].copy_from_slice(&src[..head]);
+                    if bpp == 3 && avail > 3 {
+                        let (mut a0, mut a1, mut a2) = (dst[0], dst[1], dst[2]);
+                        let mut i = 3;
+                        while i + 2 < avail {
+                            a0 = src[i].wrapping_add(a0);
+                            a1 = src[i + 1].wrapping_add(a1);
+                            a2 = src[i + 2].wrapping_add(a2);
+                            dst[i] = a0;
+                            dst[i + 1] = a1;
+                            dst[i + 2] = a2;
+                            i += 3;
+                        }
+                        while i < avail {
+                            dst[i] = src[i].wrapping_add(dst[i - 3]);
+                            i += 1;
+                        }
+                    } else if bpp == 4 && avail > 4 {
+                        let (mut a0, mut a1, mut a2, mut a3) = (dst[0], dst[1], dst[2], dst[3]);
+                        let mut i = 4;
+                        while i + 3 < avail {
+                            a0 = src[i].wrapping_add(a0);
+                            a1 = src[i + 1].wrapping_add(a1);
+                            a2 = src[i + 2].wrapping_add(a2);
+                            a3 = src[i + 3].wrapping_add(a3);
+                            dst[i] = a0;
+                            dst[i + 1] = a1;
+                            dst[i + 2] = a2;
+                            dst[i + 3] = a3;
+                            i += 4;
+                        }
+                        while i < avail {
+                            dst[i] = src[i].wrapping_add(dst[i - 4]);
+                            i += 1;
+                        }
+                    } else {
+                        for i in head..avail {
+                            dst[i] = src[i].wrapping_add(dst[i - bpp]);
+                        }
                     }
                 }
                 2 => {
-                    // Up
-                    for i in 0..avail {
-                        cur_row[i] = cur_row[i].wrapping_add(prev_row[i]);
+                    // Up (LLVM auto-vectorizes this loop with NEON/SSE!)
+                    if prev.len() >= avail {
+                        for i in 0..avail {
+                            dst[i] = src[i].wrapping_add(prev[i]);
+                        }
+                    } else {
+                        for i in 0..prev.len() {
+                            dst[i] = src[i].wrapping_add(prev[i]);
+                        }
+                        dst[prev.len()..avail].copy_from_slice(&src[prev.len()..avail]);
                     }
                 }
                 3 => {
                     // Average
-                    for i in 0..avail {
-                        let a = if i >= bpp { cur_row[i - bpp] as u16 } else { 0 };
-                        let b = prev_row[i] as u16;
-                        cur_row[i] = cur_row[i].wrapping_add(((a + b) >> 1) as u8);
+                    let head = bpp.min(avail);
+                    for i in 0..head {
+                        let b = prev.get(i).copied().unwrap_or(0);
+                        dst[i] = src[i].wrapping_add(b >> 1);
+                    }
+                    if prev.len() >= avail {
+                        for i in head..avail {
+                            let a = dst[i - bpp] as u16;
+                            let b = prev[i] as u16;
+                            dst[i] = src[i].wrapping_add(((a + b) >> 1) as u8);
+                        }
+                    } else {
+                        for i in head..avail {
+                            let a = dst[i - bpp] as u16;
+                            let b = prev.get(i).copied().unwrap_or(0) as u16;
+                            dst[i] = src[i].wrapping_add(((a + b) >> 1) as u8);
+                        }
                     }
                 }
                 4 => {
-                    // Paeth
-                    for i in 0..avail {
-                        let a = if i >= bpp { cur_row[i - bpp] as i32 } else { 0 };
-                        let b = prev_row[i] as i32;
-                        let c = if i >= bpp { prev_row[i - bpp] as i32 } else { 0 };
-                        let p = a + b - c;
-                        let pa = (p - a).abs();
-                        let pb = (p - b).abs();
-                        let pc = (p - c).abs();
-                        let pr = if pa <= pb && pa <= pc {
-                            a
-                        } else if pb <= pc {
-                            b
-                        } else {
-                            c
-                        };
-                        cur_row[i] = cur_row[i].wrapping_add(pr as u8);
+                    // Paeth (register-carried fast-path for 8-bit RGB bpp == 3!)
+                    let head = bpp.min(avail);
+                    for i in 0..head {
+                        let b = prev.get(i).copied().unwrap_or(0);
+                        dst[i] = src[i].wrapping_add(b);
+                    }
+                    if bpp == 3 && prev.len() >= avail && avail > 3 {
+                        let (mut a0, mut a1, mut a2) = (dst[0] as i32, dst[1] as i32, dst[2] as i32);
+                        let (mut c0, mut c1, mut c2) = (prev[0] as i32, prev[1] as i32, prev[2] as i32);
+                        let mut i = 3;
+                        while i + 2 < avail {
+                            let b0 = prev[i] as i32;
+                            let b1 = prev[i + 1] as i32;
+                            let b2 = prev[i + 2] as i32;
+                            let r0 = src[i].wrapping_add(paeth_byte(a0, b0, c0));
+                            let r1 = src[i + 1].wrapping_add(paeth_byte(a1, b1, c1));
+                            let r2 = src[i + 2].wrapping_add(paeth_byte(a2, b2, c2));
+                            dst[i] = r0;
+                            dst[i + 1] = r1;
+                            dst[i + 2] = r2;
+                            a0 = r0 as i32;
+                            a1 = r1 as i32;
+                            a2 = r2 as i32;
+                            c0 = b0;
+                            c1 = b1;
+                            c2 = b2;
+                            i += 3;
+                        }
+                        while i < avail {
+                            let a = dst[i - 3] as i32;
+                            let b = prev[i] as i32;
+                            let c = prev[i - 3] as i32;
+                            dst[i] = src[i].wrapping_add(paeth_byte(a, b, c));
+                            i += 1;
+                        }
+                    } else if prev.len() >= avail {
+                        for i in head..avail {
+                            let a = dst[i - bpp] as i32;
+                            let b = prev[i] as i32;
+                            let c = prev[i - bpp] as i32;
+                            dst[i] = src[i].wrapping_add(paeth_byte(a, b, c));
+                        }
+                    } else {
+                        for i in head..avail {
+                            let a = dst[i - bpp] as i32;
+                            let b = prev.get(i).copied().unwrap_or(0) as i32;
+                            let c = prev.get(i - bpp).copied().unwrap_or(0) as i32;
+                            dst[i] = src[i].wrapping_add(paeth_byte(a, b, c));
+                        }
                     }
                 }
-                _ => {}
+                _ => {
+                    dst.copy_from_slice(src);
+                }
             }
 
-            out.extend_from_slice(&cur_row[..avail]);
-            std::mem::swap(&mut prev_row, &mut cur_row);
+            prev_start = cur_start;
+            has_prev = true;
+            out_len += avail;
         }
+        out.truncate(out_len);
         return Ok(out);
     }
 
