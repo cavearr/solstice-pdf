@@ -63,6 +63,7 @@ pub enum FontProgram {
     Type3 {
         font_matrix: Matrix,
         char_procs: HashMap<String, PdfStream>,
+        char_proc_widths: HashMap<String, f64>,
         resources: PdfObj,
     },
     Empty,
@@ -100,6 +101,8 @@ pub struct PdfFont {
     pub code_to_name: [Option<String>; 256],
     /// True when the PDF font dictionary explicitly specified a named `/Encoding` or `/BaseEncoding`.
     pub has_pdf_encoding: bool,
+    /// True when `/FontDescriptor /Flags` has bit 3 (`Symbolic`, `0x04`) set (`A2-ALTO-11`).
+    pub is_symbolic: bool,
     /// Per-code bitmask of codes explicitly overridden by `/Encoding /Differences`.
     pub diff_codes: [bool; 256],
     /// PDF /Widths (simple font): `first_char`, `widths` in 1/1000 em.
@@ -157,7 +160,9 @@ impl PdfFont {
             default_zapf_encoding()
         } else if base_font.eq_ignore_ascii_case("Symbol") {
             default_symbol_encoding()
-        } else if fd.dict_get(b"Encoding").is_none() && (subtype == b"Type1" || subtype == b"MMType1") {
+        } else if subtype == b"Type1" || subtype == b"MMType1" {
+            // ISO 32000-1 §9.6.6.1 (`A2-ALTO-09`): Type 1 / CFF fonts without `/BaseEncoding`
+            // start from their built-in encoding or `StandardEncoding` (NOT WinAnsi)!
             default_standard_encoding()
         } else {
             default_winansi_encoding()
@@ -197,11 +202,15 @@ impl PdfFont {
         // ISO 32000-1 Table 122: /MissingWidth defaults to 0 when /Widths is provided
         let mut missing_w = 0.0;
         let mut has_explicit_missing_w = false;
+        let mut is_symbolic = false;
         if let Some(desc_raw) = fd.dict_get(b"FontDescriptor") {
             if let Ok(desc) = doc.resolve(desc_raw) {
                 if let Some(mw) = desc.dict_get(b"MissingWidth").and_then(|o| doc.resolve_f64(o)) {
                     missing_w = mw;
                     has_explicit_missing_w = true;
+                }
+                if let Some(flags) = desc.dict_get(b"Flags").and_then(|o| doc.resolve_i64(o)) {
+                    is_symbolic = (flags & 4) != 0;
                 }
                 program = load_descriptor_program(doc, &desc);
             }
@@ -241,6 +250,7 @@ impl PdfFont {
             cid_to_gid: None,
             code_to_name,
             has_pdf_encoding: has_base_encoding,
+            is_symbolic,
             diff_codes,
             first_char,
             widths,
@@ -369,6 +379,7 @@ impl PdfFont {
             cid_to_gid,
             code_to_name: std::array::from_fn(|_| None),
             has_pdf_encoding: false,
+            is_symbolic: false,
             diff_codes: [false; 256],
             first_char: 0,
             widths: Vec::new(),
@@ -410,14 +421,20 @@ impl PdfFont {
             .unwrap_or(Matrix([0.001, 0.0, 0.0, 0.001, 0.0, 0.0]));
 
         let mut char_procs = HashMap::new();
+        let mut char_proc_widths = HashMap::new();
         if let Some(cp_raw) = fd.dict_get(b"CharProcs") {
             if let Ok(cp_dict) = doc.resolve(cp_raw) {
                 if let Some(entries) = cp_dict.as_dict() {
                     for (k, v) in entries {
                         if let Ok(res) = doc.resolve(v) {
                             if let Some(st) = res.as_stream() {
-                                char_procs
-                                    .insert(String::from_utf8_lossy(k).into_owned(), st.clone());
+                                let name = String::from_utf8_lossy(k).into_owned();
+                                if let Ok(raw_cp) = doc.decode_stream(st, 256 * 1024) {
+                                    if let Some(wx) = parse_type3_d0_d1_wx(&raw_cp) {
+                                        char_proc_widths.insert(name.clone(), wx);
+                                    }
+                                }
+                                char_procs.insert(name, st.clone());
                             }
                         }
                     }
@@ -427,7 +444,7 @@ impl PdfFont {
         let resources = fd
             .dict_get(b"Resources")
             .and_then(|o| doc.resolve(o).ok())
-            .unwrap_or_else(|| PdfObj::Dict(Vec::new()));
+            .unwrap_or_else(|| PdfObj::Dict(crate::pdf::object::PdfDict::empty()));
 
         let first_char = fd
             .dict_get(b"FirstChar")
@@ -447,6 +464,7 @@ impl PdfFont {
             program: FontProgram::Type3 {
                 font_matrix,
                 char_procs,
+                char_proc_widths,
                 resources,
             },
             is_type0: false,
@@ -457,6 +475,7 @@ impl PdfFont {
             cid_to_gid: None,
             code_to_name,
             has_pdf_encoding: t3_has_base,
+            is_symbolic: false,
             diff_codes: t3_diff_codes,
             first_char,
             widths,
@@ -535,11 +554,13 @@ impl PdfFont {
                         (Path::new(), adv)
                     } else {
                         let agl_cp = gname.and_then(glyph_name_to_unicode);
-                        let gid = if !tt.has_unicode_cmap() {
-                            gname
-                                .and_then(|n| tt.gid_for_name(n))
+                        let is_diff = self.diff_codes[code as usize];
+                        let gid = if self.is_symbolic && !self.is_system_fallback && !self.has_pdf_encoding && !is_diff {
+                            // ISO 32000-1 §9.6.6.4 (`A2-ALTO-11`): symbolic TrueType prioritizes (3,0) Symbol cmap,
+                            // then (1,0) Mac cmap, then `post` table!
+                            tt.gid_for_symbol(code)
                                 .or_else(|| tt.gid_for_mac(code))
-                                .or_else(|| gname.and_then(|n| parse_gid_glyph_name(n, tt.num_glyphs)))
+                                .or_else(|| gname.and_then(|n| tt.gid_for_name(n)))
                                 .or_else(|| {
                                     if (code as usize) < tt.num_glyphs {
                                         Some(code as u16)
@@ -548,11 +569,50 @@ impl PdfFont {
                                     }
                                 })
                                 .unwrap_or(0)
+                        } else if !tt.has_unicode_cmap() {
+                            // ISO 32000-1 §9.6.6.4 (`A2-MEDIO-13`): non-symbolic TrueType with (1,0) Mac cmap
+                            // maps glyph name -> Mac OS Roman code -> (1,0) cmap!
+                            let mac_code_opt = if !self.is_symbolic && tt.has_mac_cmap() {
+                                gname.and_then(macroman_code_for_name)
+                            } else {
+                                None
+                            };
+                            mac_code_opt
+                                .and_then(|mc| tt.gid_for_mac(mc))
+                                .or_else(|| gname.and_then(|n| tt.gid_for_name(n)))
+                                .or_else(|| {
+                                    if is_diff {
+                                        None
+                                    } else {
+                                        tt.gid_for_symbol(code).or_else(|| tt.gid_for_mac(code))
+                                    }
+                                })
+                                .or_else(|| gname.and_then(|n| parse_gid_glyph_name(n, tt.num_glyphs)))
+                                .or_else(|| {
+                                    if !is_diff && (code as usize) < tt.num_glyphs {
+                                        Some(code as u16)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0)
                         } else {
-                            // ISO 32000-1 §9.6.6.4: for non-symbolic TrueType fonts with a (3,1) Unicode cmap,
+                            // ISO 32000-1 §9.6.6.4 (`A2-ALTO-10`): for non-symbolic TrueType fonts with a (3,1) Unicode cmap,
                             // AGL glyph name -> Unicode cmap takes strict priority over the `post` table!
+                            // Also support canonical AGL alternates (`Delta` U+2206/U+0394, `Omega` U+2126/U+03A9, `mu` U+00B5/U+03BC).
+                            let alt_uni = |u: u32| -> Option<u16> {
+                                tt.gid_for_unicode(u).or_else(|| match u {
+                                    0x2206 => tt.gid_for_unicode(0x0394),
+                                    0x0394 => tt.gid_for_unicode(0x2206),
+                                    0x2126 => tt.gid_for_unicode(0x03A9),
+                                    0x03A9 => tt.gid_for_unicode(0x2126),
+                                    0x00B5 => tt.gid_for_unicode(0x03BC),
+                                    0x03BC => tt.gid_for_unicode(0x00B5),
+                                    _ => None,
+                                })
+                            };
                             agl_cp
-                                .and_then(|u| tt.gid_for_unicode(u))
+                                .and_then(alt_uni)
                                 .or_else(|| gname.and_then(|n| tt.gid_for_name(n)))
                                 .or_else(|| {
                                     gname.and_then(|n| {
@@ -564,6 +624,11 @@ impl PdfFont {
                                     })
                                 })
                                 .or_else(|| {
+                                    // `A2-ALTO-10`: if `/Differences` explicitly assigned an unknown name (not in AGL or `post`),
+                                    // map to `.notdef` (GID 0) rather than falling back to raw `code`!
+                                    if is_diff {
+                                        return None;
+                                    }
                                     if agl_cp.is_none() && (gname.is_some() || self.is_system_fallback) {
                                         self.to_unicode
                                             .as_ref()
@@ -573,10 +638,10 @@ impl PdfFont {
                                         None
                                     }
                                 })
-                                .or_else(|| tt.gid_for_unicode(code as u32))
-                                .or_else(|| tt.gid_for_mac(code))
+                                .or_else(|| if is_diff { None } else { tt.gid_for_unicode(code as u32) })
+                                .or_else(|| if is_diff { None } else { tt.gid_for_mac(code) })
                                 .or_else(|| {
-                                    if (code as usize) < tt.num_glyphs {
+                                    if !is_diff && (code as usize) < tt.num_glyphs {
                                         Some(code as u16)
                                     } else {
                                         None
@@ -733,6 +798,7 @@ impl PdfFont {
         if let FontProgram::Type3 {
             font_matrix,
             char_procs,
+            char_proc_widths,
             resources,
         } = &self.program
         {
@@ -746,8 +812,13 @@ impl PdfFont {
                     None
                 };
                 let st = gname.and_then(|n| char_procs.get(n)).cloned();
-                // Type 3 widths are in glyph space (scaled by font_matrix.0[0] * 1000)
-                let adv = pdf_w.unwrap_or(1000.0) * font_matrix.0[0] * 1000.0;
+                // Type 3 widths are in glyph space (scaled by font_matrix.0[0] * 1000).
+                // `R2-MEDIO-02` (ISO 32000-1 §9.6.5): when `/Widths` omits a code, use `wx` from
+                // the CharProc's leading `d0`/`d1` operator (or `0.0`), NEVER `1000.0`!
+                let glyph_w = pdf_w
+                    .or_else(|| gname.and_then(|n| char_proc_widths.get(n).copied()))
+                    .unwrap_or(0.0);
+                let adv = glyph_w * font_matrix.0[0] * 1000.0;
                 out.push(GlyphRender {
                     path: None,
                     type3_stream: st.map(|s| (s, *font_matrix, resources.clone())),
@@ -1332,6 +1403,10 @@ fn apply_pdf_encoding(
             *map = default_macroman_encoding();
         } else if name == b"WinAnsiEncoding" {
             *map = default_winansi_encoding();
+        } else if name == b"StandardEncoding" {
+            *map = default_standard_encoding();
+        } else if name == b"MacExpertEncoding" {
+            *map = default_macexpert_encoding();
         }
         return true;
     }
@@ -1346,6 +1421,10 @@ fn apply_pdf_encoding(
             *map = default_macroman_encoding();
         } else if base_name == b"WinAnsiEncoding" {
             *map = default_winansi_encoding();
+        } else if base_name == b"StandardEncoding" {
+            *map = default_standard_encoding();
+        } else if base_name == b"MacExpertEncoding" {
+            *map = default_macexpert_encoding();
         }
     }
     if let Some(diffs) = enc
@@ -1371,16 +1450,28 @@ fn apply_pdf_encoding(
 }
 
 fn parse_predefined_cmap_name(name: &str, is_unicode_cjk_cmap: &mut bool) -> CMap {
+    let vertical = name.ends_with("-V");
     if name.starts_with("UniJIS-")
         || name.starts_with("UniKS-")
         || name.starts_with("UniGB-")
         || name.starts_with("UniCNS-")
     {
         *is_unicode_cjk_cmap = true;
+        if name.contains("UTF16") {
+            return CMap::utf16_cjk(vertical);
+        }
     }
     if name.contains("RKSJ") {
-        CMap::rksj(name.ends_with("-V"))
-    } else if name.ends_with("-V") {
+        CMap::rksj(vertical)
+    } else if name.starts_with("GBK-") || name.starts_with("GB-") || name.starts_with("GBpc-") {
+        CMap::cjk_multibyte(vertical, 1, 0x8140, 0xFEFE)
+    } else if name.starts_with("ETen") || name.starts_with("B5pc") || name.starts_with("HKscs") {
+        CMap::cjk_multibyte(vertical, 1, 0x8140, 0xFEFE)
+    } else if name.starts_with("KSC") {
+        CMap::cjk_multibyte(vertical, 1, 0x8141, 0xFEFE)
+    } else if name.starts_with("EUC-") {
+        CMap::cjk_multibyte(vertical, 1, 0xA1A1, 0xFEFE)
+    } else if vertical {
         CMap::identity_v()
     } else {
         CMap::identity_h()
@@ -1648,6 +1739,79 @@ fn default_macroman_encoding() -> [Option<String>; 256] {
     enc
 }
 
+fn macroman_code_for_name(name: &str) -> Option<u8> {
+    let enc = default_macroman_encoding();
+    for (i, slot) in enc.iter().enumerate() {
+        if slot.as_deref() == Some(name) {
+            return Some(i as u8);
+        }
+    }
+    None
+}
+
+/// ISO 32000-1 Annex D.4 `MacExpertEncoding` (`A2-MEDIO-14`).
+fn default_macexpert_encoding() -> [Option<String>; 256] {
+    let mut enc: [Option<String>; 256] = std::array::from_fn(|_| None);
+    let entries: &[(u8, &str)] = &[
+        (32, "space"), (33, "exclamsmall"), (34, "Hungarumlautsmall"), (35, "centoldstyle"),
+        (36, "dollaroldstyle"), (37, "dollarsuperior"), (38, "ampersandsmall"), (39, "Acutesmall"),
+        (40, "parenleftsuperior"), (41, "parenrightsuperior"), (42, "twodotenleader"),
+        (43, "onedotenleader"), (44, "comma"), (45, "hyphen"), (46, "period"), (47, "fraction"),
+        (48, "zerooldstyle"), (49, "oneoldstyle"), (50, "twooldstyle"), (51, "threeoldstyle"),
+        (52, "fouroldstyle"), (53, "fiveoldstyle"), (54, "sixoldstyle"), (55, "sevenoldstyle"),
+        (56, "eightoldstyle"), (57, "nineoldstyle"), (58, "colon"), (59, "semicolon"),
+        (61, "threequartersemdash"), (63, "questionsmall"), (68, "Ethsmall"), (71, "onequarter"),
+        (72, "onehalf"), (73, "threequarters"), (74, "oneeighth"), (75, "threeeighths"),
+        (76, "fiveeighths"), (77, "seveneighths"), (78, "onethird"), (79, "twothirds"),
+        (86, "ff"), (87, "fi"), (88, "fl"), (89, "ffi"), (90, "ffl"), (91, "parenleftinferior"),
+        (93, "parenrightinferior"), (94, "Circumflexsmall"), (95, "hypheninferior"),
+        (96, "Gravesmall"), (97, "Asmall"), (98, "Bsmall"), (99, "Csmall"), (100, "Dsmall"),
+        (101, "Esmall"), (102, "Fsmall"), (103, "Gsmall"), (104, "Hsmall"), (105, "Ismall"),
+        (106, "Jsmall"), (107, "Ksmall"), (108, "Lsmall"), (109, "Msmall"), (110, "Nsmall"),
+        (111, "Osmall"), (112, "Psmall"), (113, "Qsmall"), (114, "Rsmall"), (115, "Ssmall"),
+        (116, "Tsmall"), (117, "Usmall"), (118, "Vsmall"), (119, "Wsmall"), (120, "Xsmall"),
+        (121, "Ysmall"), (122, "Zsmall"), (123, "colonmonetary"), (124, "onefitted"),
+        (125, "rupiah"), (126, "Tildesmall"),
+    ];
+    for &(c, n) in entries {
+        enc[c as usize] = Some(n.to_string());
+    }
+    enc
+}
+
+/// Parse leading `wx wy d0` or `wx wy llx lly urx ury d1` horizontal advance `wx` from a Type 3 CharProc (`R2-MEDIO-02`).
+fn parse_type3_d0_d1_wx(bytes: &[u8]) -> Option<f64> {
+    let mut lex = crate::pdf::lexer::Lexer::new(bytes, 0);
+    let mut nums = [0.0f64; 8];
+    let mut n = 0usize;
+    for _ in 0..32 {
+        lex.skip_ws_and_comments();
+        let b = lex.peek()?;
+        if matches!(b, b'/' | b'(' | b'<' | b'[') {
+            return None;
+        }
+        let w = lex.read_word();
+        if w.is_empty() {
+            break;
+        }
+        if w == b"d0" && n >= 2 {
+            return Some(nums[n - 2]);
+        }
+        if w == b"d1" && n >= 6 {
+            return Some(nums[n - 6]);
+        }
+        if let Some(v) = crate::pdf::lexer::parse_f64_pdf(w) {
+            if n < nums.len() {
+                nums[n] = v;
+                n += 1;
+            }
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
 fn default_zapf_encoding() -> [Option<String>; 256] {
     let mut enc: [Option<String>; 256] = std::array::from_fn(|_| None);
     enc[0x20] = Some("space".to_string());
@@ -1724,6 +1888,36 @@ fn parse_gid_glyph_name(name: &str, num_glyphs: usize) -> Option<u16> {
 }
 
 fn glyph_name_to_unicode(name: &str) -> Option<u32> {
+    if name.is_empty() || name == ".notdef" {
+        return None;
+    }
+    // AGL Specification §2 (`A2-ALTO-10`): strip `.suffix` (e.g. `A.sc`, `one.oldstyle`)
+    // and split compound `_` names (take first component if base lookup misses).
+    let base = name.split('.').next().unwrap_or(name);
+    if let Some(u) = glyph_name_to_unicode_exact(base) {
+        return Some(u);
+    }
+    if let Some((first, _)) = base.split_once('_') {
+        if !first.is_empty() {
+            return glyph_name_to_unicode_exact(first);
+        }
+    }
+    // MacExpert / Small-cap / Oldstyle suffixes (`Asmall` -> `A`, `zerooldstyle` -> `zero`)
+    if let Some(stem) = base
+        .strip_suffix("small")
+        .or_else(|| base.strip_suffix("oldstyle"))
+        .or_else(|| base.strip_suffix("superior"))
+        .or_else(|| base.strip_suffix("inferior"))
+        .or_else(|| base.strip_suffix("fitted"))
+    {
+        if !stem.is_empty() {
+            return glyph_name_to_unicode_exact(stem);
+        }
+    }
+    None
+}
+
+fn glyph_name_to_unicode_exact(name: &str) -> Option<u32> {
     if name.len() == 1 {
         return name.chars().next().map(|c| c as u32);
     }
@@ -1739,6 +1933,22 @@ fn glyph_name_to_unicode(name: &str) -> Option<u32> {
             if let Ok(v) = u32::from_str_radix(hex, 16) {
                 return Some(v);
             }
+        }
+    }
+    // Cyrillic AGL `afii10017..afii10110` (`A2-ALTO-10`)
+    if let Some(rest) = name.strip_prefix("afii") {
+        if let Ok(n) = rest.parse::<u32>() {
+            return match n {
+                10017..=10022 => Some(0x0410 + (n - 10017)), // А..Е
+                10023 => Some(0x0401),                       // Ё
+                10024..=10049 => Some(0x0416 + (n - 10024)), // Ж..Я
+                10065..=10070 => Some(0x0430 + (n - 10065)), // а..е
+                10071 => Some(0x0451),                       // ё
+                10072..=10097 => Some(0x0436 + (n - 10072)), // ж..я
+                10050..=10062 => Some(0x0402 + (n - 10050)),
+                10098..=10110 => Some(0x0452 + (n - 10098)),
+                _ => None,
+            };
         }
     }
     match name {
@@ -1795,6 +2005,52 @@ fn glyph_name_to_unicode(name: &str) -> Option<u32> {
         "OE" => Some(0x0152), "oe" => Some(0x0153), "Scaron" => Some(0x0160),
         "scaron" => Some(0x0161), "Ydieresis" => Some(0x0178), "Zcaron" => Some(0x017D),
         "zcaron" => Some(0x017E), "florin" => Some(0x0192), "circumflex" => Some(0x02C6),
+        // Latin Extended-A (`A2-ALTO-10`)
+        "Amacron" => Some(0x0100), "amacron" => Some(0x0101), "Abreve" => Some(0x0102), "abreve" => Some(0x0103),
+        "Aogonek" => Some(0x0104), "aogonek" => Some(0x0105), "Cacute" => Some(0x0106), "cacute" => Some(0x0107),
+        "Ccircumflex" => Some(0x0108), "ccircumflex" => Some(0x0109), "Cdotaccent" => Some(0x010A), "cdotaccent" => Some(0x010B),
+        "Ccaron" => Some(0x010C), "ccaron" => Some(0x010D), "Dcaron" => Some(0x010E), "dcaron" => Some(0x010F),
+        "Dcroat" => Some(0x0110), "dcroat" => Some(0x0111), "Emacron" => Some(0x0112), "emacron" => Some(0x0113),
+        "Ebreve" => Some(0x0114), "ebreve" => Some(0x0115), "Edotaccent" => Some(0x0116), "edotaccent" => Some(0x0117),
+        "Eogonek" => Some(0x0118), "eogonek" => Some(0x0119), "Ecaron" => Some(0x011A), "ecaron" => Some(0x011B),
+        "Gcircumflex" => Some(0x011C), "gcircumflex" => Some(0x011D), "Gbreve" => Some(0x011E), "gbreve" => Some(0x011F),
+        "Gdotaccent" => Some(0x0120), "gdotaccent" => Some(0x0121), "Gcommaaccent" => Some(0x0122), "gcommaaccent" => Some(0x0123),
+        "Hcircumflex" => Some(0x0124), "hcircumflex" => Some(0x0125), "Hbar" => Some(0x0126), "hbar" => Some(0x0127),
+        "Itilde" => Some(0x0128), "itilde" => Some(0x0129), "Imacron" => Some(0x012A), "imacron" => Some(0x012B),
+        "Ibreve" => Some(0x012C), "ibreve" => Some(0x012D), "Iogonek" => Some(0x012E), "iogonek" => Some(0x012F),
+        "Idotaccent" => Some(0x0130), "IJ" => Some(0x0132), "ij" => Some(0x0133),
+        "Jcircumflex" => Some(0x0134), "jcircumflex" => Some(0x0135), "Kcommaaccent" => Some(0x0136), "kcommaaccent" => Some(0x0137),
+        "Lacute" => Some(0x0139), "lacute" => Some(0x013A), "Lcommaaccent" => Some(0x013B), "lcommaaccent" => Some(0x013C),
+        "Lcaron" => Some(0x013D), "lcaron" => Some(0x013E), "Ldot" => Some(0x013F), "ldot" => Some(0x0140),
+        "Nacute" => Some(0x0143), "nacute" => Some(0x0144), "Ncommaaccent" => Some(0x0145), "ncommaaccent" => Some(0x0146),
+        "Ncaron" => Some(0x0147), "ncaron" => Some(0x0148), "Eng" => Some(0x014A), "eng" => Some(0x014B),
+        "Omacron" => Some(0x014C), "omacron" => Some(0x014D), "Obreve" => Some(0x014E), "obreve" => Some(0x014F),
+        "Ohungarumlaut" => Some(0x0150), "ohungarumlaut" => Some(0x0151),
+        "Racute" => Some(0x0154), "racute" => Some(0x0155), "Rcommaaccent" => Some(0x0156), "rcommaaccent" => Some(0x0157),
+        "Rcaron" => Some(0x0158), "rcaron" => Some(0x0159), "Sacute" => Some(0x015A), "sacute" => Some(0x015B),
+        "Scircumflex" => Some(0x015C), "scircumflex" => Some(0x015D), "Scedilla" => Some(0x015E), "scedilla" => Some(0x015F),
+        "Tcommaaccent" => Some(0x0162), "tcommaaccent" => Some(0x0163), "Tcaron" => Some(0x0164), "tcaron" => Some(0x0165),
+        "Tbar" => Some(0x0166), "tbar" => Some(0x0167), "Utilde" => Some(0x0168), "utilde" => Some(0x0169),
+        "Umacron" => Some(0x016A), "umacron" => Some(0x016B), "Ubreve" => Some(0x016C), "ubreve" => Some(0x016D),
+        "Uring" => Some(0x016E), "uring" => Some(0x016F), "Uhungarumlaut" => Some(0x0170), "uhungarumlaut" => Some(0x0171),
+        "Uogonek" => Some(0x0172), "uogonek" => Some(0x0173), "Wcircumflex" => Some(0x0174), "wcircumflex" => Some(0x0175),
+        "Ycircumflex" => Some(0x0176), "ycircumflex" => Some(0x0177), "Zacute" => Some(0x0179), "zacute" => Some(0x017A),
+        "Zdotaccent" => Some(0x017B), "zdotaccent" => Some(0x017C), "Scommaaccent" => Some(0x0218), "scommaaccent" => Some(0x0219),
+        // Greek tonos & math/ligatures
+        "Alphatonos" => Some(0x0386), "Epsilontonos" => Some(0x0388), "Etatonos" => Some(0x0389),
+        "Iotatonos" => Some(0x038A), "Omicrontonos" => Some(0x038C), "Upsilontonos" => Some(0x038E),
+        "Omegatonos" => Some(0x038F), "alphatonos" => Some(0x03AC), "epsilontonos" => Some(0x03AD),
+        "etatonos" => Some(0x03AE), "iotatonos" => Some(0x03AF), "omicrontonos" => Some(0x03CC),
+        "upsilontonos" => Some(0x03CD), "omegatonos" => Some(0x03CE), "sigma1" => Some(0x03C2),
+        "partialdiff" => Some(0x2202), "product" => Some(0x220F), "summation" => Some(0x2211),
+        "integral" => Some(0x222B), "equivalence" => Some(0x2261), "emptyset" => Some(0x2205),
+        "element" => Some(0x2208), "notelement" => Some(0x2209), "intersection" => Some(0x2229),
+        "union" => Some(0x222A), "arrowleft" => Some(0x2190), "arrowup" => Some(0x2191),
+        "arrowright" => Some(0x2192), "arrowdown" => Some(0x2193), "arrowboth" => Some(0x2194),
+        "ff" => Some(0xFB00), "ffi" => Some(0xFB03), "ffl" => Some(0xFB04),
+        "oneeighth" => Some(0x215B), "threeeighths" => Some(0x215C),
+        "fiveeighths" => Some(0x215D), "seveneighths" => Some(0x215E),
+        "onethird" => Some(0x2153), "twothirds" => Some(0x2154),
         "caron" => Some(0x02C7), "breve" => Some(0x02D8), "dotaccent" => Some(0x02D9),
         "ring" => Some(0x02DA), "ogonek" => Some(0x02DB), "tilde" => Some(0x02DC),
         "hungarumlaut" => Some(0x02DD),

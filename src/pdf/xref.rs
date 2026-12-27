@@ -10,11 +10,12 @@ use crate::pdf::object::{dict_get, PdfObj};
 
 const DENSE_LIMIT: usize = 12_000_000;
 const MAX_XREF_ENTRIES_PER_SECTION: usize = 12_000_000;
-const MAX_XREF_CHAIN: usize = 128;
+const MAX_XREF_CHAIN: usize = 16_384;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub enum XRefEntry {
     #[default]
+    Unset,
     Free,
     InUse {
         offset: u64,
@@ -51,10 +52,14 @@ impl XRefTable {
     #[inline]
     pub fn get(&self, obj_num: u32) -> XRefEntry {
         let idx = obj_num as usize;
-        if idx < self.dense.len() {
+        let e = if idx < self.dense.len() {
             self.dense[idx]
         } else {
-            self.sparse.get(&obj_num).copied().unwrap_or(XRefEntry::Free)
+            self.sparse.get(&obj_num).copied().unwrap_or(XRefEntry::Unset)
+        };
+        match e {
+            XRefEntry::Unset => XRefEntry::Free,
+            other => other,
         }
     }
 
@@ -79,25 +84,66 @@ impl XRefTable {
         out
     }
 
-    /// Insert an entry only if not already present (newer xref sections take precedence over /Prev).
+    /// Insert an entry only if not already present (newer xref sections take precedence over /Prev,
+    /// including `Free` tombstones that delete older in-use definitions per ISO 32000-1 §7.5.6 `A2-MEDIO-20`).
+    /// When `override_free` is true (used for `/XRefStm` paired with the same revision's classic xref
+    /// table in hybrid-reference PDFs, ISO 32000-1 §7.5.8.4), an in-use/compressed entry may replace
+    /// a `Free` placeholder from the classic table.
     #[inline]
-    fn insert_if_absent(&mut self, obj_num: u32, entry: XRefEntry) {
+    fn insert_if_absent(&mut self, obj_num: u32, entry: XRefEntry, override_free: bool) {
         let idx = obj_num as usize;
         if idx < DENSE_LIMIT {
             if idx >= self.dense.len() {
                 // Grow cleanly without risking huge allocations on bogus huge IDs unless reasonable
                 let new_len = idx + 1;
                 if self.dense.try_reserve(new_len - self.dense.len()).is_err() {
-                    self.sparse.entry(obj_num).or_insert(entry);
+                    let cur = self.sparse.entry(obj_num).or_insert(XRefEntry::Unset);
+                    if matches!(*cur, XRefEntry::Unset)
+                        || (override_free
+                            && matches!(*cur, XRefEntry::Free)
+                            && !matches!(entry, XRefEntry::Free | XRefEntry::Unset))
+                    {
+                        *cur = entry;
+                    }
                     return;
                 }
-                self.dense.resize(new_len, XRefEntry::Free);
+                self.dense.resize(new_len, XRefEntry::Unset);
             }
-            if matches!(self.dense[idx], XRefEntry::Free) {
+            if matches!(self.dense[idx], XRefEntry::Unset)
+                || (override_free
+                    && matches!(self.dense[idx], XRefEntry::Free)
+                    && !matches!(entry, XRefEntry::Free | XRefEntry::Unset))
+            {
                 self.dense[idx] = entry;
             }
-        } else if self.sparse.len() < 500_000 {
-            self.sparse.entry(obj_num).or_insert(entry);
+        } else if self.sparse.len() < 500_000 || self.sparse.contains_key(&obj_num) {
+            let cur = self.sparse.entry(obj_num).or_insert(XRefEntry::Unset);
+            if matches!(*cur, XRefEntry::Unset)
+                || (override_free
+                    && matches!(*cur, XRefEntry::Free)
+                    && !matches!(entry, XRefEntry::Free | XRefEntry::Unset))
+            {
+                *cur = entry;
+            }
+        }
+    }
+
+    /// Overwrite entry (used by recovery scan so later incremental updates override earlier definitions `A2-MEDIO-21`).
+    #[inline]
+    fn insert_overwrite(&mut self, obj_num: u32, entry: XRefEntry) {
+        let idx = obj_num as usize;
+        if idx < DENSE_LIMIT {
+            if idx >= self.dense.len() {
+                let new_len = idx + 1;
+                if self.dense.try_reserve(new_len - self.dense.len()).is_err() {
+                    self.sparse.insert(obj_num, entry);
+                    return;
+                }
+                self.dense.resize(new_len, XRefEntry::Unset);
+            }
+            self.dense[idx] = entry;
+        } else if self.sparse.len() < 500_000 || self.sparse.contains_key(&obj_num) {
+            self.sparse.insert(obj_num, entry);
         }
     }
 
@@ -124,10 +170,10 @@ impl XRefTable {
         let mut table = Self::new();
         if let Some(start_offset) = find_startxref(data) {
             let mut visited = HashSet::new();
-            let mut queue = vec![start_offset];
+            let mut queue = vec![(start_offset, false)];
             let mut steps = 0usize;
 
-            while let Some(off) = queue.pop() {
+            while let Some((off, override_free)) = queue.pop() {
                 if steps >= MAX_XREF_CHAIN {
                     break;
                 }
@@ -135,16 +181,18 @@ impl XRefTable {
                     continue;
                 }
                 steps += 1;
-                match parse_xref_at(data, off, &mut table) {
+                match parse_xref_at(data, off, &mut table, override_free) {
                     Ok((prev, xrefstm)) => {
                         if let Some(p) = prev {
                             if !visited.contains(&p) {
-                                queue.push(p);
+                                queue.push((p, false));
                             }
                         }
                         if let Some(xs) = xrefstm {
                             if !visited.contains(&xs) {
-                                queue.push(xs);
+                                // Process paired /XRefStm immediately after classic xref (LIFO stack)
+                                // and allow it to override `Free` placeholders in the classic table.
+                                queue.push((xs, true));
                             }
                         }
                     }
@@ -197,6 +245,7 @@ fn parse_xref_at(
     data: &[u8],
     offset: usize,
     table: &mut XRefTable,
+    override_free: bool,
 ) -> Result<(Option<usize>, Option<usize>)> {
     let mut lex = Lexer::new(data, offset);
     lex.skip_ws_and_comments();
@@ -207,7 +256,7 @@ fn parse_xref_at(
         parse_classic_xref(&mut lex, table)
     } else {
         lex.pos = start;
-        parse_xref_stream(&mut lex, table)
+        parse_xref_stream(&mut lex, table, override_free)
     }
 }
 
@@ -247,7 +296,7 @@ fn parse_classic_xref(
         let end_u = end as usize;
         if end_u <= DENSE_LIMIT && end_u > table.dense.len() {
             let _ = table.dense.try_reserve(end_u - table.dense.len());
-            table.dense.resize(end_u, XRefEntry::Free);
+            table.dense.resize(end_u, XRefEntry::Unset);
         }
 
         let mut base_first = first as u32;
@@ -278,10 +327,13 @@ fn parse_classic_xref(
                             offset: off as u64,
                             gen_num: gen_n.clamp(0, u16::MAX as i64) as u16,
                         },
+                        false,
                     );
                 } else if off > 0 {
                     any_bad_offsets = true;
                 }
+            } else if wf == b"f" {
+                table.insert_if_absent(obj_num, XRefEntry::Free, false);
             }
         }
     }
@@ -320,6 +372,7 @@ fn read_be_uint(bytes: &[u8]) -> u64 {
 fn parse_xref_stream(
     lex: &mut Lexer<'_>,
     table: &mut XRefTable,
+    override_free: bool,
 ) -> Result<(Option<usize>, Option<usize>)> {
     let (_, _, obj) = lex.parse_indirect_obj(|_, _| None)?;
     let st = obj
@@ -413,7 +466,7 @@ fn parse_xref_stream(
         .min(DENSE_LIMIT);
     if max_end > table.dense.len() {
         if table.dense.try_reserve(max_end - table.dense.len()).is_ok() {
-            table.dense.resize(max_end, XRefEntry::Free);
+            table.dense.resize(max_end, XRefEntry::Unset);
         }
     }
 
@@ -442,7 +495,9 @@ fn parse_xref_stream(
 
             let obj_num = first + j;
             match ftype {
-                0 => {} // free
+                0 => {
+                    table.insert_if_absent(obj_num, XRefEntry::Free, false);
+                }
                 1 => {
                     if (f1 as usize) < lex.data.len() {
                         table.insert_if_absent(
@@ -451,6 +506,7 @@ fn parse_xref_stream(
                                 offset: f1,
                                 gen_num: f2.min(u16::MAX as u64) as u16,
                             },
+                            override_free,
                         );
                     }
                 }
@@ -462,6 +518,7 @@ fn parse_xref_stream(
                                 objstm: f1 as u32,
                                 index: f2 as u32,
                             },
+                            override_free,
                         );
                     }
                 }
@@ -480,12 +537,46 @@ fn parse_xref_stream(
 }
 
 /// Fallback linear scan for damaged/fuzzed files (bounded to small/medium files).
+/// (`A2-MEDIO-21`: overwrites earlier object defs with later incremental updates, inspects trailers,
+/// and unpacks `/Type /ObjStm` indices!)
 fn recover_xref_scan(data: &[u8], table: &mut XRefTable) {
     if data.len() > 64 * 1024 * 1024 {
         return;
     }
+    let mut objstms: Vec<(u32, usize)> = Vec::new();
+    let mut trailer_scan_budget: usize = 1_048_576;
+    let mut obj_dict_scan_budget: usize = 8_388_608;
     let mut i = 0usize;
     while i < data.len() {
+        // Check for `trailer << ... >>` dictionaries (keep last /Root, /Encrypt, /ID).
+        // Require `<<` after `trailer` and bound total recovery parse bytes to prevent O(N^2)
+        // on hostile inputs like 300k `trailer(\n` (`trailer_miles`).
+        if trailer_scan_budget > 0
+            && i + 7 <= data.len()
+            && &data[i..i + 7] == b"trailer"
+            && (i == 0 || matches!(data[i - 1], b'\n' | b'\r' | b' ' | b'\t'))
+        {
+            let win_end = (i + 16_384).min(data.len());
+            let mut sub_lex = Lexer::new(&data[..win_end], i + 7);
+            sub_lex.skip_ws_and_comments();
+            if sub_lex.pos + 1 < win_end && &data[sub_lex.pos..sub_lex.pos + 2] == b"<<" {
+                let start_p = sub_lex.pos;
+                if let Ok(obj) = sub_lex.parse_obj() {
+                    if let Some(d) = obj.as_dict() {
+                        // Newer trailer at higher offset overrides older trailer keys
+                        for (k, v) in d {
+                            if let Some(existing) = table.trailer.iter_mut().find(|(ek, _)| ek == k) {
+                                existing.1 = v.clone();
+                            } else {
+                                table.trailer.push((k.clone(), v.clone()));
+                            }
+                        }
+                    }
+                }
+                let consumed = sub_lex.pos.saturating_sub(start_p).max(2);
+                trailer_scan_budget = trailer_scan_budget.saturating_sub(consumed);
+            }
+        }
         // Look for line start or whitespace followed by `N G obj`
         if data[i].is_ascii_digit()
             && (i == 0 || matches!(data[i - 1], b'\n' | b'\r' | b' ' | b'\t'))
@@ -499,25 +590,48 @@ fn recover_xref_scan(data: &[u8], table: &mut XRefTable) {
             if w3 == b"obj" {
                 if let (Some(n), Some(g)) = (parse_i64_strict(w1), parse_i64_strict(w2)) {
                     if n >= 0 && n <= u32::MAX as i64 && g >= 0 && g <= u16::MAX as i64 {
-                        table.insert_if_absent(
+                        table.insert_overwrite(
                             n as u32,
                             XRefEntry::InUse {
                                 offset: i as u64,
                                 gen_num: g as u16,
                             },
                         );
-                        // Also check if this object is the /Catalog (only while /Root is missing,
-                        // and strictly bounded to a 16 KB window so unclosed dicts never scan O(N^2) to EOF!)
                         let saved = lex.pos;
-                        if dict_get(&table.trailer, b"Root").is_none() {
+                        if obj_dict_scan_budget > 0 {
                             let win_end = (saved + 16_384).min(data.len());
                             let mut sub_lex = Lexer::new(&data[..win_end], saved);
-                            if let Ok(obj) = sub_lex.parse_obj() {
-                                if obj.dict_get(b"Type").and_then(|o| o.as_name()) == Some(b"Catalog") {
-                                    table
-                                        .trailer
-                                        .push((b"Root".to_vec(), PdfObj::Ref(n as u32, g as u16)));
+                            sub_lex.skip_ws_and_comments();
+                            if sub_lex.pos + 1 < win_end && &data[sub_lex.pos..sub_lex.pos + 2] == b"<<" {
+                                let start_p = sub_lex.pos;
+                                if let Ok(obj) = sub_lex.parse_obj() {
+                                    let typ = obj.dict_get(b"Type").and_then(|o| o.as_name());
+                                    if typ == Some(b"Catalog") {
+                                        if let Some(e) = table.trailer.iter_mut().find(|(k, _)| k == b"Root") {
+                                            e.1 = PdfObj::Ref(n as u32, g as u16);
+                                        } else {
+                                            table
+                                                .trailer
+                                                .push((b"Root".to_vec(), PdfObj::Ref(n as u32, g as u16)));
+                                        }
+                                    } else if typ == Some(b"ObjStm") {
+                                        objstms.push((n as u32, i));
+                                    } else if typ == Some(b"XRef") {
+                                        if let Some(d) = obj.as_dict() {
+                                            for (k, v) in d {
+                                                if matches!(k.as_slice(), b"Root" | b"Encrypt" | b"ID" | b"Info") {
+                                                    if let Some(e) = table.trailer.iter_mut().find(|(ek, _)| ek == k) {
+                                                        e.1 = v.clone();
+                                                    } else {
+                                                        table.trailer.push((k.clone(), v.clone()));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
+                                let consumed = sub_lex.pos.saturating_sub(start_p).max(2);
+                                obj_dict_scan_budget = obj_dict_scan_budget.saturating_sub(consumed);
                             }
                         }
                         i = saved.max(i + 1);
@@ -532,6 +646,51 @@ fn recover_xref_scan(data: &[u8], table: &mut XRefTable) {
         }
         while i < data.len() && (data[i] == b'\n' || data[i] == b'\r') {
             i += 1;
+        }
+    }
+    // Recover compressed objects inside discovered `/Type /ObjStm` streams (`A2-MEDIO-21`)
+    for (stm_num, stm_off) in objstms.into_iter().take(256) {
+        let mut lex = Lexer::new(data, stm_off);
+        if let Ok((_, _, PdfObj::Stream(st))) = lex.parse_indirect_obj(|_, _| None) {
+            let n_objs = dict_get(&st.dict, b"N")
+                .and_then(|o| o.as_i64())
+                .unwrap_or(0)
+                .clamp(0, 65536) as usize;
+            let first = dict_get(&st.dict, b"First")
+                .and_then(|o| o.as_i64())
+                .unwrap_or(0)
+                .max(0) as usize;
+            let raw = &data[st.data_offset.min(data.len())
+                ..st.data_offset.saturating_add(st.data_len).min(data.len())];
+            if let Ok(decoded) = filter::decode_filters(
+                raw,
+                dict_get(&st.dict, b"Filter"),
+                dict_get(&st.dict, b"DecodeParms"),
+                16 * 1024 * 1024,
+            ) {
+                if first <= decoded.len() {
+                    let mut hlex = Lexer::new(&decoded[..first], 0);
+                    for idx in 0..n_objs {
+                        hlex.skip_ws_and_comments();
+                        let wn = hlex.read_word();
+                        hlex.skip_ws_and_comments();
+                        let wo = hlex.read_word();
+                        if let (Some(onum), Some(_)) = (parse_i64_strict(wn), parse_i64_strict(wo)) {
+                            if onum > 0 && onum <= u32::MAX as i64 {
+                                table.insert_overwrite(
+                                    onum as u32,
+                                    XRefEntry::Compressed {
+                                        objstm: stm_num,
+                                        index: idx as u32,
+                                    },
+                                );
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 }

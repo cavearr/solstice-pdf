@@ -29,8 +29,10 @@ pub struct TrueTypeFont {
     unicode_ranges: Vec<(u32, u32, u32)>,
     /// True only when a genuine Unicode cmap (platform 3,1 / 3,10 / 0,*) exists (not symbol 3,0).
     has_real_unicode_cmap: bool,
-    /// Single-byte MacRoman / platform 1,0 (and symbol 3,0) cmap if present.
+    /// Single-byte MacRoman / platform 1,0 cmap if present.
     mac_cmap: HashMap<u8, u16>,
+    /// Dedicated Microsoft Symbol (platform 3, encoding 0) cmap if present (`A2-ALTO-11`).
+    sym_cmap: HashMap<u8, u16>,
     /// Glyph name -> GID from `post` Format 2.0 table (used when TrueType omits `cmap`).
     post_names: HashMap<String, u16>,
     /// Optional CFF table offset if OpenType-CFF (`OTTO`).
@@ -173,6 +175,7 @@ impl TrueTypeFont {
         let mut unicode_cmap = HashMap::new();
         let mut unicode_ranges = Vec::new();
         let mut mac_cmap = HashMap::new();
+        let mut sym_cmap = HashMap::new();
         let mut has_real_unicode_cmap = false;
         if let Some(&(cmap_off, cmap_len)) = tables.get(b"cmap") {
             let end = cmap_off.saturating_add(cmap_len).min(data.len());
@@ -182,6 +185,7 @@ impl TrueTypeFont {
                     &mut unicode_cmap,
                     &mut unicode_ranges,
                     &mut mac_cmap,
+                    &mut sym_cmap,
                 );
             }
         }
@@ -208,6 +212,7 @@ impl TrueTypeFont {
             unicode_ranges,
             has_real_unicode_cmap,
             mac_cmap,
+            sym_cmap,
             post_names,
             cff_range,
         })
@@ -239,6 +244,18 @@ impl TrueTypeFont {
 
     pub fn gid_for_mac(&self, code: u8) -> Option<u16> {
         self.mac_cmap.get(&code).copied()
+    }
+
+    pub fn gid_for_symbol(&self, code: u8) -> Option<u16> {
+        self.sym_cmap.get(&code).copied()
+    }
+
+    pub fn has_mac_cmap(&self) -> bool {
+        !self.mac_cmap.is_empty()
+    }
+
+    pub fn has_symbol_cmap(&self) -> bool {
+        !self.sym_cmap.is_empty()
     }
 
     /// Horizontal advance width scaled to 1000-unit PDF glyph space.
@@ -632,6 +649,7 @@ fn parse_cmap(
     unicode: &mut HashMap<u32, u16>,
     unicode_ranges: &mut Vec<(u32, u32, u32)>,
     mac: &mut HashMap<u8, u16>,
+    sym: &mut HashMap<u8, u16>,
 ) -> bool {
     if cmap.len() < 4 {
         return false;
@@ -693,10 +711,12 @@ fn parse_cmap(
         parse_cmap_subtable(&cmap[off..], &mut tmp, None);
         for (cp, gid) in tmp {
             if gid != 0 {
-                // Microsoft Symbol cmap maps codes either at 0xF000..0xF0FF or directly 0x00..0xFF
+                // Microsoft Symbol cmap (3,0) maps codes at 0xF000..0xF0FF or 0x00..0xFF (`A2-ALTO-11`)
                 if (0xF000..=0xF0FF).contains(&cp) {
+                    sym.entry((cp & 0xFF) as u8).or_insert(gid);
                     mac.entry((cp & 0xFF) as u8).or_insert(gid);
                 } else if cp <= 255 {
+                    sym.entry(cp as u8).or_insert(gid);
                     mac.entry(cp as u8).or_insert(gid);
                 }
                 unicode.entry(cp).or_insert(gid);

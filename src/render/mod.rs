@@ -115,6 +115,9 @@ pub struct RenderCache {
     pub inline_fonts: HashMap<u64, Arc<PdfFont>>,
     /// Cached decoded Type 3 CharProc stream bodies keyed by indirect stream `obj_num`.
     pub type3_streams: HashMap<u32, Arc<[u8]>>,
+    /// Cached uncolored (`d1`) Type 3 glyph alpha masks keyed by `(charproc_obj_num, a_q, b_q, c_q, d_q, sub_x, sub_y)`.
+    /// Eliminates silent truncation on dense pages with >50k repeated Type 3 glyphs!
+    pub type3_glyph_masks: HashMap<(u32, i32, i32, i32, i32, u8, u8), Arc<CachedGlyphMask>>,
     /// Cached rendered `TilingPattern` cells keyed by `(pat_obj_num, tw, th, paint_type, tint_q)`.
     pub pattern_tiles: HashMap<(u32, usize, usize, i64, [u16; 3]), Arc<Vec<[f32; 4]>>>,
     /// Approximate heap bytes currently held in form/mask/glyph/tile caches (capped at 384 MB).

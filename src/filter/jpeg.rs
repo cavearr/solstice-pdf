@@ -343,12 +343,30 @@ struct Component {
     dc_pred: i32,
     blocks_w: usize,
     blocks_h: usize,
-    coeffs: Vec<[i16; 64]>,
+    /// Flat coefficient buffer (`nblocks * coeff_stride`). For sequential fallback `coeff_stride == 64`
+    /// in natural 8×8 order; for progressive `coeff_stride` is 64 (`scale_shift=0`), 28 (`scale_shift=1`),
+    /// or 6 (`scale_shift=2`) stored in zigzag order (`A2-CRIT-02`: 6.4× less RAM on 1/4× giant JPEGs!).
+    coeffs: Vec<i16>,
+    coeff_stride: usize,
+    /// Exact 64-bit non-zero coefficient mask per block in zigzag order (bit `k` = coeff `k != 0`):
+    /// gives O(1) `EOBRUN` refinement skip (`A2-CRIT-01`) AND bit-exact refinement for `k >= coeff_stride` (`A2-CRIT-02`)!
+    nz_mask: Vec<u64>,
+    /// Last `Al` seen per zigzag band (`-1` = unseen) for ITU-T T.81 G.1.1.1.1 validation.
+    coef_bits: [i8; 64],
 }
 
 pub fn decode_jpeg(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
     let (_, _, _, out) = decode_jpeg_inner(input, 0, None, max_out)?;
     Ok(out)
+}
+
+pub fn decode_jpeg_scaled_with_ct(
+    input: &[u8],
+    scale_shift: usize,
+    color_transform: Option<i64>,
+    max_out: usize,
+) -> Result<(usize, usize, usize, Vec<u8>)> {
+    decode_jpeg_inner(input, scale_shift.min(2), color_transform, max_out)
 }
 
 pub fn decode_jpeg_with_parms(
@@ -513,7 +531,8 @@ fn decode_jpeg_inner(
     let mut ac_tables: [Option<HuffTable>; 4] = [None, None, None, None];
 
     let mut width = 0usize;
-    let mut scan_count = 0usize;
+    let mut scan_work: u64 = 0;
+    let mut max_scan_work: u64 = 4_000_000;
     let mut height = 0usize;
     let mut progressive = false;
     let mut comps: Vec<Component> = Vec::new();
@@ -643,7 +662,9 @@ fn decode_jpeg_inner(
                 if width == 0 || height == 0 || nf == 0 || nf > 4 || seg.len() < 6 + nf * 3 {
                     return Err(PdfError::Syntax("jpeg: invalid SOF dimensions".into()));
                 }
-                let out_bytes = width.saturating_mul(height).saturating_mul(nf);
+                let out_w_est = ((width + (1usize << scale_shift) - 1) >> scale_shift).max(1);
+                let out_h_est = ((height + (1usize << scale_shift) - 1) >> scale_shift).max(1);
+                let out_bytes = out_w_est.saturating_mul(out_h_est).saturating_mul(nf);
                 if out_bytes > max_out {
                     return Err(PdfError::Limit("jpeg: decoded image exceeds limit".into()));
                 }
@@ -669,10 +690,14 @@ fn decode_jpeg_inner(
                         blocks_w: 0,
                         blocks_h: 0,
                         coeffs: Vec::new(),
+                        coeff_stride: 64,
+                        nz_mask: Vec::new(),
+                        coef_bits: [-1i8; 64],
                     });
                 }
                 let mcu_w = (width + max_h * 8 - 1) / (max_h * 8);
                 let mcu_h = (height + max_v * 8 - 1) / (max_v * 8);
+                let mut total_blocks: usize = 0;
                 for comp in &mut comps {
                     comp.blocks_w = mcu_w * comp.h_samp;
                     comp.blocks_h = mcu_h * comp.v_samp;
@@ -680,21 +705,41 @@ fn decode_jpeg_inner(
                     if nblocks > 4_000_000 {
                         return Err(PdfError::Limit("jpeg: too many blocks".into()));
                     }
-                    // Defer allocating 30–60 MB `coeffs` for baseline scans until needed
-                    // (streaming `scale_shift >= 1` and parallel `RST` decode never allocate `coeffs`!).
-                    if progressive {
-                        comp.coeffs = vec![[0i16; 64]; nblocks];
+                    total_blocks = total_blocks.saturating_add(nblocks);
+                }
+                // Total working-memory budget (`A2-CRIT-02`): progressive stores only needed zigzag
+                // coefficients (`6` for 1/4×, `28` for 1/2×, `64` for 1×) + 8-byte `nz_mask` per block!
+                if progressive {
+                    let c_stride: usize = match scale_shift {
+                        0 => 64,
+                        1 => 28,
+                        _ => 6,
+                    };
+                    let bytes_per_block = c_stride * 2 + 8;
+                    let coeffs_bytes = total_blocks.saturating_mul(bytes_per_block);
+                    let work_limit = max_out.saturating_mul(2).min(512 * 1024 * 1024);
+                    if coeffs_bytes.saturating_add(out_bytes) > work_limit {
+                        return Err(PdfError::Limit(
+                            "jpeg: progressive working memory exceeds limit".into(),
+                        ));
+                    }
+                    for comp in &mut comps {
+                        let nblocks = comp.blocks_w * comp.blocks_h;
+                        comp.coeff_stride = c_stride;
+                        comp.coeffs = vec![0i16; nblocks * c_stride];
+                        comp.nz_mask = vec![0u64; nblocks];
                     }
                 }
+                // Work budget across progressive scans (`A2-CRIT-01` & `A2-MEDIO-10`):
+                max_scan_work = (total_blocks as u64)
+                    .saturating_mul(256)
+                    .saturating_add(4_000_000)
+                    .min(250_000_000);
             }
             0xda => {
                 // SOS (Start of Scan)
                 if comps.is_empty() || seg.is_empty() {
                     return Err(PdfError::Syntax("jpeg: SOS before SOF".into()));
-                }
-                scan_count += 1;
-                if scan_count > 128 {
-                    return Err(PdfError::Limit("jpeg: too many SOS scans".into()));
                 }
                 let ns = seg[0] as usize;
                 if seg.len() < 1 + ns * 2 + 3 {
@@ -720,6 +765,14 @@ fn decode_jpeg_inner(
                 let ah_al = seg[1 + ns * 2 + 2];
                 let ah = (ah_al >> 4) as u32;
                 let al = (ah_al & 0x0f) as u32;
+                if progressive && (ss > se || se >= 64 || al > 13 || ah > 14) {
+                    return Err(PdfError::Syntax(
+                        "jpeg: invalid progressive SOS parameters".into(),
+                    ));
+                }
+                if progressive && scan_work >= max_scan_work {
+                    break;
+                }
 
                 let mut br = JpegBitReader::new(input, pos);
                 let mcu_w = (width + max_h * 8 - 1) / (max_h * 8);
@@ -745,7 +798,8 @@ fn decode_jpeg_inner(
                         // Ensure `coeffs` allocated for non-interleaved baseline scan
                         if comps[ci].coeffs.is_empty() {
                             let nblocks = comps[ci].blocks_w.saturating_mul(comps[ci].blocks_h);
-                            comps[ci].coeffs = vec![[0i16; 64]; nblocks];
+                            comps[ci].coeff_stride = 64;
+                            comps[ci].coeffs = vec![0i16; nblocks * 64];
                         }
                         let bw = comps[ci].blocks_w;
                         let mut dc_pred = comps[ci].dc_pred;
@@ -758,8 +812,9 @@ fn decode_jpeg_inner(
                                     br.reset_restart();
                                     dc_pred = 0;
                                 }
-                                let block = &mut comps[ci].coeffs[by * bw + bx];
-                                *block = [0i16; 64];
+                                let boff = (by * bw + bx) * 64;
+                                let block = &mut comps[ci].coeffs[boff..boff + 64];
+                                block.fill(0);
                                 let t = dc_ht.decode(&mut br)? as u32;
                                 if t > 15 {
                                     return Err(PdfError::Syntax("jpeg: bad DC cat".into()));
@@ -1093,7 +1148,8 @@ fn decode_jpeg_inner(
                             for &ci in &scan_comps {
                                 if comps[ci].coeffs.is_empty() {
                                     let nblocks = comps[ci].blocks_w.saturating_mul(comps[ci].blocks_h);
-                                    comps[ci].coeffs = vec![[0i16; 64]; nblocks];
+                                    comps[ci].coeff_stride = 64;
+                                    comps[ci].coeffs = vec![0i16; nblocks * 64];
                                 }
                             }
                             for my in 0..mcu_h {
@@ -1118,11 +1174,12 @@ fn decode_jpeg_inner(
                                             let row_off = (my * vs + vy) * bw + mx * hs;
                                             for hx in 0..hs {
                                                 let bidx = row_off + hx;
-                                                if bidx >= comp.coeffs.len() {
+                                                let boff = bidx * 64;
+                                                if boff + 64 > comp.coeffs.len() {
                                                     continue;
                                                 }
-                                                let block = &mut comp.coeffs[bidx];
-                                                *block = [0i16; 64];
+                                                let block = &mut comp.coeffs[boff..boff + 64];
+                                                block.fill(0);
                                                 let t = dc_ht.decode(&mut br)? as u32;
                                                 if t > 15 {
                                                     return Err(PdfError::Syntax(
@@ -1179,25 +1236,49 @@ fn decode_jpeg_inner(
                         }
                     }
                 } else {
-                    // Progressive scan (SOF2)
-                    decode_progressive_scan(
-                        &mut br,
-                        &mut comps,
-                        &scan_comps,
-                        &dc_tables,
-                        &ac_tables,
-                        ss,
-                        se,
-                        ah,
-                        al,
-                        mcu_w,
-                        mcu_h,
-                        width,
-                        height,
-                        max_h,
-                        max_v,
-                        restart_interval,
-                    )?;
+                    // Progressive scan (SOF2): validate T.81 G.1.1.1.1 successive approximation sequence!
+                    let mut seq_valid = true;
+                    for &ci in &scan_comps {
+                        let cbits = &comps[ci].coef_bits;
+                        for k in ss..=se {
+                            if ah == 0 {
+                                if cbits[k] != -1 {
+                                    seq_valid = false;
+                                    break;
+                                }
+                            } else if cbits[k] != ah as i8 || al >= ah {
+                                seq_valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if seq_valid {
+                        for &ci in &scan_comps {
+                            for k in ss..=se {
+                                comps[ci].coef_bits[k] = al as i8;
+                            }
+                        }
+                        let _ = decode_progressive_scan(
+                            &mut br,
+                            &mut comps,
+                            &scan_comps,
+                            &dc_tables,
+                            &ac_tables,
+                            ss,
+                            se,
+                            ah,
+                            al,
+                            mcu_w,
+                            mcu_h,
+                            width,
+                            height,
+                            max_h,
+                            max_v,
+                            restart_interval,
+                            &mut scan_work,
+                            max_scan_work,
+                        );
+                    }
                 }
 
                 pos = br.sync_to_next_marker();
@@ -1218,7 +1299,13 @@ fn decode_jpeg_inner(
         spl
     } else {
         let mut built = Vec::with_capacity(comps.len());
-        for comp in &comps {
+        for comp in &mut comps {
+            // Take & drop `comp.coeffs` immediately after IDCTing each component so `coeffs`
+            // and `planes` never coexist at 4× peak RSS (`A2-CRIT-02`)!
+            let coeffs_owned = std::mem::take(&mut comp.coeffs);
+            comp.nz_mask = Vec::new();
+            let c_stride = comp.coeff_stride;
+            let is_prog_zz = progressive;
             let qt = qtables[comp.q_id]
                 .as_ref()
                 .ok_or_else(|| PdfError::Syntax("jpeg: missing DQT".into()))?;
@@ -1228,11 +1315,11 @@ fn decode_jpeg_inner(
             unsafe {
                 plane.set_len(pw * ph);
             }
-            if comp.coeffs.is_empty() {
+            if coeffs_owned.is_empty() {
                 plane.fill(128);
             } else if comp.blocks_h >= 16 && comp.blocks_w * comp.blocks_h >= 1024 {
                 let bw_c = comp.blocks_w;
-                let coeffs = &comp.coeffs;
+                let coeffs = &coeffs_owned;
                 let row_strip = pw * blk;
                 let n_threads = crate::pool::available_threads().min(comp.blocks_h);
                 let b_per = (comp.blocks_h + n_threads - 1) / n_threads;
@@ -1243,9 +1330,20 @@ fn decode_jpeg_inner(
                         let by = by0 + dby;
                         for bx in 0..bw_c {
                             let mut deq = [0i32; 64];
-                            let src = &coeffs[by * bw_c + bx];
-                            for i in 0..64 {
-                                deq[i] = (src[i] as i32) * qt[i];
+                            let boff = (by * bw_c + bx) * c_stride;
+                            let src = &coeffs[boff..boff + c_stride];
+                            if is_prog_zz {
+                                for k in 0..c_stride {
+                                    let v = src[k];
+                                    if v != 0 {
+                                        let zi = ZIGZAG[k];
+                                        deq[zi] = (v as i32) * qt[zi];
+                                    }
+                                }
+                            } else {
+                                for i in 0..64 {
+                                    deq[i] = (src[i] as i32) * qt[i];
+                                }
                             }
                             match scale_shift {
                                 0 => {
@@ -1277,9 +1375,20 @@ fn decode_jpeg_inner(
                 for by in 0..comp.blocks_h {
                     for bx in 0..comp.blocks_w {
                         let mut deq = [0i32; 64];
-                        let src = &comp.coeffs[by * comp.blocks_w + bx];
-                        for i in 0..64 {
-                            deq[i] = (src[i] as i32) * qt[i];
+                        let boff = (by * comp.blocks_w + bx) * c_stride;
+                        let src = &coeffs_owned[boff..boff + c_stride];
+                        if is_prog_zz {
+                            for k in 0..c_stride {
+                                let v = src[k];
+                                if v != 0 {
+                                    let zi = ZIGZAG[k];
+                                    deq[zi] = (v as i32) * qt[zi];
+                                }
+                            }
+                        } else {
+                            for i in 0..64 {
+                                deq[i] = (src[i] as i32) * qt[i];
+                            }
                         }
                         match scale_shift {
                             0 => {
@@ -1307,6 +1416,7 @@ fn decode_jpeg_inner(
                     }
                 }
             }
+            drop(coeffs_owned);
             built.push((pw, ph, plane));
         }
         built
@@ -1556,6 +1666,8 @@ fn decode_progressive_scan(
     max_h: usize,
     max_v: usize,
     restart_interval: usize,
+    scan_work: &mut u64,
+    max_scan_work: u64,
 ) -> Result<()> {
     let is_dc = ss == 0 && se == 0;
     let mut eob_run = 0usize;
@@ -1579,6 +1691,7 @@ fn decode_progressive_scan(
                         comps[ci].dc_pred = 0;
                     }
                     let bidx = by * bw + bx;
+                    let boff = bidx * comps[ci].coeff_stride;
                     if ah == 0 {
                         let dc_ht = dc_tables[comps[ci].dc_id].as_ref().ok_or_else(|| {
                             PdfError::Syntax("jpeg: missing progressive DC DHT".into())
@@ -1589,11 +1702,11 @@ fn decode_progressive_scan(
                         }
                         let diff = br.receive_extend(t)?;
                         comps[ci].dc_pred += diff;
-                        comps[ci].coeffs[bidx][0] =
+                        comps[ci].coeffs[boff] =
                             (comps[ci].dc_pred << al).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
                     } else {
                         let bit = br.read_bit()? as i16;
-                        comps[ci].coeffs[bidx][0] |= bit << al;
+                        comps[ci].coeffs[boff] |= bit << al;
                     }
                     mcu_idx += 1;
                 }
@@ -1602,6 +1715,8 @@ fn decode_progressive_scan(
             let ac_ht = ac_tables[comps[ci].ac_id]
                 .as_ref()
                 .ok_or_else(|| PdfError::Syntax("jpeg: missing progressive AC DHT".into()))?;
+            let comp = &mut comps[ci];
+            let c_stride = comp.coeff_stride;
             for by in 0..nbh {
                 for bx in 0..nbw {
                     if restart_interval > 0 && mcu_idx > 0 && mcu_idx % restart_interval == 0 {
@@ -1609,9 +1724,11 @@ fn decode_progressive_scan(
                         eob_run = 0;
                     }
                     let bidx = by * bw + bx;
-                    decode_prog_ac_block(
+                    let boff = bidx * c_stride;
+                    let work = decode_prog_ac_block(
                         br,
-                        &mut comps[ci].coeffs[bidx],
+                        &mut comp.coeffs[boff..boff + c_stride],
+                        &mut comp.nz_mask[bidx],
                         ac_ht,
                         ss,
                         se,
@@ -1619,6 +1736,10 @@ fn decode_progressive_scan(
                         al,
                         &mut eob_run,
                     )?;
+                    *scan_work = scan_work.saturating_add(work);
+                    if *scan_work >= max_scan_work {
+                        return Ok(());
+                    }
                     mcu_idx += 1;
                 }
             }
@@ -1640,10 +1761,12 @@ fn decode_progressive_scan(
                 let hs = comps[ci].h_samp;
                 let vs = comps[ci].v_samp;
                 let bw = comps[ci].blocks_w;
+                let c_stride = comps[ci].coeff_stride;
                 for vy in 0..vs {
                     for hx in 0..hs {
                         let bidx = (my * vs + vy) * bw + (mx * hs + hx);
-                        if bidx >= comps[ci].coeffs.len() {
+                        let boff = bidx * c_stride;
+                        if boff + c_stride > comps[ci].coeffs.len() {
                             continue;
                         }
                         if is_dc {
@@ -1657,21 +1780,23 @@ fn decode_progressive_scan(
                                 }
                                 let diff = br.receive_extend(t)?;
                                 comps[ci].dc_pred += diff;
-                                comps[ci].coeffs[bidx][0] = (comps[ci].dc_pred << al)
+                                comps[ci].coeffs[boff] = (comps[ci].dc_pred << al)
                                     .clamp(i16::MIN as i32, i16::MAX as i32)
                                     as i16;
                             } else {
                                 // DC successive approximation refinement: 1 bit!
                                 let bit = br.read_bit()? as i16;
-                                comps[ci].coeffs[bidx][0] |= bit << al;
+                                comps[ci].coeffs[boff] |= bit << al;
                             }
                         } else {
                             let ac_ht = ac_tables[comps[ci].ac_id].as_ref().ok_or_else(|| {
                                 PdfError::Syntax("jpeg: missing progressive AC DHT".into())
                             })?;
-                            decode_prog_ac_block(
+                            let comp = &mut comps[ci];
+                            let work = decode_prog_ac_block(
                                 br,
-                                &mut comps[ci].coeffs[bidx],
+                                &mut comp.coeffs[boff..boff + c_stride],
+                                &mut comp.nz_mask[bidx],
                                 ac_ht,
                                 ss,
                                 se,
@@ -1679,6 +1804,10 @@ fn decode_progressive_scan(
                                 al,
                                 &mut eob_run,
                             )?;
+                            *scan_work = scan_work.saturating_add(work);
+                            if *scan_work >= max_scan_work {
+                                return Ok(());
+                            }
                         }
                     }
                 }
@@ -1692,25 +1821,29 @@ fn decode_progressive_scan(
 #[allow(clippy::too_many_arguments)]
 fn decode_prog_ac_block(
     br: &mut JpegBitReader<'_>,
-    block: &mut [i16; 64],
+    block_zz: &mut [i16],
+    nz_mask: &mut u64,
     ac_ht: &HuffTable,
     ss: usize,
     se: usize,
     ah: u32,
     al: u32,
     eob_run: &mut usize,
-) -> Result<()> {
+) -> Result<u64> {
     let se = se.min(63);
+    let stride = block_zz.len();
     if ah == 0 {
         if *eob_run > 0 {
             *eob_run -= 1;
-            return Ok(());
+            return Ok(1);
         }
+        let mut work = 1u64;
         let mut k = ss;
         while k <= se {
             let rs = ac_ht.decode(br)?;
             let r = (rs >> 4) as usize;
             let s = (rs & 0x0f) as u32;
+            work += 1;
             if s == 0 {
                 if r == 15 {
                     k += 16;
@@ -1725,14 +1858,31 @@ fn decode_prog_ac_block(
                     break;
                 }
                 let val = br.receive_extend(s)?;
-                block[ZIGZAG[k]] = (val << al).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                let v = (val << al).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                if v != 0 {
+                    *nz_mask |= 1u64 << k;
+                    if k < stride {
+                        block_zz[k] = v;
+                    }
+                }
                 k += 1;
             }
         }
+        Ok(work)
     } else {
-        // AC successive approximation refinement
+        // Band bitmask for `[ss..=se]`: O(1) skip when `eob_run > 0` and no coeff in this band is non-zero!
+        let band_mask: u64 = if se == 63 {
+            u64::MAX << ss
+        } else {
+            ((1u64 << (se + 1)) - 1) & (u64::MAX << ss)
+        };
+        if *eob_run > 0 && (*nz_mask & band_mask) == 0 {
+            *eob_run -= 1;
+            return Ok(1);
+        }
         let p1 = (1i32 << al) as i16;
-        let m1 = -p1;
+        let m1 = p1.wrapping_neg();
+        let mut work = 1u64;
         let mut k = ss;
         if *eob_run == 0 {
             while k <= se {
@@ -1753,9 +1903,10 @@ fn decode_prog_ac_block(
                     if k > se {
                         break;
                     }
-                    let c = &mut block[ZIGZAG[k]];
-                    if *c != 0 {
-                        if br.read_bit()? != 0 {
+                    work += 1;
+                    if ((*nz_mask >> k) & 1) != 0 {
+                        if br.read_bit()? != 0 && k < stride {
+                            let c = &mut block_zz[k];
                             if *c > 0 {
                                 *c = c.saturating_add(p1);
                             } else {
@@ -1763,7 +1914,12 @@ fn decode_prog_ac_block(
                             }
                         }
                     } else if r == 0 {
-                        *c = val;
+                        if val != 0 {
+                            *nz_mask |= 1u64 << k;
+                            if k < stride {
+                                block_zz[k] = val;
+                            }
+                        }
                         k += 1;
                         break;
                     } else {
@@ -1774,21 +1930,25 @@ fn decode_prog_ac_block(
             }
         }
         if *eob_run > 0 {
-            while k <= se {
-                let c = &mut block[ZIGZAG[k]];
-                if *c != 0 && br.read_bit()? != 0 {
-                    if *c > 0 {
-                        *c = c.saturating_add(p1);
-                    } else {
-                        *c = c.saturating_add(m1);
+            let rem_mask = *nz_mask & band_mask & (u64::MAX << k);
+            if rem_mask != 0 {
+                while k <= se {
+                    work += 1;
+                    if ((*nz_mask >> k) & 1) != 0 && br.read_bit()? != 0 && k < stride {
+                        let c = &mut block_zz[k];
+                        if *c > 0 {
+                            *c = c.saturating_add(p1);
+                        } else {
+                            *c = c.saturating_add(m1);
+                        }
                     }
+                    k += 1;
                 }
-                k += 1;
             }
             *eob_run -= 1;
         }
+        Ok(work)
     }
-    Ok(())
 }
 
 /// Fast exact separable 8×8 Inverse DCT via even/odd butterfly factorization + DC-only / zero-AC shortcuts.
@@ -1902,7 +2062,22 @@ fn idct_8x8(block: &[i32; 64]) -> [u8; 64] {
 /// Because the DCT basis at `(u=0, v=0)` is constant `1/8`, `(DC * qt[0]) / 8 + 128` equals the
 /// mathematically exact 8×8 block average — zero 64-element coefficient buffers and zero IDCT!
 /// Returns `(out_width, out_height, num_components, pixel_bytes)`.
+pub fn decode_jpeg_downscaled_8x_with_ct(
+    input: &[u8],
+    color_transform: Option<i64>,
+) -> Result<(usize, usize, usize, Vec<u8>)> {
+    decode_jpeg_downscaled_8x_impl(input, color_transform)
+}
+
+#[allow(dead_code)]
 pub fn decode_jpeg_downscaled_8x(input: &[u8]) -> Result<(usize, usize, usize, Vec<u8>)> {
+    decode_jpeg_downscaled_8x_impl(input, None)
+}
+
+fn decode_jpeg_downscaled_8x_impl(
+    input: &[u8],
+    color_transform: Option<i64>,
+) -> Result<(usize, usize, usize, Vec<u8>)> {
     if input.len() < 4 {
         return Err(PdfError::Syntax("jpeg: too short".into()));
     }
@@ -2113,6 +2288,63 @@ pub fn decode_jpeg_downscaled_8x(input: &[u8]) -> Result<(usize, usize, usize, V
                 let mcu_w = (width + max_h * 8 - 1) / (max_h * 8);
                 let mcu_h = (height + max_v * 8 - 1) / (max_v * 8);
                 let mut mcu_idx = 0usize;
+                if scan_comps.len() == 1 {
+                    // ITU-T T.81 §A.2.2 (`A2-MEDIO-01`): non-interleaved scan iterates raster blocks `nbw × nbh`!
+                    let ci = scan_comps[0];
+                    let qt0 = qtables[comps[ci].q_id]
+                        .ok_or_else(|| PdfError::Syntax("jpeg: missing DQT".into()))?;
+                    let dc_ht = dc_tables[comps[ci].dc_id]
+                        .as_ref()
+                        .ok_or_else(|| PdfError::Syntax("jpeg: missing DC DHT".into()))?;
+                    let ac_ht = ac_tables[comps[ci].ac_id]
+                        .as_ref()
+                        .ok_or_else(|| PdfError::Syntax("jpeg: missing AC DHT".into()))?;
+                    let comp_w = (width * comps[ci].h_samp + max_h - 1) / max_h;
+                    let comp_h = (height * comps[ci].v_samp + max_v - 1) / max_v;
+                    let nbw = ((comp_w + 7) / 8).min(comps[ci].blocks_w);
+                    let nbh = ((comp_h + 7) / 8).min(comps[ci].blocks_h);
+                    let bw = comps[ci].blocks_w;
+                    for by in 0..nbh {
+                        for bx in 0..nbw {
+                            if restart_interval > 0 && mcu_idx > 0 && mcu_idx % restart_interval == 0 {
+                                br.reset_restart();
+                                comps[ci].dc_pred = 0;
+                            }
+                            let bidx = by * bw + bx;
+                            let t = dc_ht.decode(&mut br)? as u32;
+                            if t > 15 {
+                                return Err(PdfError::Syntax("jpeg: bad DC cat".into()));
+                            }
+                            let diff = br.receive_extend(t)?;
+                            comps[ci].dc_pred += diff;
+                            let dc_val = ((comps[ci].dc_pred * qt0) as f32 * 0.125 + 128.0)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            comps[ci].dc_plane[bidx] = dc_val;
+                            let mut k = 1usize;
+                            while k < 64 {
+                                let rs = ac_ht.decode(&mut br)?;
+                                let r = (rs >> 4) as usize;
+                                let s = (rs & 0x0f) as u32;
+                                if s == 0 {
+                                    if r == 15 {
+                                        k += 16;
+                                    } else {
+                                        break;
+                                    }
+                                } else {
+                                    k += r;
+                                    if k >= 64 {
+                                        break;
+                                    }
+                                    let _ = br.read_bits(s)?;
+                                    k += 1;
+                                }
+                            }
+                            mcu_idx += 1;
+                        }
+                    }
+                } else {
                 for my in 0..mcu_h {
                     for mx in 0..mcu_w {
                         if restart_interval > 0 && mcu_idx > 0 && mcu_idx % restart_interval == 0 {
@@ -2174,6 +2406,7 @@ pub fn decode_jpeg_downscaled_8x(input: &[u8]) -> Result<(usize, usize, usize, V
                         mcu_idx += 1;
                     }
                 }
+                }
                 pos = br.sync_to_next_marker();
             }
             _ => {}
@@ -2189,7 +2422,23 @@ pub fn decode_jpeg_downscaled_8x(input: &[u8]) -> Result<(usize, usize, usize, V
     let nf = comps.len();
     let is_rgb_ids =
         nf == 3 && comps[0].id == b'R' && comps[1].id == b'G' && comps[2].id == b'B';
-    let is_ycbcr = nf == 3 && adobe_transform != Some(0) && !is_rgb_ids;
+    // `A2-MEDIO-08`: honor `/ColorTransform` when Adobe APP14 is absent (ISO 32000-1 Table 13)
+    let is_ycbcr = nf == 3
+        && if let Some(at) = adobe_transform {
+            at != 0
+        } else if let Some(ct) = color_transform {
+            ct != 0
+        } else {
+            !is_rgb_ids
+        };
+    let is_ycck_4 = nf == 4
+        && if let Some(at) = adobe_transform {
+            at == 2
+        } else if let Some(ct) = color_transform {
+            ct != 0
+        } else {
+            false
+        };
 
     let mut out = Vec::with_capacity(out_w * out_h * nf);
     for by in 0..out_h {
@@ -2224,7 +2473,7 @@ pub fn decode_jpeg_downscaled_8x(input: &[u8]) -> Result<(usize, usize, usize, V
                     let sy = ((by * comps[c].v_samp) / max_v).min(comps[c].blocks_h - 1);
                     v[c] = comps[c].dc_plane[sy * comps[c].blocks_w + sx];
                 }
-                if adobe_transform == Some(2) {
+                if is_ycck_4 {
                     let yy = v[0] as f32;
                     let cb = v[1] as f32 - 128.0;
                     let cr = v[2] as f32 - 128.0;

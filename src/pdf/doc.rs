@@ -12,7 +12,7 @@ use crate::filter;
 use crate::mmap::FileBacking;
 use crate::pdf::crypto::{CryptMethod, SecurityHandler};
 use crate::pdf::lexer::{parse_i64_strict, Lexer};
-use crate::pdf::object::{dict_get, PdfObj, PdfStream};
+use crate::pdf::object::{dict_get, PdfDict, PdfObj, PdfStream};
 use crate::pdf::xref::{XRefEntry, XRefTable};
 
 const MAX_RESOLVE_DEPTH: usize = 64;
@@ -240,7 +240,7 @@ impl Document {
         let pages_dict = doc.resolve(&pages_val)?;
         let mut count = pages_dict
             .dict_get(b"Count")
-            .and_then(|o| o.as_i64())
+            .and_then(|o| doc.resolve_i64(o))
             .unwrap_or(0);
         // Some real-world PDFs declare `/Count 0` (or omit `/Count`) despite having valid `/Kids` pages:
         // fall back to counting actual `/Page` leaves iteratively (cycle-safe and bounded).
@@ -466,7 +466,7 @@ impl Document {
 
         let entry = self.xref.get(obj_num);
         let parsed_res: Result<PdfObj> = match entry {
-            XRefEntry::Free => Ok(PdfObj::Null),
+            XRefEntry::Free | XRefEntry::Unset => Ok(PdfObj::Null),
             XRefEntry::InUse { offset, gen_num: _ } => {
                 let off = offset as usize;
                 let data = self.backing.as_slice();
@@ -570,12 +570,26 @@ impl Document {
         let st = obj
             .as_stream()
             .ok_or_else(|| PdfError::Syntax("ObjStm is not a stream".into()))?;
-        let n_objs = dict_get(&st.dict, b"N")
-            .and_then(|o| o.as_i64())
+        let resolve_objstm_i64 = |obj_opt: Option<&PdfObj>| -> Option<i64> {
+            let o = obj_opt?;
+            if let Some(i) = o.as_i64() {
+                return Some(i);
+            }
+            if let Some((rn, _)) = o.as_ref() {
+                if rn != objstm_num && !seen.contains(&rn) && seen.len() < MAX_RESOLVE_DEPTH {
+                    let mut sub_seen = seen.clone();
+                    return self
+                        .get_object_inner(rn, &mut sub_seen)
+                        .ok()
+                        .and_then(|ro| ro.as_i64());
+                }
+            }
+            None
+        };
+        let n_objs = resolve_objstm_i64(dict_get(&st.dict, b"N"))
             .unwrap_or(0)
             .clamp(0, 1_000_000) as usize;
-        let first = dict_get(&st.dict, b"First")
-            .and_then(|o| o.as_i64())
+        let first = resolve_objstm_i64(dict_get(&st.dict, b"First"))
             .unwrap_or(0)
             .max(0) as usize;
 
@@ -662,14 +676,14 @@ impl Document {
                                         let rsv = self.resolve(&sv).unwrap_or(sv);
                                         sub_out.push((sk, rsv));
                                     }
-                                    PdfObj::Dict(sub_out)
+                                    PdfObj::Dict(PdfDict::new(sub_out))
                                 }
                                 Ok(other) => other,
                                 Err(_) => cv,
                             };
                             cf_out.push((ck, resolved_cf));
                         }
-                        PdfObj::Dict(cf_out)
+                        PdfObj::Dict(PdfDict::new(cf_out))
                     }
                     Ok(other) => other,
                     Err(_) => v.clone(),
@@ -681,7 +695,7 @@ impl Document {
             };
             out.push((k.clone(), resolved_v));
         }
-        PdfObj::Dict(out)
+        PdfObj::Dict(PdfDict::new(out))
     }
 
     /// Pre-decompress all ObjStms referenced by XRef in parallel across CPU cores
@@ -745,6 +759,12 @@ impl Document {
                         let Some(st) = obj.as_stream() else {
                             continue;
                         };
+                        // If `/N` or `/First` is an indirect reference (`R2-ALTO-05`), defer to lazy `load_objstm`
+                        if matches!(dict_get(&st.dict, b"N"), Some(PdfObj::Ref(_, _)))
+                            || matches!(dict_get(&st.dict, b"First"), Some(PdfObj::Ref(_, _)))
+                        {
+                            continue;
+                        }
                         let n_objs = dict_get(&st.dict, b"N")
                             .and_then(|o| o.as_i64())
                             .unwrap_or(0)
@@ -834,12 +854,53 @@ impl Document {
         &data[start..end]
     }
 
+    /// Determine the effective CryptMethod for `st`, honoring explicit `/Filter /Crypt` (`A2-MEDIO-22`).
+    fn effective_stream_crypt_method(&self, st: &PdfStream, sec: &SecurityHandler) -> CryptMethod {
+        if sec.encrypt_obj_num == Some(st.obj_num) {
+            return CryptMethod::None;
+        }
+        // Check if first filter is `/Crypt` (with optional `/DecodeParms << /Name ... >>`)
+        if let Some(f_raw) = dict_get(&st.dict, b"Filter") {
+            if let Ok(f_obj) = self.resolve(f_raw) {
+                let first_is_crypt = match &f_obj {
+                    PdfObj::Name(n) => n == b"Crypt",
+                    PdfObj::Array(a) => a
+                        .first()
+                        .and_then(|x| self.resolve(x).ok())
+                        .and_then(|x| x.as_name().map(|n| n == b"Crypt"))
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                if first_is_crypt {
+                    let cf_name: Vec<u8> = dict_get(&st.dict, b"DecodeParms")
+                        .and_then(|p| self.resolve(p).ok())
+                        .and_then(|p| match p {
+                            PdfObj::Dict(_) => Some(p),
+                            PdfObj::Array(a) => a.first().and_then(|x| self.resolve(x).ok()),
+                            _ => None,
+                        })
+                        .and_then(|d| d.dict_get(b"Name").cloned())
+                        .and_then(|n| self.resolve(&n).ok())
+                        .and_then(|n| n.as_name().map(|s| s.to_vec()))
+                        .unwrap_or_else(|| b"Identity".to_vec());
+                    return sec
+                        .cf_methods
+                        .get(&cf_name)
+                        .copied()
+                        .unwrap_or(CryptMethod::None);
+                }
+            }
+        }
+        sec.stream_method
+    }
+
     /// Decrypt and decode a PDF stream with explicit output cap.
     pub fn stream_decrypted_bytes(&self, st: &PdfStream) -> Vec<u8> {
         let raw = self.stream_raw_bytes(st);
         if let Some(sec) = &self.security {
-            if sec.stream_method != CryptMethod::None && sec.encrypt_obj_num != Some(st.obj_num) {
-                return sec.decrypt_bytes(raw, st.obj_num, st.gen_num, sec.stream_method);
+            let m = self.effective_stream_crypt_method(st, sec);
+            if m != CryptMethod::None {
+                return sec.decrypt_bytes(raw, st.obj_num, st.gen_num, m);
             }
         }
         raw.to_vec()
@@ -868,9 +929,9 @@ impl Document {
         let raw = self.stream_raw_bytes(st);
         let decrypted_owned;
         let payload: &[u8] = if let Some(sec) = &self.security {
-            if sec.stream_method != CryptMethod::None && sec.encrypt_obj_num != Some(st.obj_num) {
-                decrypted_owned =
-                    sec.decrypt_bytes(raw, st.obj_num, st.gen_num, sec.stream_method);
+            let m = self.effective_stream_crypt_method(st, sec);
+            if m != CryptMethod::None {
+                decrypted_owned = sec.decrypt_bytes(raw, st.obj_num, st.gen_num, m);
                 &decrypted_owned
             } else {
                 raw
@@ -917,13 +978,22 @@ impl Document {
             return;
         }
         match po {
-            PdfObj::Dict(entries) => {
-                if let Some(glob_ref) = dict_get(entries, b"JBIG2Globals").cloned() {
+            PdfObj::Dict(dict) => {
+                // Also resolve scalar indirect references inside `/DecodeParms` (`R2-ALTO-06`:
+                // `/Predictor`, `/Colors`, `/BitsPerComponent`, `/Columns`, `/EarlyChange`, `/K`, `/Rows`, etc.)
+                for (k, v) in dict.entries.iter_mut() {
+                    if k.as_slice() != b"JBIG2Globals" && matches!(v, PdfObj::Ref(_, _)) {
+                        if let Ok(rv) = self.resolve(v) {
+                            *v = rv;
+                        }
+                    }
+                }
+                if let Some(glob_ref) = dict.get(b"JBIG2Globals").cloned() {
                     if let Ok(PdfObj::Stream(gst)) = self.resolve(&glob_ref) {
                         if let Ok(gbytes) =
                             self.decode_stream_inner(&gst, 64 * 1024 * 1024, ancestors, stream_depth)
                         {
-                            entries.push((b"__JBIG2GlobalsBytes".to_vec(), PdfObj::Str(gbytes)));
+                            dict.push(b"__JBIG2GlobalsBytes".to_vec(), PdfObj::Str(gbytes));
                         }
                     }
                 }
@@ -1029,11 +1099,12 @@ impl Document {
                                     let kid_count: usize = if kid_type == Some(b"Page") {
                                         1
                                     } else {
-                                        kid_obj
+                                        let c = kid_obj
                                             .dict_get(b"Count")
-                                            .and_then(|o| o.as_i64())
+                                            .and_then(|o| self.resolve_i64(o))
                                             .unwrap_or(0)
-                                            .max(0) as usize
+                                            .max(0) as usize;
+                                        if c > 0 { c } else { self.count_pages_structural(&kid_obj, kid_num) }
                                     };
                                     if remaining < kid_count {
                                         cur_num = kid_num;
@@ -1064,7 +1135,7 @@ impl Document {
             if let Some(cb) = self.read_box(&cur_obj, b"CropBox") {
                 inherited_crop = Some(cb);
             }
-            if let Some(rot) = cur_obj.dict_get(b"Rotate").and_then(|o| o.as_i64()) {
+            if let Some(rot) = cur_obj.dict_get(b"Rotate").and_then(|o| self.resolve_i64(o)) {
                 inherited_rotate = (((rot % 360) + 360) % 360) as i32;
             }
             if let Some(res) = cur_obj.dict_get(b"Resources") {
@@ -1096,12 +1167,12 @@ impl Document {
                 };
                 let user_unit = cur_obj
                     .dict_get(b"UserUnit")
-                    .and_then(|o| o.as_f64())
+                    .and_then(|o| self.resolve_f64(o))
                     .filter(|&u| u > 0.0)
                     .unwrap_or(1.0);
                 let resources = match inherited_resources {
-                    Some(r) => self.resolve(&r).unwrap_or(PdfObj::Dict(Vec::new())),
-                    None => PdfObj::Dict(Vec::new()),
+                    Some(r) => self.resolve(&r).unwrap_or_else(|_| PdfObj::Dict(PdfDict::empty())),
+                    None => PdfObj::Dict(PdfDict::empty()),
                 };
                 return Ok(PageInfo {
                     obj_num: cur_num,
@@ -1147,11 +1218,12 @@ impl Document {
                 let kid_count: usize = if kid_type == Some(b"Page") {
                     1
                 } else {
-                    kid_obj
+                    let c = kid_obj
                         .dict_get(b"Count")
-                        .and_then(|o| o.as_i64())
+                        .and_then(|o| self.resolve_i64(o))
                         .unwrap_or(0)
-                        .max(0) as usize
+                        .max(0) as usize;
+                    if c > 0 { c } else { self.count_pages_structural(&kid_obj, kid_num) }
                 };
 
                 if remaining < kid_count {
@@ -1174,6 +1246,45 @@ impl Document {
         }
 
         Err(PdfError::Limit("page tree traversal step limit exceeded".into()))
+    }
+
+    /// Structural cycle-safe fallback leaf counter when an intermediate `/Pages` node omits `/Count`
+    /// or declares `/Count 0` (`R2-ALTO-01` & `A2-MEDIO-25`).
+    fn count_pages_structural(&self, root: &PdfObj, root_num: u32) -> usize {
+        let mut stack: Vec<PdfObj> = vec![root.clone()];
+        let mut seen: HashSet<u32> = HashSet::new();
+        if root_num != 0 {
+            seen.insert(root_num);
+        }
+        let mut leaves = 0usize;
+        let mut steps = 0usize;
+        while let Some(node) = stack.pop() {
+            steps += 1;
+            if steps > 100_000 {
+                break;
+            }
+            if node.dict_get(b"Type").and_then(|o| o.as_name()) == Some(b"Page") {
+                leaves += 1;
+                continue;
+            }
+            if let Some(kids_raw) = node.dict_get(b"Kids") {
+                if let Ok(PdfObj::Array(arr)) = self.resolve(kids_raw) {
+                    for kid in arr {
+                        if let Some((kn, _)) = kid.as_ref() {
+                            if !seen.insert(kn) {
+                                continue;
+                            }
+                            if let Ok(ko) = self.get_object(kn) {
+                                stack.push((*ko).clone());
+                            }
+                        } else {
+                            stack.push(kid);
+                        }
+                    }
+                }
+            }
+        }
+        leaves
     }
 
     /// Read all content streams of a page into a single buffer (separated by spaces so tokens
@@ -1392,7 +1503,8 @@ impl Document {
                 Err(_) => Ok(Vec::new()),
             },
             PdfObj::Array(arr) => {
-                let mut all_chunks: Vec<Vec<u8>> = Vec::with_capacity(arr.len() * 2);
+                const COALESCE_LIMIT: usize = 2 * 1024 * 1024;
+                let mut all_chunks: Vec<Vec<u8>> = Vec::with_capacity(arr.len().min(64));
                 let mut total_len = 0usize;
                 for item in arr {
                     let resolved = self.resolve(&item)?;
@@ -1415,7 +1527,15 @@ impl Document {
                                 last.push(b'\n');
                                 total_len += 1;
                             }
-                            all_chunks.extend(cks);
+                            for ck in cks {
+                                if let Some(prev) = all_chunks.last_mut() {
+                                    if prev.len() + ck.len() <= COALESCE_LIMIT {
+                                        prev.extend_from_slice(&ck);
+                                        continue;
+                                    }
+                                }
+                                all_chunks.push(ck);
+                            }
                         }
                     }
                 }
@@ -1618,14 +1738,21 @@ impl Document {
                 let p = sub.windows(3).position(|w| w == b"obj")?;
                 &data[off + p + 3..]
             }
-            XRefEntry::Free => return None,
+            XRefEntry::Free | XRefEntry::Unset => return None,
         };
         scan_pages_dict_raw(slice)
     }
 
+    pub fn resolve_i64(&self, obj: &PdfObj) -> Option<i64> {
+        match obj {
+            PdfObj::Ref(_, _) => self.resolve_arc(obj).ok()?.as_i64(),
+            other => other.as_i64(),
+        }
+    }
+
     pub fn resolve_f64(&self, obj: &PdfObj) -> Option<f64> {
         match obj {
-            PdfObj::Ref(_, _) => self.resolve(obj).ok()?.as_f64(),
+            PdfObj::Ref(_, _) => self.resolve_arc(obj).ok()?.as_f64(),
             other => other.as_f64(),
         }
     }

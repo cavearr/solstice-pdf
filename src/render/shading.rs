@@ -36,9 +36,9 @@ impl ShadingFunc {
         match self {
             ShadingFunc::Single(f) => f.eval(input, out),
             ShadingFunc::Array(fs) => {
-                let mut tmp = [0.0f64; 4];
                 let n = fs.len().min(out.len());
                 for i in 0..n {
+                    let mut tmp = [0.0f64; 4];
                     fs[i].eval(input, &mut tmp);
                     out[i] = tmp[0];
                 }
@@ -66,15 +66,18 @@ pub fn paint_shading(
     smask: Option<&SoftMask>,
     allow_background: bool,
 ) -> Result<()> {
-    let sh = doc.resolve(shading_obj)?;
+    let sh = doc.resolve_arc(shading_obj)?;
     let stype = sh
         .dict_get(b"ShadingType")
-        .and_then(|o| o.as_i64())
+        .and_then(|o| doc.resolve_i64(o))
         .ok_or_else(|| PdfError::Syntax("shading missing /ShadingType".into()))?;
     let cs = match sh.dict_get(b"ColorSpace") {
         Some(cso) => ColorSpace::from_obj(doc, cso, Some(resources))?,
         None => ColorSpace::DeviceRGB,
     };
+    if cs.is_none_colorant() {
+        return Ok(());
+    }
 
     // Determine active device bounding box
     let [mut x0, mut y0, mut x1, mut y1] = match (path_mask, clip) {
@@ -183,19 +186,19 @@ pub fn paint_shading(
             if lbbox[0] < lbbox[2] && lbbox[1] < lbbox[3] {
                 match stype {
                     4 => paint_type4(
-                        doc, &sh, &cs, shifted_ctm, &mut local, None, None, lbbox, 1.0,
+                        doc, &sh, &cs, shifted_ctm, sh_bbox, &mut local, None, None, lbbox, 1.0,
                         BlendMode::Normal, None,
                     )?,
                     5 => paint_type5(
-                        doc, &sh, &cs, shifted_ctm, &mut local, None, None, lbbox, 1.0,
+                        doc, &sh, &cs, shifted_ctm, sh_bbox, &mut local, None, None, lbbox, 1.0,
                         BlendMode::Normal, None,
                     )?,
                     6 => paint_type6_or_7(
-                        doc, &sh, &cs, shifted_ctm, false, &mut local, None, None, lbbox, 1.0,
+                        doc, &sh, &cs, shifted_ctm, sh_bbox, false, &mut local, None, None, lbbox, 1.0,
                         BlendMode::Normal, None,
                     )?,
                     7 => paint_type6_or_7(
-                        doc, &sh, &cs, shifted_ctm, true, &mut local, None, None, lbbox, 1.0,
+                        doc, &sh, &cs, shifted_ctm, sh_bbox, true, &mut local, None, None, lbbox, 1.0,
                         BlendMode::Normal, None,
                     )?,
                     _ => {}
@@ -233,17 +236,17 @@ pub fn paint_shading(
             opacity, mode, smask,
         ),
         4 => paint_type4(
-            doc, &sh, &cs, ctm, surface, path_mask, clip, [x0, y0, x1, y1], opacity, mode, smask,
+            doc, &sh, &cs, ctm, sh_bbox, surface, path_mask, clip, [x0, y0, x1, y1], opacity, mode, smask,
         ),
         5 => paint_type5(
-            doc, &sh, &cs, ctm, surface, path_mask, clip, [x0, y0, x1, y1], opacity, mode, smask,
+            doc, &sh, &cs, ctm, sh_bbox, surface, path_mask, clip, [x0, y0, x1, y1], opacity, mode, smask,
         ),
         6 => paint_type6_or_7(
-            doc, &sh, &cs, ctm, false, surface, path_mask, clip, [x0, y0, x1, y1], opacity, mode,
+            doc, &sh, &cs, ctm, sh_bbox, false, surface, path_mask, clip, [x0, y0, x1, y1], opacity, mode,
             smask,
         ),
         7 => paint_type6_or_7(
-            doc, &sh, &cs, ctm, true, surface, path_mask, clip, [x0, y0, x1, y1], opacity, mode,
+            doc, &sh, &cs, ctm, sh_bbox, true, surface, path_mask, clip, [x0, y0, x1, y1], opacity, mode,
             smask,
         ),
         _ => Ok(()),
@@ -295,6 +298,14 @@ fn paint_type1(
         .dict_get(b"Function")
         .ok_or_else(|| PdfError::Syntax("Type 1 shading missing /Function".into()))?;
     let func = ShadingFunc::from_obj(doc, func_obj)?;
+    // `A3-BAJO-02`: ISO 32000-1 §8.7.4.5.2 Type 1 function must take 2 inputs.
+    match &func {
+        ShadingFunc::Single(f) if matches!(f.input_dim(), Some(d) if d != 2) => return Ok(()),
+        ShadingFunc::Array(fs) if fs.iter().any(|f| matches!(f.input_dim(), Some(d) if d != 2)) => {
+            return Ok(());
+        }
+        _ => {}
+    }
 
     let domain = read_f64_arr(doc, sh, b"Domain").unwrap_or_else(|| vec![0.0, 1.0, 0.0, 1.0]);
     let (xmin, xmax, ymin, ymax) = if domain.len() >= 4 {
@@ -331,6 +342,49 @@ fn paint_type1(
             if let Some(compiled) =
                 crate::function::ps4_compiler::compile_ps4(ops, &sh_domain, range)
             {
+                let w = surface.width;
+                // `A3-CRIT-04`: arbitrary N-channel (`range.len() > 3`, e.g. 4-channel DeviceCMYK!)
+                if range.len() > 3 {
+                    let n_out = range.len().min(32);
+                    let stride = n_out + 1;
+                    let grid = compiled.eval_grid_cpu_n(inv, bbox[0], bbox[1], bw, bh, n_out);
+                    let mut vals = [0.0f64; 32];
+                    for dy_i in 0..bh {
+                        let py = bbox[1] + dy_i;
+                        let srow = py * w;
+                        for dx_i in 0..bw {
+                            let px = bbox[0] + dx_i;
+                            let cov = pixel_cov(px, py, w, path_mask, clip);
+                            if cov <= 0.0 {
+                                continue;
+                            }
+                            let base = (dy_i * bw + dx_i) * stride;
+                            let alpha = grid[base + n_out];
+                            if alpha <= 1e-4 {
+                                if let Some(bg) = bg_rgb {
+                                    surface.composite_pixel(srow + px, bg, cov, opacity, mode, smask);
+                                }
+                                continue;
+                            }
+                            if let (Some(bb), Some(ic)) = (sh_bbox, inv_ctm) {
+                                let (sx, sy) = ic.transform(px as f64 + 0.5, py as f64 + 0.5);
+                                if sx < bb[0] || sx > bb[2] || sy < bb[1] || sy > bb[3] {
+                                    if let Some(bg) = bg_rgb {
+                                        surface.composite_pixel(srow + px, bg, cov, opacity, mode, smask);
+                                    }
+                                    continue;
+                                }
+                            }
+                            for i in 0..n_out {
+                                vals[i] = grid[base + i] as f64;
+                            }
+                            let rgb = cs.to_rgb(&vals[..n_out]);
+                            surface.composite_pixel(srow + px, rgb, cov, opacity, mode, smask);
+                        }
+                    }
+                    return Ok(());
+                }
+
                 let grid_opt = if compiled.should_use_gpu(bw * bh) {
                     compiled
                         .eval_grid_metal(inv, bbox[0], bbox[1], bw, bh)
@@ -340,7 +394,6 @@ fn paint_type1(
                 };
 
                 if let Some(grid) = grid_opt {
-                    let w = surface.width;
                     let is_rgb = matches!(cs, ColorSpace::DeviceRGB) && range.len() == 3;
                     for dy_i in 0..bh {
                         let py = bbox[1] + dy_i;
@@ -397,6 +450,30 @@ fn paint_type1(
     }
 
     let w = surface.width;
+    // Intersect device `bbox` with projected AABB of `/Domain` when `bg_rgb` is absent (`A3-CRIT-05`),
+    // avoiding full-page sweeps on small Type 1 shadings!
+    let mut bbox = bbox;
+    if bg_rgb.is_none() {
+        let corners = [
+            total_mat.transform(xmin, ymin),
+            total_mat.transform(xmax, ymin),
+            total_mat.transform(xmax, ymax),
+            total_mat.transform(xmin, ymax),
+        ];
+        if corners.iter().all(|c| c.0.is_finite() && c.1.is_finite()) {
+            let dmin_x = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
+            let dmax_x = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max).ceil().max(0.0) as usize;
+            let dmin_y = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
+            let dmax_y = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max).ceil().max(0.0) as usize;
+            bbox[0] = bbox[0].max(dmin_x);
+            bbox[1] = bbox[1].max(dmin_y);
+            bbox[2] = bbox[2].min(dmax_x);
+            bbox[3] = bbox[3].min(dmax_y);
+            if bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
+                return Ok(());
+            }
+        }
+    }
     let bw = bbox[2] - bbox[0];
     let bh = bbox[3] - bbox[1];
     let ps4_ops_len = match &func {
@@ -404,9 +481,9 @@ fn paint_type1(
         _ => 0,
     };
     let is_ps4 = ps4_ops_len > 0;
-    // Bounded-work fallback for gigantic uncompilable PostScript Type 4 functions (> 4096 ops):
-    // adaptively coarsen evaluation stride so total scalar ops stay <= ~100M (~0.2s) instead of hanging!
-    if ps4_ops_len > 4096 {
+    // Bounded-work fallback for uncompilable PostScript Type 4 functions (`A3-CRIT-05`):
+    // caps total scalar ops at ~80M regardless of whether `ps4_ops_len` is 3,800 or 200,000!
+    if is_ps4 {
         let total_work = (bw as u128)
             .saturating_mul(bh as u128)
             .saturating_mul(ps4_ops_len as u128);
@@ -429,8 +506,15 @@ fn paint_type1(
                 while px < bbox[2] {
                     let px_end = (px + stride).min(bbox[2]);
                     let fx = 0.5 * (px + px_end) as f64;
+                    let in_sh_bbox = match (sh_bbox, inv_ctm) {
+                        (Some(bb), Some(ic)) => {
+                            let (bx, by) = ic.transform(fx, fy);
+                            bx >= bb[0] && bx <= bb[2] && by >= bb[1] && by <= bb[3]
+                        }
+                        _ => true,
+                    };
                     let (dx, dy) = inv.transform(fx, fy);
-                    let rgb_opt = if dx >= xmin && dx <= xmax && dy >= ymin && dy <= ymax {
+                    let rgb_opt = if in_sh_bbox && dx >= xmin && dx <= xmax && dy >= ymin && dy <= ymax {
                         let n = func.eval(&[dx, dy], &mut fout);
                         Some(cs.to_rgb(&fout[..n]))
                     } else {
@@ -454,16 +538,23 @@ fn paint_type1(
             return Ok(());
         }
     }
-    // Anti-aliased supersampling for procedural PostScript Type 1 shadings on small/medium regions
-    // (eliminates Nyquist moiré in high-frequency trigonometric shadings inside cached Forms & witnesses!).
+    // Anti-aliased supersampling for procedural PostScript Type 1 shadings bounded by total PS4 op cost
+    // (`A3-CRIT-05`: `bw * bh * ss^2 * ps4_ops_len <= 40M` prevents 25B-op hangs on uncompilable PS4!)
     let ss: usize = if is_ps4 {
-        if bw * bh <= 30_000 {
+        let base_ss = if bw * bh <= 30_000 {
             8
         } else if bw * bh <= 450_000 {
             4
         } else {
             1
+        };
+        let mut s = base_ss;
+        let ops_u128 = (ps4_ops_len as u128).max(1);
+        let area_u128 = (bw as u128).saturating_mul(bh as u128);
+        while s > 1 && area_u128.saturating_mul((s * s) as u128).saturating_mul(ops_u128) > 40_000_000 {
+            s /= 2;
         }
+        s
     } else {
         1
     };
@@ -630,14 +721,13 @@ fn paint_type2(
     let bw = bbox[2].saturating_sub(bbox[0]);
     let bh = bbox[3].saturating_sub(bbox[1]);
 
-    // Pre-bake 1D color LUT (1025 samples, 12 KB L1-resident) for axial shading when area >= 2048 px:
-    // eliminates millions of per-pixel `PdfFunction::eval` + `ColorSpace::to_rgb` calls!
-    const LUT_N: usize = 1024;
+    // Pre-bake 1D color LUT (up to 4096 samples at high-DPI `@4000`, `A3-MEDIO-06`) for axial shading:
+    let lut_n: usize = bw.max(bh).next_power_of_two().clamp(1024, 4096);
     let lut: Option<Vec<[f32; 3]>> = if bw.saturating_mul(bh) >= 2048 {
-        let mut tbl = Vec::with_capacity(LUT_N + 1);
+        let mut tbl = Vec::with_capacity(lut_n + 1);
         let mut fout = [0.0f64; 32];
-        for i in 0..=LUT_N {
-            let s = i as f64 / LUT_N as f64;
+        for i in 0..=lut_n {
+            let s = i as f64 / lut_n as f64;
             let t = t0 + s * (t1 - t0);
             let n = func.eval(&[t], &mut fout);
             tbl.push(cs.to_rgb(&fout[..n]));
@@ -649,8 +739,9 @@ fn paint_type2(
 
     #[inline(always)]
     fn sample_lut(tbl: &[[f32; 3]], s: f64) -> [f32; 3] {
-        let pos = (s.clamp(0.0, 1.0)) * (LUT_N as f64);
-        let idx = (pos as usize).min(LUT_N - 1);
+        let ln = tbl.len() - 1;
+        let pos = (s.clamp(0.0, 1.0)) * (ln as f64);
+        let idx = (pos as usize).min(ln - 1);
         let f = (pos - idx as f64) as f32;
         let a = tbl[idx];
         let b = tbl[idx + 1];
@@ -761,6 +852,49 @@ fn paint_type3(
         _ => {}
     }
 
+    // ISO 32000-1 §8.7.4.5.4: if both radii are 0, nothing is painted (only `/Background` if set, `A3-MEDIO-05`).
+    if r0 <= 0.0 && r1 <= 0.0 {
+        if let Some(bg) = bg_rgb {
+            let w = surface.width;
+            for py in bbox[1]..bbox[3] {
+                let srow = py * w;
+                for px in bbox[0]..bbox[2] {
+                    let cov = pixel_cov(px, py, w, path_mask, clip);
+                    if cov > 0.0 {
+                        surface.composite_pixel(srow + px, bg, cov, opacity, mode, smask);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    // Intersect `bbox` with projected AABB of `Circle0 ∪ Circle1` when `!ext0 && !ext1 && bg_rgb.is_none()` (`A3-CRIT-05`).
+    let mut bbox = bbox;
+    if !ext0 && !ext1 && bg_rgb.is_none() {
+        let min_x = (cx0 - r0.abs()).min(cx1 - r1.abs());
+        let max_x = (cx0 + r0.abs()).max(cx1 + r1.abs());
+        let min_y = (cy0 - r0.abs()).min(cy1 - r1.abs());
+        let max_y = (cy0 + r0.abs()).max(cy1 + r1.abs());
+        let corners = [
+            ctm.transform(min_x, min_y),
+            ctm.transform(max_x, min_y),
+            ctm.transform(max_x, max_y),
+            ctm.transform(min_x, max_y),
+        ];
+        if corners.iter().all(|c| c.0.is_finite() && c.1.is_finite()) {
+            let dmin_x = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
+            let dmax_x = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max).ceil().max(0.0) as usize;
+            let dmin_y = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
+            let dmax_y = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max).ceil().max(0.0) as usize;
+            bbox[0] = bbox[0].max(dmin_x);
+            bbox[1] = bbox[1].max(dmin_y);
+            bbox[2] = bbox[2].min(dmax_x);
+            bbox[3] = bbox[3].min(dmax_y);
+            if bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
+                return Ok(());
+            }
+        }
+    }
     let Some(inv) = ctm.invert() else {
         return Ok(());
     };
@@ -768,14 +902,13 @@ fn paint_type3(
     let bw = bbox[2].saturating_sub(bbox[0]);
     let bh = bbox[3].saturating_sub(bbox[1]);
 
-    // Pre-bake 1D color LUT (1025 samples, 12 KB L1-resident) for radial shading when area >= 2048 px:
-    // eliminates millions of per-pixel `PdfFunction::eval` + `ColorSpace::to_rgb` calls (100× speedup in SoftMask/radial shadings!).
-    const LUT_N: usize = 1024;
+    // Pre-bake 1D color LUT (up to 4096 samples at `@4000`, `A3-MEDIO-06`) for radial shading:
+    let lut_n: usize = bw.max(bh).next_power_of_two().clamp(1024, 4096);
     let lut: Option<Vec<[f32; 3]>> = if bw.saturating_mul(bh) >= 2048 {
-        let mut tbl = Vec::with_capacity(LUT_N + 1);
+        let mut tbl = Vec::with_capacity(lut_n + 1);
         let mut fout = [0.0f64; 32];
-        for i in 0..=LUT_N {
-            let s = i as f64 / LUT_N as f64;
+        for i in 0..=lut_n {
+            let s = i as f64 / lut_n as f64;
             let t = t0 + s * (t1 - t0);
             let n = func.eval(&[t], &mut fout);
             tbl.push(cs.to_rgb(&fout[..n]));
@@ -787,8 +920,9 @@ fn paint_type3(
 
     #[inline(always)]
     fn sample_lut3(tbl: &[[f32; 3]], s: f64) -> [f32; 3] {
-        let pos = (s.clamp(0.0, 1.0)) * (LUT_N as f64);
-        let idx = (pos as usize).min(LUT_N - 1);
+        let ln = tbl.len() - 1;
+        let pos = (s.clamp(0.0, 1.0)) * (ln as f64);
+        let idx = (pos as usize).min(ln - 1);
         let f = (pos - idx as f64) as f32;
         let a = tbl[idx];
         let b = tbl[idx + 1];
@@ -799,7 +933,10 @@ fn paint_type3(
         ]
     }
 
-    let inv_2a = if a.abs() >= 1e-12 { 1.0 / (2.0 * a) } else { 0.0 };
+    // `A3-MEDIO-05`: scale-relative degeneracy threshold so micro-coordinate radials work cleanly.
+    let scale2 = (dx * dx + dy * dy + dr * dr).max(1e-24);
+    let eps_a = 1e-12 * scale2;
+    let inv_2a = if a.abs() >= eps_a { 1.0 / (2.0 * a) } else { 0.0 };
 
     // Parallel multi-core Type 3 radial shading for large regions (including non-isolated groups & SoftMask radial shadings!)
     if let Some(ref tbl) = lut {
@@ -884,8 +1021,8 @@ fn paint_type3(
                         let py0 = sy - cy0;
                         let b = -2.0 * (px0 * dx + py0 * dy + r0 * dr);
                         let c = px0 * px0 + py0 * py0 - r0 * r0;
-                        let s_opt = if a.abs() < 1e-12 {
-                            if b.abs() > 1e-12 {
+                        let s_opt = if a.abs() < eps_a {
+                            if b.abs() > eps_a {
                                 let s = -c / b;
                                 if r0 + s * dr >= 0.0 { Some(s) } else { None }
                             } else {
@@ -962,8 +1099,8 @@ fn paint_type3(
             let b = -2.0 * (px0 * dx + py0 * dy + r0 * dr);
             let c = px0 * px0 + py0 * py0 - r0 * r0;
 
-            let s_opt = if a.abs() < 1e-12 {
-                if b.abs() > 1e-12 {
+            let s_opt = if a.abs() < eps_a {
+                if b.abs() > eps_a {
                     let s = -c / b;
                     if r0 + s * dr >= 0.0 { Some(s) } else { None }
                 } else {
@@ -1214,8 +1351,10 @@ fn rasterize_gouraud_triangle(
     v1: MeshVertex,
     v2: MeshVertex,
     func_lut: Option<&[[f32; 3]]>,
+    sh_bbox_clip: Option<([f64; 4], Matrix)>,
     bbox: [usize; 4],
     surface: &mut Surface,
+    mesh_buf: Option<&mut [[f32; 4]]>,
     path_mask: Option<&CoverageMask>,
     clip: Option<&ClipMask>,
     opacity: f32,
@@ -1241,6 +1380,53 @@ fn rasterize_gouraud_triangle(
 
     let inv_area = 1.0 / area;
     let w = surface.width;
+    let bw = bbox[2] - bbox[0];
+
+    if let Some(mbuf) = mesh_buf {
+        for py in y0..y1 {
+            let fy = py as f64 + 0.5;
+            let Some((sx_lo, sx_hi)) =
+                tri_scanline_x_range(v0.x, v0.y, v1.x, v1.y, v2.x, v2.y, fy)
+            else {
+                continue;
+            };
+            let x0 = ((sx_lo - 1.0).floor().max(0.0) as usize).max(bx0).min(bx1);
+            let x1 = ((sx_hi + 1.0).ceil().max(0.0) as usize).min(bx1);
+            if x0 >= x1 {
+                continue;
+            }
+            let mrow = (py - bbox[1]) * bw;
+            for px in x0..x1 {
+                let fx = px as f64 + 0.5;
+                let w0 = ((v1.x - fx) * (v2.y - fy) - (v2.x - fx) * (v1.y - fy)) * inv_area;
+                let w1 = ((v2.x - fx) * (v0.y - fy) - (v0.x - fx) * (v2.y - fy)) * inv_area;
+                let w2 = 1.0 - w0 - w1;
+                if w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6 {
+                    if let Some((bb, inv_m)) = sh_bbox_clip {
+                        let (sx, sy) = inv_m.transform(fx, fy);
+                        if sx < bb[0] || sx > bb[2] || sy < bb[1] || sy > bb[3] {
+                            continue;
+                        }
+                    }
+                    let f0 = w0.clamp(0.0, 1.0) as f32;
+                    let f1 = w1.clamp(0.0, 1.0) as f32;
+                    let f2 = w2.clamp(0.0, 1.0) as f32;
+                    let rgb = if let Some(lut) = func_lut {
+                        let u = f0 * v0.rgb[0] + f1 * v1.rgb[0] + f2 * v2.rgb[0];
+                        sample_mesh_lut(lut, u)
+                    } else {
+                        [
+                            (f0 * v0.rgb[0] + f1 * v1.rgb[0] + f2 * v2.rgb[0]).clamp(0.0, 1.0),
+                            (f0 * v0.rgb[1] + f1 * v1.rgb[1] + f2 * v2.rgb[1]).clamp(0.0, 1.0),
+                            (f0 * v0.rgb[2] + f1 * v1.rgb[2] + f2 * v2.rgb[2]).clamp(0.0, 1.0),
+                        ]
+                    };
+                    mbuf[mrow + (px - bbox[0])] = [rgb[0], rgb[1], rgb[2], 1.0];
+                }
+            }
+        }
+        return;
+    }
 
     for py in y0..y1 {
         let fy = py as f64 + 0.5;
@@ -1261,6 +1447,12 @@ fn rasterize_gouraud_triangle(
             let w1 = ((v2.x - fx) * (v0.y - fy) - (v0.x - fx) * (v2.y - fy)) * inv_area;
             let w2 = 1.0 - w0 - w1;
             if w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6 {
+                if let Some((bb, inv_m)) = sh_bbox_clip {
+                    let (sx, sy) = inv_m.transform(fx, fy);
+                    if sx < bb[0] || sx > bb[2] || sy < bb[1] || sy > bb[3] {
+                        continue;
+                    }
+                }
                 let cov = pixel_cov(px, py, w, path_mask, clip);
                 if cov <= 0.0 {
                     continue;
@@ -1290,6 +1482,7 @@ fn paint_type4(
     sh: &PdfObj,
     cs: &ColorSpace,
     ctm: Matrix,
+    sh_bbox: Option<[f64; 4]>,
     surface: &mut Surface,
     path_mask: Option<&CoverageMask>,
     clip: Option<&ClipMask>,
@@ -1302,15 +1495,15 @@ fn paint_type4(
         .as_stream()
         .ok_or_else(|| PdfError::Syntax("Type 4 shading must be a stream".into()))?;
     let bpc = dict_get(&st.dict, b"BitsPerCoordinate")
-        .and_then(|o| o.as_i64())
+        .and_then(|o| doc.resolve_i64(o))
         .unwrap_or(16)
         .clamp(1, 32) as usize;
     let bpcomp = dict_get(&st.dict, b"BitsPerComponent")
-        .and_then(|o| o.as_i64())
+        .and_then(|o| doc.resolve_i64(o))
         .unwrap_or(8)
         .clamp(1, 16) as usize;
     let bpf = dict_get(&st.dict, b"BitsPerFlag")
-        .and_then(|o| o.as_i64())
+        .and_then(|o| doc.resolve_i64(o))
         .unwrap_or(8)
         .clamp(1, 8) as usize;
     let decode = read_f64_arr(doc, sh, b"Decode").unwrap_or_else(|| vec![0.0, 1.0, 0.0, 1.0]);
@@ -1338,6 +1531,23 @@ fn paint_type4(
         Some(MeshVertex { x: dx, y: dy, rgb })
     };
 
+    // `A3-MEDIO-04`: exact rotated `/BBox` clip; `A3-ALTO-12`: opaque intermediate `mesh_buf`
+    // avoids double-blending shared triangle seams when alpha < 1 or non-Normal blend!
+    let sh_bbox_clip = sh_bbox.and_then(|bb| ctm.invert().map(|inv| (bb, inv)));
+    let bw = bbox[2].saturating_sub(bbox[0]);
+    let bh = bbox[3].saturating_sub(bbox[1]);
+    let need_buf = (opacity < 0.9999
+        || mode != BlendMode::Normal
+        || smask.is_some()
+        || surface.knockout
+        || !surface.isolated)
+        && bw.saturating_mul(bh) <= 16_000_000;
+    let mut mesh_buf: Option<Vec<[f32; 4]>> = if need_buf {
+        Some(vec![[0.0; 4]; bw * bh])
+    } else {
+        None
+    };
+
     // ISO 32000-1 §8.7.4.5.5: Type 4 vertex stream is bit-packed continuously without byte padding
     // between vertices (padding occurs only at the end of the entire stream).
     let mut tri_count = 0usize;
@@ -1359,8 +1569,10 @@ fn paint_type4(
                     v1,
                     v2,
                     func_lut.as_deref(),
+                    sh_bbox_clip,
                     bbox,
                     surface,
+                    mesh_buf.as_deref_mut(),
                     path_mask,
                     clip,
                     opacity,
@@ -1379,8 +1591,10 @@ fn paint_type4(
                         c,
                         v,
                         func_lut.as_deref(),
+                        sh_bbox_clip,
                         bbox,
                         surface,
+                        mesh_buf.as_deref_mut(),
                         path_mask,
                         clip,
                         opacity,
@@ -1400,8 +1614,10 @@ fn paint_type4(
                         c,
                         v,
                         func_lut.as_deref(),
+                        sh_bbox_clip,
                         bbox,
                         surface,
+                        mesh_buf.as_deref_mut(),
                         path_mask,
                         clip,
                         opacity,
@@ -1416,6 +1632,25 @@ fn paint_type4(
             _ => break,
         }
     }
+    if let Some(mbuf) = mesh_buf {
+        let w = surface.width;
+        for dr in 0..bh {
+            let py = bbox[1] + dr;
+            let srow = py * w;
+            let mrow = dr * bw;
+            for dc in 0..bw {
+                let mp = mbuf[mrow + dc];
+                if mp[3] <= 0.0 {
+                    continue;
+                }
+                let px = bbox[0] + dc;
+                let cov = pixel_cov(px, py, w, path_mask, clip);
+                if cov > 0.0 {
+                    surface.composite_pixel(srow + px, [mp[0], mp[1], mp[2]], cov, opacity, mode, smask);
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1425,6 +1660,7 @@ fn paint_type5(
     sh: &PdfObj,
     cs: &ColorSpace,
     ctm: Matrix,
+    sh_bbox: Option<[f64; 4]>,
     surface: &mut Surface,
     path_mask: Option<&CoverageMask>,
     clip: Option<&ClipMask>,
@@ -1437,15 +1673,15 @@ fn paint_type5(
         .as_stream()
         .ok_or_else(|| PdfError::Syntax("Type 5 shading must be a stream".into()))?;
     let bpc = dict_get(&st.dict, b"BitsPerCoordinate")
-        .and_then(|o| o.as_i64())
+        .and_then(|o| doc.resolve_i64(o))
         .unwrap_or(16)
         .clamp(1, 32) as usize;
     let bpcomp = dict_get(&st.dict, b"BitsPerComponent")
-        .and_then(|o| o.as_i64())
+        .and_then(|o| doc.resolve_i64(o))
         .unwrap_or(8)
         .clamp(1, 16) as usize;
     let vpr = dict_get(&st.dict, b"VerticesPerRow")
-        .and_then(|o| o.as_i64())
+        .and_then(|o| doc.resolve_i64(o))
         .unwrap_or(0)
         .clamp(0, 1_000_000) as usize;
     if vpr < 2 {
@@ -1630,6 +1866,7 @@ fn paint_type5(
     });
 
     // Single pass composite of completed shading buffer onto `surface`!
+    let sh_bbox_clip = sh_bbox.and_then(|bb| ctm.invert().map(|inv| (bb, inv)));
     let w = surface.width;
     for dr in 0..bh {
         let py = by0 + dr;
@@ -1641,6 +1878,12 @@ fn paint_type5(
                 continue;
             }
             let px = bx0 + dc;
+            if let Some((bb, inv_m)) = sh_bbox_clip {
+                let (sx, sy) = inv_m.transform(px as f64 + 0.5, py as f64 + 0.5);
+                if sx < bb[0] || sx > bb[2] || sy < bb[1] || sy > bb[3] {
+                    continue;
+                }
+            }
             let cov = pixel_cov(px, py, w, path_mask, clip);
             if cov <= 0.0 {
                 continue;
@@ -1745,6 +1988,7 @@ fn paint_type6_or_7(
     sh: &PdfObj,
     cs: &ColorSpace,
     ctm: Matrix,
+    sh_bbox: Option<[f64; 4]>,
     is_tensor: bool,
     surface: &mut Surface,
     path_mask: Option<&CoverageMask>,
@@ -1758,15 +2002,15 @@ fn paint_type6_or_7(
         .as_stream()
         .ok_or_else(|| PdfError::Syntax("Type 6/7 shading must be a stream".into()))?;
     let bpc = dict_get(&st.dict, b"BitsPerCoordinate")
-        .and_then(|o| o.as_i64())
+        .and_then(|o| doc.resolve_i64(o))
         .unwrap_or(16)
         .clamp(1, 32) as usize;
     let bpcomp = dict_get(&st.dict, b"BitsPerComponent")
-        .and_then(|o| o.as_i64())
+        .and_then(|o| doc.resolve_i64(o))
         .unwrap_or(8)
         .clamp(1, 16) as usize;
     let bpf = dict_get(&st.dict, b"BitsPerFlag")
-        .and_then(|o| o.as_i64())
+        .and_then(|o| doc.resolve_i64(o))
         .unwrap_or(8)
         .clamp(1, 8) as usize;
     let decode = read_f64_arr(doc, sh, b"Decode").unwrap_or_else(|| vec![0.0, 1.0, 0.0, 1.0]);
@@ -1783,11 +2027,29 @@ fn paint_type6_or_7(
     let raw = doc.decode_stream(st, 256 * 1024 * 1024)?;
     let mut br = MeshBits::new(&raw);
 
+    // `A3-MEDIO-04`: exact rotated `/BBox` clip; `A3-ALTO-12`: opaque intermediate `mesh_buf`
+    // eliminates double-blending on subdivision seams & overlapping patches!
+    let sh_bbox_clip = sh_bbox.and_then(|bb| ctm.invert().map(|inv| (bb, inv)));
+    let bw = bbox[2].saturating_sub(bbox[0]);
+    let bh = bbox[3].saturating_sub(bbox[1]);
+    let need_buf = (opacity < 0.9999
+        || mode != BlendMode::Normal
+        || smask.is_some()
+        || surface.knockout
+        || !surface.isolated)
+        && bw.saturating_mul(bh) <= 16_000_000;
+    let mut mesh_buf: Option<Vec<[f32; 4]>> = if need_buf {
+        Some(vec![[0.0; 4]; bw * bh])
+    } else {
+        None
+    };
+
     // 4×4 tensor grid `p[u_idx][v_idx]` in device space + 4 corner colors [c00, c03, c33, c30]
     let mut prev_grid = [[(0.0f64, 0.0f64); 4]; 4];
     let mut prev_colors = [[0.0f32; 3]; 4];
     let mut has_prev = false;
     let mut patch_count = 0usize;
+    let mut grid: Vec<MeshVertex> = Vec::new();
 
     // ISO 32000-1 §8.7.4.5.7/8: Type 6/7 patches are bit-packed continuously without inter-patch padding.
     while let Some(flag) = br.read_bits(bpf) {
@@ -1908,18 +2170,36 @@ fn paint_type6_or_7(
             c[3] = cols[1];
         }
 
-        // Tessellate bicubic tensor patch into N×N quad grid -> 2*N*N Gouraud triangles
-        const STEPS: usize = 8;
-        let mut grid = [[MeshVertex {
-            x: 0.0,
-            y: 0.0,
-            rgb: [0.0; 3],
-        }; STEPS + 1]; STEPS + 1];
-        for iu in 0..=STEPS {
-            let u = iu as f64 / STEPS as f64;
+        // Adaptive tessellation based on device-space patch span (`A3-MEDIO-06`)
+        let mut pmin_x = f64::INFINITY;
+        let mut pmax_x = f64::NEG_INFINITY;
+        let mut pmin_y = f64::INFINITY;
+        let mut pmax_y = f64::NEG_INFINITY;
+        for row in &p {
+            for &(px_v, py_v) in row {
+                if px_v < pmin_x { pmin_x = px_v; }
+                if px_v > pmax_x { pmax_x = px_v; }
+                if py_v < pmin_y { pmin_y = py_v; }
+                if py_v > pmax_y { pmax_y = py_v; }
+            }
+        }
+        let max_span = (pmax_x - pmin_x).max(pmax_y - pmin_y).max(0.0);
+        let steps: usize = ((max_span / 4.0).ceil() as usize).clamp(4, 64);
+        let stride = steps + 1;
+        grid.clear();
+        grid.resize(
+            stride * stride,
+            MeshVertex {
+                x: 0.0,
+                y: 0.0,
+                rgb: [0.0; 3],
+            },
+        );
+        for iu in 0..=steps {
+            let u = iu as f64 / steps as f64;
             let bu = bernstein3(u);
-            for iv in 0..=STEPS {
-                let v = iv as f64 / STEPS as f64;
+            for iv in 0..=steps {
+                let v = iv as f64 / steps as f64;
                 let bv = bernstein3(v);
                 let mut sx = 0.0;
                 let mut sy = 0.0;
@@ -1947,18 +2227,20 @@ fn paint_type6_or_7(
                         + uf * vf * c[2][2]
                         + uf * (1.0 - vf) * c[3][2],
                 ];
-                grid[iu][iv] = MeshVertex { x: sx, y: sy, rgb };
+                grid[iu * stride + iv] = MeshVertex { x: sx, y: sy, rgb };
             }
         }
-        for iu in 0..STEPS {
-            for iv in 0..STEPS {
+        for iu in 0..steps {
+            for iv in 0..steps {
                 rasterize_gouraud_triangle(
-                    grid[iu][iv],
-                    grid[iu + 1][iv],
-                    grid[iu][iv + 1],
+                    grid[iu * stride + iv],
+                    grid[(iu + 1) * stride + iv],
+                    grid[iu * stride + iv + 1],
                     func_lut.as_deref(),
+                    sh_bbox_clip,
                     bbox,
                     surface,
+                    mesh_buf.as_deref_mut(),
                     path_mask,
                     clip,
                     opacity,
@@ -1966,12 +2248,14 @@ fn paint_type6_or_7(
                     smask,
                 );
                 rasterize_gouraud_triangle(
-                    grid[iu + 1][iv],
-                    grid[iu + 1][iv + 1],
-                    grid[iu][iv + 1],
+                    grid[(iu + 1) * stride + iv],
+                    grid[(iu + 1) * stride + iv + 1],
+                    grid[iu * stride + iv + 1],
                     func_lut.as_deref(),
+                    sh_bbox_clip,
                     bbox,
                     surface,
+                    mesh_buf.as_deref_mut(),
                     path_mask,
                     clip,
                     opacity,
@@ -1984,6 +2268,25 @@ fn paint_type6_or_7(
         prev_grid = p;
         prev_colors = c;
         has_prev = true;
+    }
+    if let Some(mbuf) = mesh_buf {
+        let w = surface.width;
+        for dr in 0..bh {
+            let py = bbox[1] + dr;
+            let srow = py * w;
+            let mrow = dr * bw;
+            for dc in 0..bw {
+                let mp = mbuf[mrow + dc];
+                if mp[3] <= 0.0 {
+                    continue;
+                }
+                let px = bbox[0] + dc;
+                let cov = pixel_cov(px, py, w, path_mask, clip);
+                if cov > 0.0 {
+                    surface.composite_pixel(srow + px, [mp[0], mp[1], mp[2]], cov, opacity, mode, smask);
+                }
+            }
+        }
     }
     Ok(())
 }

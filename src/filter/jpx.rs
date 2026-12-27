@@ -215,6 +215,7 @@ fn parse_jp2h_boxes(data: &[u8], meta: &mut Jp2Meta) {
 #[derive(Clone, Copy)]
 struct CompInfo {
     bpc: u8,
+    #[allow(dead_code)]
     signed: bool,
     xrsiz: u32,
     yrsiz: u32,
@@ -1549,19 +1550,18 @@ fn build_tile_component_resolutions(
         }
         *precinct_budget -= n_prec;
 
-        // Effective codeblock exponents clipped to precinct exponents (ISO 15444-1 B.7)
+        // Effective codeblock exponents clipped to precinct exponents (ISO 15444-1 B.7, `A2-ALTO-01`:
+        // no artificial `.max(2)` floor so small precincts `ppx/ppy == 1..2` produce valid codeblocks!)
         let xcb = if r == 0 {
             cod.cb_w_exp.min(ppx)
         } else {
             cod.cb_w_exp.min(ppx.saturating_sub(1))
-        }
-        .max(2);
+        };
         let ycb = if r == 0 {
             cod.cb_h_exp.min(ppy)
         } else {
             cod.cb_h_exp.min(ppy.saturating_sub(1))
-        }
-        .max(2);
+        };
 
         let sb_types: &[u8] = if r == 0 { &[0] } else { &[1, 2, 3] }; // 0=LL, 1=HL, 2=LH, 3=HH
         let mut subbands = Vec::with_capacity(sb_types.len());
@@ -1853,16 +1853,47 @@ fn parse_one_packet(
         body_pos += 2;
     }
 
+    // ISO 15444-1 Table D.9 (`A2-ALTO-02`): under `BYPASS` without `TERMALL`, passes 0..10 share
+    // segment 0 (MQ), then each bitplane alternates a 2-pass RAW segment (SPP+MRP) and 1-pass MQ segment (Cleanup).
+    #[inline]
+    fn bypass_seg_id(pass_idx: usize) -> usize {
+        if pass_idx < 10 {
+            0
+        } else {
+            let rel = pass_idx - 10;
+            1 + (rel / 3) * 2 + if (rel % 3) < 2 { 0 } else { 1 }
+        }
+    }
+
     for (sbi, cb_idx, seg_lens) in contribs {
         let cb = &mut res.subbands[sbi].cbs[cb_idx];
+        let mut cur_pass_start = cb.segments.iter().map(|s| s.num_passes).sum::<usize>();
         for (sp, slen) in seg_lens {
             let end = body_pos.saturating_add(slen).min(data.len());
             if slen > 0 || sp > 0 {
-                // Append to previous segment if normal single-segment continuation, else push new segment
                 if !termall && !bypass {
                     if let Some(last) = cb.segments.last_mut() {
                         last.data.extend_from_slice(&data[body_pos..end]);
                         last.num_passes += sp;
+                    } else {
+                        cb.segments.push(CodeblockSegment {
+                            data: data[body_pos..end].to_vec(),
+                            num_passes: sp,
+                        });
+                    }
+                } else if bypass && !termall {
+                    let same_seg = cur_pass_start > 0
+                        && bypass_seg_id(cur_pass_start) == bypass_seg_id(cur_pass_start - 1);
+                    if same_seg {
+                        if let Some(last) = cb.segments.last_mut() {
+                            last.data.extend_from_slice(&data[body_pos..end]);
+                            last.num_passes += sp;
+                        } else {
+                            cb.segments.push(CodeblockSegment {
+                                data: data[body_pos..end].to_vec(),
+                                num_passes: sp,
+                            });
+                        }
                     } else {
                         cb.segments.push(CodeblockSegment {
                             data: data[body_pos..end].to_vec(),
@@ -1875,6 +1906,7 @@ fn parse_one_packet(
                         num_passes: sp,
                     });
                 }
+                cur_pass_start += sp;
             }
             body_pos = end;
         }
@@ -3085,7 +3117,9 @@ pub fn decode_jpx_image(
                     let (cw, ch, mut vals) = std::mem::take(&mut take_planes[c]);
                     let ci = siz.comps[c];
                     let max_val = ((1u64 << ci.bpc.min(16)) - 1) as f32;
-                    let shift = if ci.signed { 0.0f32 } else { (1u64 << (ci.bpc.min(16) - 1)) as f32 };
+                    // `A2-MEDIO-03`: both unsigned (after DC level shift) and signed JP2 samples
+                    // occupy `[-2^(p-1), 2^(p-1)-1]` and map to `[0, 2^p - 1]` via `+ 2^(p-1)`!
+                    let shift = (1u64 << (ci.bpc.min(16) - 1)) as f32;
                     if cw == out_w && ch == out_h && dst_tx0 == 0 && dst_ty0 == 0 && vals.len() == out_w * out_h {
                         if vals.len() >= 131_072 && crate::pool::available_threads() >= 2 {
                             let nt = crate::pool::available_threads();
@@ -3127,7 +3161,9 @@ pub fn decode_jpx_image(
                     }
                     let ci = siz.comps[c];
                     let max_val = ((1u64 << ci.bpc.min(16)) - 1) as f32;
-                    let shift = if ci.signed { 0.0f32 } else { (1u64 << (ci.bpc.min(16) - 1)) as f32 };
+                    // `A2-MEDIO-03`: both unsigned (after DC level shift) and signed JP2 samples
+                    // occupy `[-2^(p-1), 2^(p-1)-1]` and map to `[0, 2^p - 1]` via `+ 2^(p-1)`!
+                    let shift = (1u64 << (ci.bpc.min(16) - 1)) as f32;
                     let tw = dst_tx1.saturating_sub(dst_tx0);
                     let th = dst_ty1.saturating_sub(dst_ty0);
                     if tw == 0 || th == 0 {
@@ -3191,18 +3227,26 @@ pub fn decode_jpx_image(
         }
     }
 
-    // Drop JP2 opacity channel (`cdef` typ == 1) or match `pdf_ncomp` when present
+    // Reorder / filter color channels by JP2 `cdef` (`A2-MEDIO-04`: sort by `asoc` so BGR -> RGB!)
     if !meta.cdef.is_empty() {
-        let color_chans: Vec<usize> = meta
+        let mut color_entries: Vec<(u16, usize)> = meta
             .cdef
             .iter()
             .filter(|&&(_, typ, _)| typ == 0)
-            .map(|&(cn, _, _)| cn as usize)
-            .filter(|&cn| cn < final_planes.len())
+            .map(|&(cn, _, asoc)| (asoc, cn as usize))
+            .filter(|&(_, cn)| cn < final_planes.len())
             .collect();
-        if !color_chans.is_empty() && color_chans.len() < final_planes.len() {
-            if pdf_ncomp.map_or(true, |pn| pn == color_chans.len()) {
-                let filtered: Vec<Vec<f32>> = color_chans.into_iter().map(|i| final_planes[i].clone()).collect();
+        if !color_entries.is_empty() {
+            // Sort by association index `asoc` (1=R/C/Y, 2=G/M/Cb, 3=B/Y/Cr, 4=K; 0/65535 keep order)
+            if color_entries.iter().all(|&(a, _)| a >= 1 && a != 65535) {
+                color_entries.sort_by_key(|&(a, _)| a);
+            }
+            let reordered: Vec<usize> = color_entries.into_iter().map(|(_, cn)| cn).collect();
+            let needs_change = reordered.len() != final_planes.len()
+                || reordered.iter().enumerate().any(|(i, &cn)| i != cn);
+            if needs_change && pdf_ncomp.map_or(true, |pn| pn == reordered.len()) {
+                let filtered: Vec<Vec<f32>> =
+                    reordered.into_iter().map(|i| final_planes[i].clone()).collect();
                 final_planes = filtered;
             }
         }
@@ -3228,9 +3272,17 @@ pub fn decode_jpx_image(
         }
     }
 
-    // Pack into interleaved byte buffer at `target_bpc` (matching PDF `/BitsPerComponent` if specified!)
+    // Pack into interleaved byte buffer at valid PDF `target_bpc` (`{1, 2, 4, 8, 16}`, `A2-ALTO-03`):
+    // non-standard JPX depths like 5/6/10/12-bit normalize cleanly to 8 or 16 bit so `blit_image` renders them!
     let out_ncomp = final_planes.len();
-    let target_bpc = pdf_bpc.unwrap_or(final_bpc).clamp(1, 16);
+    let raw_target_bpc = pdf_bpc.unwrap_or(final_bpc).clamp(1, 16);
+    let target_bpc = match raw_target_bpc {
+        1 => 1,
+        2 => 2,
+        3 | 4 => 4,
+        5..=8 => 8,
+        _ => 16,
+    };
     let src_max = ((1u64 << final_bpc.min(16)) - 1).max(1) as f32;
     let dst_max = ((1u64 << target_bpc) - 1) as f32;
     let scale = if target_bpc == final_bpc { 1.0f32 } else { dst_max / src_max };

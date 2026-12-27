@@ -38,6 +38,7 @@ pub enum UnOp {
     Round,
     Trunc,
     Not,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -121,10 +122,20 @@ pub fn compile_ps4(
 
     // Abstract stack holds `Expr` values. Initially `[Reg(0), Reg(1), ..., Reg(n_in - 1)]`.
     let mut stack: Vec<Expr> = (0..n_in).map(|i| Expr::Reg(i as u16)).collect();
+    let mut bool_stack: Vec<bool> = vec![false; n_in];
     let mut max_regs = n_in;
     let mut stmts = Vec::new();
 
-    lower_range(ops, 0, ops.len(), &mut stack, &mut max_regs, &mut stmts, 0)?;
+    lower_range(
+        ops,
+        0,
+        ops.len(),
+        &mut stack,
+        &mut bool_stack,
+        &mut max_regs,
+        &mut stmts,
+        0,
+    )?;
 
     // Flush final stack top `n_out` expressions into output registers
     if stack.len() < n_out {
@@ -201,6 +212,7 @@ fn lower_range(
     start: usize,
     end: usize,
     stack: &mut Vec<Expr>,
+    bool_stack: &mut Vec<bool>,
     max_regs: &mut usize,
     stmts: &mut Vec<Stmt>,
     depth: usize,
@@ -216,9 +228,18 @@ fn lower_range(
                     return None;
                 }
                 stack.push(Expr::Const(*v));
+                bool_stack.push(false);
+            }
+            PsOp::PushBool(b) => {
+                if stack.len() >= MAX_PS4_STACK {
+                    return None;
+                }
+                stack.push(Expr::Const(if *b { 1.0 } else { 0.0 }));
+                bool_stack.push(true);
             }
             PsOp::Pop => {
                 stack.pop()?;
+                bool_stack.pop()?;
             }
             PsOp::Dup => {
                 if stack.len() >= MAX_PS4_STACK {
@@ -231,7 +252,9 @@ fn lower_range(
                     flush_stack(stack, max_regs, stmts);
                 }
                 let top = stack.last()?.clone();
+                let tb = *bool_stack.last()?;
                 stack.push(top);
+                bool_stack.push(tb);
             }
             PsOp::Exch => {
                 let n = stack.len();
@@ -239,11 +262,13 @@ fn lower_range(
                     return None;
                 }
                 stack.swap(n - 1, n - 2);
+                bool_stack.swap(n - 1, n - 2);
             }
             PsOp::Index => {
                 let Expr::Const(k) = stack.pop()? else {
                     return None;
                 };
+                bool_stack.pop()?;
                 let ki = k as isize;
                 if ki < 0 || (ki as usize) >= stack.len() || stack.len() >= MAX_PS4_STACK {
                     return None;
@@ -255,13 +280,17 @@ fn lower_range(
                     }
                     flush_stack(stack, max_regs, stmts);
                 }
-                let val = stack[stack.len() - 1 - (ki as usize)].clone();
+                let idx2 = stack.len() - 1 - (ki as usize);
+                let val = stack[idx2].clone();
+                let vb = bool_stack[idx2];
                 stack.push(val);
+                bool_stack.push(vb);
             }
             PsOp::Copy => {
                 let Expr::Const(k) = stack.pop()? else {
                     return None;
                 };
+                bool_stack.pop()?;
                 if k < 0.0 || !k.is_finite() {
                     return None;
                 }
@@ -279,16 +308,20 @@ fn lower_range(
                 let base = stack.len() - ku;
                 for i in 0..ku {
                     let v = stack[base + i].clone();
+                    let vb = bool_stack[base + i];
                     stack.push(v);
+                    bool_stack.push(vb);
                 }
             }
             PsOp::Roll => {
                 let Expr::Const(jf) = stack.pop()? else {
                     return None;
                 };
+                bool_stack.pop()?;
                 let Expr::Const(nf) = stack.pop()? else {
                     return None;
                 };
+                bool_stack.pop()?;
                 let n = nf as i64;
                 let j = jf as i64;
                 if n < 0 || (n as usize) > stack.len() {
@@ -299,10 +332,12 @@ fn lower_range(
                     let shift = ((j % n) + n) as usize % nu;
                     let base = stack.len() - nu;
                     stack[base..].rotate_right(shift);
+                    bool_stack[base..].rotate_right(shift);
                 }
             }
             PsOp::JumpIfFalse(target) => {
                 let cond = stack.pop()?;
+                bool_stack.pop()?;
                 let t = *target;
                 if t > end || t <= pc {
                     return None;
@@ -313,11 +348,11 @@ fn lower_range(
                     // Check if there is an else branch (`Jump(after_else)` at `t - 1`)
                     if t >= pc + 2 {
                         if let PsOp::Jump(after_else) = ops[t - 1] {
-                            if after_else <= end && after_else >= t {
+                            if after_else <= end && after_else > t {
                                 if cv != 0.0 {
-                                    lower_range(ops, pc + 1, t - 1, stack, max_regs, stmts, depth + 1)?;
+                                    lower_range(ops, pc + 1, t - 1, stack, bool_stack, max_regs, stmts, depth + 1)?;
                                 } else {
-                                    lower_range(ops, t, after_else, stack, max_regs, stmts, depth + 1)?;
+                                    lower_range(ops, t, after_else, stack, bool_stack, max_regs, stmts, depth + 1)?;
                                 }
                                 pc = after_else;
                                 continue;
@@ -325,7 +360,7 @@ fn lower_range(
                         }
                     }
                     if cv != 0.0 {
-                        lower_range(ops, pc + 1, t, stack, max_regs, stmts, depth + 1)?;
+                        lower_range(ops, pc + 1, t, stack, bool_stack, max_regs, stmts, depth + 1)?;
                     }
                     pc = t;
                     continue;
@@ -337,10 +372,10 @@ fn lower_range(
                 flush_stack(stack, max_regs, stmts);
                 let cond = stack.pop()?;
 
-                // Detect `ifelse` vs `if`
+                // Detect `ifelse` vs `if` (`A3-BAJO-01`: strict `ae > t` so trailing empty-else inside `if` does not misclassify)
                 let else_end = if t >= pc + 2 {
                     if let PsOp::Jump(ae) = ops[t - 1] {
-                        if ae <= end && ae >= t {
+                        if ae <= end && ae > t {
                             Some(ae)
                         } else {
                             None
@@ -354,19 +389,25 @@ fn lower_range(
 
                 if let Some(ae) = else_end {
                     let mut then_stack = stack.clone();
+                    let mut then_bool = bool_stack.clone();
                     let mut then_stmts = Vec::new();
-                    lower_range(ops, pc + 1, t - 1, &mut then_stack, max_regs, &mut then_stmts, depth + 1)?;
+                    lower_range(ops, pc + 1, t - 1, &mut then_stack, &mut then_bool, max_regs, &mut then_stmts, depth + 1)?;
                     flush_stack(&mut then_stack, max_regs, &mut then_stmts);
 
                     let mut else_stack = stack.clone();
+                    let mut else_bool = bool_stack.clone();
                     let mut else_stmts = Vec::new();
-                    lower_range(ops, t, ae, &mut else_stack, max_regs, &mut else_stmts, depth + 1)?;
+                    lower_range(ops, t, ae, &mut else_stack, &mut else_bool, max_regs, &mut else_stmts, depth + 1)?;
                     flush_stack(&mut else_stack, max_regs, &mut else_stmts);
 
                     if then_stack.len() != else_stack.len() {
                         return None;
                     }
                     *stack = then_stack;
+                    for i in 0..then_bool.len() {
+                        then_bool[i] = then_bool[i] && else_bool[i];
+                    }
+                    *bool_stack = then_bool;
                     stmts.push(Stmt::If {
                         cond,
                         then_body: then_stmts,
@@ -376,11 +417,15 @@ fn lower_range(
                     continue;
                 } else {
                     let mut then_stack = stack.clone();
+                    let mut then_bool = bool_stack.clone();
                     let mut then_stmts = Vec::new();
-                    lower_range(ops, pc + 1, t, &mut then_stack, max_regs, &mut then_stmts, depth + 1)?;
+                    lower_range(ops, pc + 1, t, &mut then_stack, &mut then_bool, max_regs, &mut then_stmts, depth + 1)?;
                     flush_stack(&mut then_stack, max_regs, &mut then_stmts);
                     if then_stack.len() != stack.len() {
                         return None;
+                    }
+                    for i in 0..bool_stack.len() {
+                        bool_stack[i] = bool_stack[i] && then_bool[i];
                     }
                     stmts.push(Stmt::If {
                         cond,
@@ -398,49 +443,80 @@ fn lower_range(
                 pc = *t;
                 continue;
             }
-            PsOp::Cvr => {}
-            PsOp::Abs => apply_un(stack, UnOp::Abs)?,
-            PsOp::Neg => apply_un(stack, UnOp::Neg)?,
-            PsOp::Sqrt => apply_un(stack, UnOp::Sqrt)?,
-            PsOp::Sin => apply_un(stack, UnOp::Sin)?,
-            PsOp::Cos => apply_un(stack, UnOp::Cos)?,
-            PsOp::Ln => apply_un(stack, UnOp::Ln)?,
-            PsOp::Log => apply_un(stack, UnOp::Log)?,
-            PsOp::Floor => apply_un(stack, UnOp::Floor)?,
-            PsOp::Ceiling => apply_un(stack, UnOp::Ceil)?,
-            PsOp::Round => apply_un(stack, UnOp::Round)?,
-            PsOp::Truncate | PsOp::Cvi => apply_un(stack, UnOp::Trunc)?,
-            PsOp::Not => apply_un(stack, UnOp::Not)?,
-            PsOp::Add => apply_bin(stack, BinOp::Add)?,
-            PsOp::Sub => apply_bin(stack, BinOp::Sub)?,
-            PsOp::Mul => apply_bin(stack, BinOp::Mul)?,
-            PsOp::Div => apply_bin(stack, BinOp::Div)?,
-            PsOp::Idiv => apply_bin(stack, BinOp::Idiv)?,
+            PsOp::Cvr => {
+                if let Some(b) = bool_stack.last_mut() {
+                    *b = false;
+                }
+            }
+            PsOp::Abs => { apply_un(stack, UnOp::Abs)?; *bool_stack.last_mut()? = false; }
+            PsOp::Neg => { apply_un(stack, UnOp::Neg)?; *bool_stack.last_mut()? = false; }
+            PsOp::Sqrt => { apply_un(stack, UnOp::Sqrt)?; *bool_stack.last_mut()? = false; }
+            PsOp::Sin => { apply_un(stack, UnOp::Sin)?; *bool_stack.last_mut()? = false; }
+            PsOp::Cos => { apply_un(stack, UnOp::Cos)?; *bool_stack.last_mut()? = false; }
+            PsOp::Ln => { apply_un(stack, UnOp::Ln)?; *bool_stack.last_mut()? = false; }
+            PsOp::Log => { apply_un(stack, UnOp::Log)?; *bool_stack.last_mut()? = false; }
+            PsOp::Floor => { apply_un(stack, UnOp::Floor)?; *bool_stack.last_mut()? = false; }
+            PsOp::Ceiling => { apply_un(stack, UnOp::Ceil)?; *bool_stack.last_mut()? = false; }
+            PsOp::Round => { apply_un(stack, UnOp::Round)?; *bool_stack.last_mut()? = false; }
+            PsOp::Truncate | PsOp::Cvi => { apply_un(stack, UnOp::Trunc)?; *bool_stack.last_mut()? = false; }
+            PsOp::Not => {
+                // `A3-ALTO-10` (ISO 32000-1 Table 42): boolean `not` vs integer bitwise `not` (`!n`).
+                let is_b = *bool_stack.last()?;
+                if is_b {
+                    apply_un(stack, UnOp::Not)?;
+                } else {
+                    apply_un(stack, UnOp::BitNot)?;
+                }
+            }
+            PsOp::Add => { apply_bin(stack, BinOp::Add)?; bool_stack.pop()?; *bool_stack.last_mut()? = false; }
+            PsOp::Sub => { apply_bin(stack, BinOp::Sub)?; bool_stack.pop()?; *bool_stack.last_mut()? = false; }
+            PsOp::Mul => { apply_bin(stack, BinOp::Mul)?; bool_stack.pop()?; *bool_stack.last_mut()? = false; }
+            PsOp::Div => { apply_bin(stack, BinOp::Div)?; bool_stack.pop()?; *bool_stack.last_mut()? = false; }
+            PsOp::Idiv => { apply_bin(stack, BinOp::Idiv)?; bool_stack.pop()?; *bool_stack.last_mut()? = false; }
             PsOp::Mod => {
                 apply_bin(stack, BinOp::Mod)?;
+                bool_stack.pop()?;
+                *bool_stack.last_mut()? = false;
                 // Checkpoint after modular / bitmask range-reduction ops in straight-line code
                 // so iterative rounds lower to clean, self-contained `Stmt::Assign` blocks for the reroller.
                 if depth == 0 && stack.len() <= 8 {
                     flush_stack(stack, max_regs, stmts);
                 }
             }
-            PsOp::Exp => apply_bin(stack, BinOp::Exp)?,
-            PsOp::Atan => apply_bin(stack, BinOp::Atan)?,
-            PsOp::Eq => apply_bin(stack, BinOp::Eq)?,
-            PsOp::Ne => apply_bin(stack, BinOp::Ne)?,
-            PsOp::Lt => apply_bin(stack, BinOp::Lt)?,
-            PsOp::Le => apply_bin(stack, BinOp::Le)?,
-            PsOp::Gt => apply_bin(stack, BinOp::Gt)?,
-            PsOp::Ge => apply_bin(stack, BinOp::Ge)?,
+            PsOp::Exp => { apply_bin(stack, BinOp::Exp)?; bool_stack.pop()?; *bool_stack.last_mut()? = false; }
+            PsOp::Atan => { apply_bin(stack, BinOp::Atan)?; bool_stack.pop()?; *bool_stack.last_mut()? = false; }
+            PsOp::Eq => { apply_bin(stack, BinOp::Eq)?; bool_stack.pop()?; *bool_stack.last_mut()? = true; }
+            PsOp::Ne => { apply_bin(stack, BinOp::Ne)?; bool_stack.pop()?; *bool_stack.last_mut()? = true; }
+            PsOp::Lt => { apply_bin(stack, BinOp::Lt)?; bool_stack.pop()?; *bool_stack.last_mut()? = true; }
+            PsOp::Le => { apply_bin(stack, BinOp::Le)?; bool_stack.pop()?; *bool_stack.last_mut()? = true; }
+            PsOp::Gt => { apply_bin(stack, BinOp::Gt)?; bool_stack.pop()?; *bool_stack.last_mut()? = true; }
+            PsOp::Ge => { apply_bin(stack, BinOp::Ge)?; bool_stack.pop()?; *bool_stack.last_mut()? = true; }
             PsOp::And => {
                 apply_bin(stack, BinOp::And)?;
+                let b2 = bool_stack.pop()?;
+                let b1 = bool_stack.last_mut()?;
+                *b1 = *b1 && b2;
                 if depth == 0 && stack.len() <= 8 {
                     flush_stack(stack, max_regs, stmts);
                 }
             }
-            PsOp::Or => apply_bin(stack, BinOp::Or)?,
-            PsOp::Xor => apply_bin(stack, BinOp::Xor)?,
-            PsOp::Bitshift => apply_bin(stack, BinOp::Bitshift)?,
+            PsOp::Or => {
+                apply_bin(stack, BinOp::Or)?;
+                let b2 = bool_stack.pop()?;
+                let b1 = bool_stack.last_mut()?;
+                *b1 = *b1 && b2;
+            }
+            PsOp::Xor => {
+                apply_bin(stack, BinOp::Xor)?;
+                let b2 = bool_stack.pop()?;
+                let b1 = bool_stack.last_mut()?;
+                *b1 = *b1 && b2;
+            }
+            PsOp::Bitshift => {
+                apply_bin(stack, BinOp::Bitshift)?;
+                bool_stack.pop()?;
+                *bool_stack.last_mut()? = false;
+            }
         }
 
         // Prevent expression tree blowup in giant straight-line basic blocks
@@ -502,6 +578,7 @@ fn apply_un(stack: &mut Vec<Expr>, op: UnOp) -> Option<()> {
         (UnOp::Not, Expr::Binary(BinOp::Ne, x, y)) => make_bin(BinOp::Eq, *x, *y),
         (UnOp::Not, Expr::Unary(UnOp::Not, inner)) => *inner,
         (UnOp::Not, Expr::Const(x)) => Expr::Const(if x == 0.0 { 1.0 } else { 0.0 }),
+        (UnOp::BitNot, Expr::Const(x)) => Expr::Const((!(x.trunc() as i64)) as f64),
         (op, x) => Expr::Unary(op, Box::new(x)),
     };
     stack.push(res);
@@ -735,38 +812,61 @@ fn expr_produces_small_nonneg(
     }
 }
 
-/// Returns true iff `e` evaluates using exact, provably non-overflowing `u32` arithmetic
-/// assuming all live registers and row parameters are in `[0, UINT_SAFE_BOUND]`,
-/// with at most `mul_budget` multiplications on any root-to-leaf path (1 mul -> `<= 2^30`).
-fn is_uint_safe_subexpr(
+/// Exact `u128` interval upper-bound analysis (`A3-ALTO-13`): returns `Some(max_val)` iff `e`
+/// is provably non-negative integer and every intermediate expression stays `<= u32::MAX`.
+fn uint_expr_max_bound(
     e: &Expr,
     allowed_regs: &std::collections::HashSet<u16>,
-    mul_budget: u8,
     depth: u8,
-) -> bool {
+) -> Option<u128> {
     if depth > 12 {
-        return false;
+        return None;
     }
-    match e {
-        Expr::Reg(r) => *r >= PARAM_BASE || allowed_regs.contains(r),
-        Expr::Const(c) => is_small_nonneg_const(*c),
+    let val = match e {
+        Expr::Reg(r) if *r >= PARAM_BASE || allowed_regs.contains(r) => UINT_SAFE_BOUND as u128,
+        Expr::Const(c) if is_small_nonneg_const(*c) => *c as u128,
         Expr::Unary(UnOp::Abs | UnOp::Trunc | UnOp::Floor | UnOp::Ceil, a) => {
-            is_uint_safe_subexpr(a, allowed_regs, mul_budget, depth + 1)
+            uint_expr_max_bound(a, allowed_regs, depth + 1)?
         }
         Expr::Binary(BinOp::Mul, a, b) => {
-            mul_budget > 0
-                && is_uint_safe_subexpr(a, allowed_regs, mul_budget - 1, depth + 1)
-                && is_uint_safe_subexpr(b, allowed_regs, mul_budget - 1, depth + 1)
+            let va = uint_expr_max_bound(a, allowed_regs, depth + 1)?;
+            let vb = uint_expr_max_bound(b, allowed_regs, depth + 1)?;
+            va.checked_mul(vb)?
         }
-        Expr::Binary(BinOp::Add | BinOp::And | BinOp::Or | BinOp::Xor, a, b) => {
-            is_uint_safe_subexpr(a, allowed_regs, mul_budget, depth + 1)
-                && is_uint_safe_subexpr(b, allowed_regs, mul_budget, depth + 1)
+        Expr::Binary(BinOp::Add, a, b) => {
+            let va = uint_expr_max_bound(a, allowed_regs, depth + 1)?;
+            let vb = uint_expr_max_bound(b, allowed_regs, depth + 1)?;
+            va.checked_add(vb)?
+        }
+        Expr::Binary(BinOp::And, a, b) => {
+            let va = uint_expr_max_bound(a, allowed_regs, depth + 1)?;
+            let vb = uint_expr_max_bound(b, allowed_regs, depth + 1)?;
+            va.min(vb)
+        }
+        Expr::Binary(BinOp::Or | BinOp::Xor, a, b) => {
+            let va = uint_expr_max_bound(a, allowed_regs, depth + 1)?;
+            let vb = uint_expr_max_bound(b, allowed_regs, depth + 1)?;
+            let m = va.max(vb);
+            if m == 0 { 0 } else { (1u128 << (128 - m.leading_zeros())) - 1 }
         }
         Expr::Binary(BinOp::Mod, a, b) => {
-            is_uint_safe_subexpr(a, allowed_regs, mul_budget, depth + 1)
-                && matches!(b.as_ref(), Expr::Const(m) if is_pos_small_const(*m))
+            let _va = uint_expr_max_bound(a, allowed_regs, depth + 1)?;
+            if let Expr::Const(m) = b.as_ref() {
+                if is_pos_small_const(*m) {
+                    (*m as u128).saturating_sub(1)
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
         }
-        _ => false,
+        _ => return None,
+    };
+    if val <= u32::MAX as u128 {
+        Some(val)
+    } else {
+        None
     }
 }
 
@@ -778,13 +878,13 @@ fn is_uint_safe_assign_rhs(e: &Expr, allowed_regs: &std::collections::HashSet<u1
         Expr::Const(c) => is_small_nonneg_const(*c),
         Expr::Binary(BinOp::Mod, a, b) => {
             matches!(b.as_ref(), Expr::Const(m) if is_pos_small_const(*m))
-                && is_uint_safe_subexpr(a, allowed_regs, 1, 0)
+                && uint_expr_max_bound(a, allowed_regs, 0).is_some()
         }
         Expr::Binary(BinOp::And, a, b) => {
             (matches!(b.as_ref(), Expr::Const(m) if is_small_nonneg_const(*m))
-                && is_uint_safe_subexpr(a, allowed_regs, 1, 0))
+                && uint_expr_max_bound(a, allowed_regs, 0).is_some())
                 || (matches!(a.as_ref(), Expr::Const(m) if is_small_nonneg_const(*m))
-                    && is_uint_safe_subexpr(b, allowed_regs, 1, 0))
+                    && uint_expr_max_bound(b, allowed_regs, 0).is_some())
         }
         _ => false,
     }
@@ -1014,6 +1114,14 @@ impl CompiledPs4 {
     /// prefer the 64-lane SIMD exact IEEE-754 `f64` CPU VM; deep loops with transcendental ops
     /// (`sin`/`cos`/`ln`/`exp` inside a deep loop, e.g. `firmamento`) use Metal GPU SFUs!
     pub fn should_use_gpu(&self, num_pixels: usize) -> bool {
+        // `A3-ALTO-13`: float-mode TableLoops lose precision in `f32` GPU; run them in exact `f64` on CPU!
+        if self
+            .stmts
+            .iter()
+            .any(|st| matches!(st, Stmt::TableLoop { integer_mode: false, .. }))
+        {
+            return false;
+        }
         let has_deep_repeat = self
             .stmts
             .iter()
@@ -1207,6 +1315,7 @@ impl CompiledPs4 {
                         UnOp::Round => OP_UN_ROUND,
                         UnOp::Trunc => OP_UN_TRUNC,
                         UnOp::Not => OP_UN_NOT,
+                        UnOp::BitNot => return None,
                     };
                     code.push(pack(opc, d, ra, 0, 0));
                     Some(d)
@@ -1529,6 +1638,67 @@ impl CompiledPs4 {
         Some(s)
     }
 
+    /// Arbitrary N-channel (`1..=8`, e.g. 4-channel `DeviceCMYK`) exact `f64` CPU evaluation (`A3-CRIT-04`).
+    /// Output layout: stride `n_out + 1` floats per pixel (`[ch0, ..., ch_{n_out-1}, valid_alpha]`).
+    pub fn eval_grid_cpu_n(
+        &self,
+        inv_mat: Matrix,
+        x0: usize,
+        y0: usize,
+        bw: usize,
+        bh: usize,
+        n_out: usize,
+    ) -> Vec<f32> {
+        let stride = n_out + 1;
+        let n_threads = crate::pool::available_threads().min(bh.max(1));
+        let mut out = vec![0.0f32; bw * bh * stride];
+        let rows_per = if n_threads > 1 && bh >= n_threads * 4 {
+            4
+        } else {
+            (bh + n_threads - 1) / n_threads
+        };
+        crate::pool::parallel_chunks_mut(&mut out, rows_per * bw * stride, |tid, chunk| {
+            let row_start = tid * rows_per;
+            let row_count = chunk.len() / (bw * stride);
+            let mut regs = vec![0.0f64; self.num_regs.max(4)];
+            let mut tmp = vec![0.0f64; self.num_regs.max(32)];
+            for dy_i in 0..row_count {
+                let py = (y0 + row_start + dy_i) as f64 + 0.5;
+                for dx_i in 0..bw {
+                    let px = (x0 + dx_i) as f64 + 0.5;
+                    let (dx, dy) = inv_mat.transform(px, py);
+                    if dx < self.domain[0].0
+                        || dx > self.domain[0].1
+                        || dy < self.domain[1].0
+                        || dy > self.domain[1].1
+                    {
+                        continue;
+                    }
+                    regs[0] = dx;
+                    regs[1] = dy;
+                    for r in 2..regs.len() {
+                        regs[r] = 0.0;
+                    }
+                    exec_stmts_cpu(&self.stmts, &mut regs, &mut tmp);
+                    let base = (dy_i * bw + dx_i) * stride;
+                    for i in 0..n_out {
+                        if let Some(&or) = self.out_regs.get(i) {
+                            let (lo, hi) = self.range.get(i).copied().unwrap_or((0.0, 1.0));
+                            let v = regs[or as usize];
+                            chunk[base + i] = if v.is_finite() {
+                                crate::function::clamp_unordered(v, lo, hi) as f32
+                            } else {
+                                0.0
+                            };
+                        }
+                    }
+                    chunk[base + n_out] = 1.0;
+                }
+            }
+        });
+        out
+    }
+
     /// Multithreaded CPU evaluation in exact IEEE-754 `f64` across all CPU cores!
     /// Lowers straight-line / conditional / `Repeat` IR into an L1-resident 64-lane SIMD-batched
     /// flat `f64` register VM with stream compaction, hoisted constant pool, CSE, and sound
@@ -1543,7 +1713,11 @@ impl CompiledPs4 {
     ) -> Vec<[f32; 4]> {
         let n_threads = crate::pool::available_threads().min(bh.max(1));
         let mut out = vec![[0.0f32; 4]; bw * bh];
-        let rows_per = (bh + n_threads - 1) / n_threads;
+        let rows_per = if n_threads > 1 && bh >= n_threads * 4 {
+            4
+        } else {
+            (bh + n_threads - 1) / n_threads
+        };
 
         if let Some(flat_prog) = compile_flat_f64(&self.stmts, self.num_regs, &self.out_regs) {
             let prog_ref = &flat_prog;
@@ -1556,9 +1730,11 @@ impl CompiledPs4 {
             crate::pool::parallel_chunks_mut(&mut out, rows_per * bw, |tid, chunk| {
                 let row_start = tid * rows_per;
                 let row_count = chunk.len() / bw;
-                let mut regs = vec![[0.0f64; FLAT_W]; num_slots];
-                let mut scratch = vec![[0.0f64; FLAT_W]; num_slots];
-                // Initialize hoisted constant pool ONCE per thread (both main and loop buffers)!
+                let mut regs_buf = [[0.0f64; FLAT_W]; 64];
+                let mut scratch_buf = [[0.0f64; FLAT_W]; 64];
+                let regs = &mut regs_buf[..num_slots];
+                let scratch = &mut scratch_buf[..num_slots];
+                // Initialize hoisted constant pool ONCE per strip (both main and loop buffers)!
                 for (ci, &cv) in prog_ref.consts.iter().enumerate() {
                     let slot = prog_ref.const_base as usize + ci;
                     regs[slot] = [cv; FLAT_W];
@@ -1594,8 +1770,8 @@ impl CompiledPs4 {
                             exec_flat_stmts_64(
                                 &prog_ref.stmts,
                                 &prog_ref.ops,
-                                &mut regs,
-                                &mut scratch,
+                                regs,
+                                scratch,
                                 num_live,
                                 init_mask,
                             );
@@ -1697,6 +1873,7 @@ enum FlatOp {
     And { dst: u8, a: u8, b: u8 },
     Or { dst: u8, a: u8, b: u8 },
     Not { dst: u8, a: u8 },
+    BitNot { dst: u8, a: u8 },
 }
 
 /// Sound bit-exact Brent cycle detection metadata for pure deterministic `Repeat` loops.
@@ -1968,6 +2145,7 @@ fn lower_flat_expr(
                 UnOp::Round => FlatOp::Round { dst: d, a: ra },
                 UnOp::Trunc => FlatOp::Trunc { dst: d, a: ra },
                 UnOp::Not => FlatOp::Not { dst: d, a: ra },
+                UnOp::BitNot => FlatOp::BitNot { dst: d, a: ra },
             };
             ops.push(inst);
             cse.push((key, d));
@@ -2596,6 +2774,13 @@ fn eval_flat_ops_n(ops: &[FlatOp], regs: &mut [[f64; FLAT_W]], n: usize) {
                         *pd.add(l) = if *pa.add(l) == 0.0 { 1.0 } else { 0.0 };
                     }
                 }
+                FlatOp::BitNot { dst, a } => {
+                    let pa = (*base.add(a as usize)).as_ptr();
+                    let pd = (*base.add(dst as usize)).as_mut_ptr();
+                    for l in 0..n {
+                        *pd.add(l) = (!((*pa.add(l)).trunc() as i64)) as f64;
+                    }
+                }
             }
         }
     }
@@ -3163,7 +3348,8 @@ fn flat_op_dst(op: FlatOp) -> u8 {
         | FlatOp::Ne { dst, .. }
         | FlatOp::And { dst, .. }
         | FlatOp::Or { dst, .. }
-        | FlatOp::Not { dst, .. } => dst,
+        | FlatOp::Not { dst, .. }
+        | FlatOp::BitNot { dst, .. } => dst,
     }
 }
 
@@ -3491,6 +3677,7 @@ fn emit_msl_df_expr(e: &Expr) -> Option<String> {
                 UnOp::Round => format!("df_from(floor(({sa}).x + 0.5f))"),
                 UnOp::Trunc => format!("df_from(trunc(({sa}).x))"),
                 UnOp::Not => format!("df_from(({sa}).x == 0.0f ? 1.0f : 0.0f)"),
+                UnOp::BitNot => format!("df_from(float(~int(({sa}).x)))"),
             })
         }
         Expr::Binary(op, a, b) => {
@@ -3550,9 +3737,8 @@ fn emit_msl_expr(e: &Expr, int_mode: bool) -> Option<String> {
             let sa = emit_msl_expr(a, int_mode)?;
             if int_mode {
                 return Some(match op {
-                    UnOp::Abs => format!("abs({sa})"),
+                    UnOp::Abs | UnOp::Trunc | UnOp::Floor | UnOp::Ceil => sa,
                     UnOp::Neg => format!("(-{sa})"),
-                    UnOp::Trunc | UnOp::Floor | UnOp::Ceil => sa,
                     _ => return None,
                 });
             }
@@ -3569,6 +3755,7 @@ fn emit_msl_expr(e: &Expr, int_mode: bool) -> Option<String> {
                 UnOp::Round => format!("floor(({sa}) + 0.5f)"),
                 UnOp::Trunc => format!("trunc({sa})"),
                 UnOp::Not => format!("(({sa}) == 0.0f ? 1.0f : 0.0f)"),
+                UnOp::BitNot => format!("float(~int({sa}))"),
             })
         }
         Expr::Binary(op, a, b) => {
@@ -3718,6 +3905,7 @@ fn eval_expr_cpu(e: &Expr, regs: &[f64], row: &[i32; 4]) -> f64 {
                 UnOp::Round => (x + 0.5).floor(),
                 UnOp::Trunc => x.trunc(),
                 UnOp::Not => if x == 0.0 { 1.0 } else { 0.0 },
+                UnOp::BitNot => (!(x.trunc() as i64)) as f64,
             }
         }
         Expr::Binary(op, a, b) => {

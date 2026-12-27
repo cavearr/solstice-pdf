@@ -40,6 +40,7 @@ pub enum PdfFunction {
         range: Vec<(f64, f64)>,
         size: Vec<usize>,
         bps: usize,
+        order: u8,
         encode: Vec<(f64, f64)>,
         decode: Vec<(f64, f64)>,
         samples: Arc<[u8]>,
@@ -68,6 +69,7 @@ pub enum PdfFunction {
 #[derive(Debug, Clone)]
 pub enum PsOp {
     Push(f64),
+    PushBool(bool),
     Abs,
     Add,
     Atan,
@@ -242,6 +244,12 @@ impl PdfFunction {
                     .and_then(|o| o.as_i64())
                     .unwrap_or(8)
                     .clamp(1, 32) as usize;
+                let order = resolved
+                    .dict_get(b"Order")
+                    .and_then(|o| doc.resolve(o).ok())
+                    .and_then(|o| o.as_i64())
+                    .unwrap_or(1)
+                    .clamp(1, 3) as u8;
                 let encode = if resolved.dict_get(b"Encode").is_some() {
                     read_pairs(doc, &resolved, b"Encode")?
                 } else {
@@ -260,6 +268,7 @@ impl PdfFunction {
                     range,
                     size,
                     bps,
+                    order,
                     encode,
                     decode,
                     samples: Arc::from(samples),
@@ -354,6 +363,10 @@ impl PdfFunction {
                 let m = c0.len().min(c1.len()).min(out.len());
                 for i in 0..m {
                     let mut v = c0[i] + xn * (c1[i] - c0[i]);
+                    if !v.is_finite() {
+                        // `A3-ALTO-11`: sanitize NaN/Inf (e.g. negative x with fractional N and no /Range)
+                        v = 0.0;
+                    }
                     if let Some(r) = range {
                         if let Some(&(lo, hi)) = r.get(i) {
                             v = clamp_unordered(v, lo, hi);
@@ -373,9 +386,22 @@ impl PdfFunction {
                 if functions.is_empty() {
                     return 0;
                 }
-                let x = clamp_unordered(input.first().copied().unwrap_or(0.0), domain.0, domain.1);
+                // `A3-ALTO-11` (ISO 32000-1 §7.10.4): Stitching requires `Domain_0 <= Domain_1`;
+                // for inverted `/Domain [d0 d1]` (`d0 > d1`), match MuPDF/Poppler clamp `min(x, d1).max(d0) = d0`
+                // without panicking, and select sub-interval safely.
+                let raw_x = input.first().copied().unwrap_or(0.0);
+                let x = if raw_x.is_nan() {
+                    domain.0
+                } else if domain.0 > domain.1 {
+                    domain.0
+                } else {
+                    raw_x.clamp(domain.0, domain.1)
+                };
                 let mut idx = 0usize;
-                while idx < bounds.len() && x >= bounds[idx] {
+                while idx < bounds.len()
+                    && x >= bounds[idx]
+                    && !(idx == 0 && x == domain.0 && bounds[0] == domain.0)
+                {
                     idx += 1;
                 }
                 let idx = idx.min(functions.len() - 1);
@@ -406,6 +432,7 @@ impl PdfFunction {
                 range,
                 size,
                 bps,
+                order,
                 encode,
                 decode,
                 samples,
@@ -414,6 +441,49 @@ impl PdfFunction {
                 let n = range.len().min(out.len());
                 if m == 0 || n == 0 || size.len() < m {
                     return 0;
+                }
+                let max_sample = if *bps >= 32 {
+                    u32::MAX as f64
+                } else {
+                    ((1u64 << *bps) - 1) as f64
+                };
+                // `A3-MEDIO-06`: ISO 32000-1 Table 39 `/Order 3` cubic Catmull-Rom interpolation for 1D tables
+                if *order == 3 && m == 1 && size[0] >= 4 {
+                    let s_i = size[0];
+                    let (d0, d1) = domain[0];
+                    let x = clamp_unordered(input.first().copied().unwrap_or(0.0), d0, d1);
+                    let (e0, e1) = encode.first().copied().unwrap_or((0.0, (s_i - 1) as f64));
+                    let e = if (d1 - d0).abs() > 1e-12 {
+                        e0 + (x - d0) * (e1 - e0) / (d1 - d0)
+                    } else {
+                        e0
+                    };
+                    let coord = e.clamp(0.0, (s_i - 1) as f64);
+                    let i1 = (coord.floor() as usize).min(s_i - 2);
+                    let i0 = i1.saturating_sub(1);
+                    let i2 = (i1 + 1).min(s_i - 1);
+                    let i3 = (i1 + 2).min(s_i - 1);
+                    let t = coord - i1 as f64;
+                    let t2 = t * t;
+                    let t3 = t2 * t;
+                    for j in 0..n {
+                        let (dec0, dec1) = decode.get(j).copied().unwrap_or((0.0, 1.0));
+                        let sample_val = |idx: usize| -> f64 {
+                            let raw = read_sample_bits(samples, idx.saturating_mul(n) + j, *bps);
+                            dec0 + (raw as f64) * (dec1 - dec0) / max_sample
+                        };
+                        let p0 = sample_val(i0);
+                        let p1 = sample_val(i1);
+                        let p2 = sample_val(i2);
+                        let p3 = sample_val(i3);
+                        let val = 0.5
+                            * ((2.0 * p1)
+                                + (-p0 + p2) * t
+                                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+                                + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+                        out[j] = clamp_unordered(val, range[j].0, range[j].1);
+                    }
+                    return n;
                 }
                 // Compute base sample index and collect ONLY active axes where `size[i] > 1 && i0 != i1`.
                 // Avoids 2^m exponential blowup on high-dimensional tables with degenerate `size[i] == 1` axes!
@@ -455,11 +525,7 @@ impl PdfFunction {
                     stride = stride.saturating_mul(s_i);
                 }
 
-                let max_sample = if *bps >= 32 {
-                    u32::MAX as f64
-                } else {
-                    ((1u64 << *bps) - 1) as f64
-                };
+                // `max_sample` already computed above
                 for j in 0..n {
                     out[j] = 0.0;
                 }
@@ -502,9 +568,15 @@ impl PdfFunction {
                 }
                 eval_ps4_ops(ops, &mut stack, &mut sp);
                 let n = range.len().min(out.len());
-                let base = sp.saturating_sub(n);
-                for i in 0..n {
-                    let v = if base + i < sp { stack[base + i] } else { 0.0 };
+                // ISO 32000-1 §7.10.5: PostScript Type 4 outputs are popped from the top of the stack
+                // (`out[n-1]` is top-of-stack, `out[0]` is deepest; stack underflow yields `0.0`).
+                for i in (0..n).rev() {
+                    let v = if sp > 0 {
+                        sp -= 1;
+                        stack[sp]
+                    } else {
+                        0.0
+                    };
                     let v = if v.is_finite() { v } else { 0.0 };
                     out[i] = clamp_unordered(v, range[i].0, range[i].1);
                 }
@@ -606,9 +678,15 @@ fn parse_ps4(data: &[u8]) -> Result<Vec<PsOp>> {
     let mut pos = 0usize;
     let ast = parse_ps_block(&toks, &mut pos, 0)?;
     // Unwrap outer `{ ... }`
-    let body = match ast.into_iter().next() {
-        Some(PsAst::Proc(v)) => v,
-        other => other.into_iter().collect(),
+    // `A3-BAJO-01`: tolerate PS4 streams that omit outer `{ ... }` braces
+    let body = if ast.len() == 1 {
+        match ast.into_iter().next() {
+            Some(PsAst::Proc(v)) => v,
+            Some(other) => vec![other],
+            None => Vec::new(),
+        }
+    } else {
+        ast
     };
     let mut ops = Vec::new();
     compile_ps_ast(&body, &mut ops)?;
@@ -683,8 +761,8 @@ fn compile_ps_ast(nodes: &[PsAst<'_>], out: &mut Vec<PsOp>) -> Result<()> {
                     let end = out.len();
                     out[j_idx] = PsOp::Jump(end);
                 }
-                b"true" => out.push(PsOp::Push(1.0)),
-                b"false" => out.push(PsOp::Push(0.0)),
+                b"true" => out.push(PsOp::PushBool(true)),
+                b"false" => out.push(PsOp::PushBool(false)),
                 b"abs" => out.push(PsOp::Abs),
                 b"add" => out.push(PsOp::Add),
                 b"atan" => out.push(PsOp::Atan),
@@ -740,6 +818,7 @@ fn compile_ps_ast(nodes: &[PsAst<'_>], out: &mut Vec<PsOp>) -> Result<()> {
 }
 
 fn eval_ps4_ops(ops: &[PsOp], stack: &mut [f64; 1024], sp: &mut usize) {
+    let mut is_bool = [false; 1024];
     let mut pc = 0usize;
     let len = ops.len();
     let max_sp = stack.len();
@@ -751,6 +830,14 @@ fn eval_ps4_ops(ops: &[PsOp], stack: &mut [f64; 1024], sp: &mut usize) {
             PsOp::Push(v) => {
                 if *sp < max_sp {
                     stack[*sp] = v;
+                    is_bool[*sp] = false;
+                    *sp += 1;
+                }
+            }
+            PsOp::PushBool(b) => {
+                if *sp < max_sp {
+                    stack[*sp] = if b { 1.0 } else { 0.0 };
+                    is_bool[*sp] = true;
                     *sp += 1;
                 }
             }
@@ -767,51 +854,93 @@ fn eval_ps4_ops(ops: &[PsOp], stack: &mut [f64; 1024], sp: &mut usize) {
                     }
                 }
             }
-            PsOp::Abs if *sp >= 1 => stack[*sp - 1] = stack[*sp - 1].abs(),
+            PsOp::Abs if *sp >= 1 => {
+                stack[*sp - 1] = stack[*sp - 1].abs();
+                is_bool[*sp - 1] = false;
+            }
             PsOp::Add if *sp >= 2 => {
                 *sp -= 1;
                 stack[*sp - 1] += stack[*sp];
+                is_bool[*sp - 1] = false;
             }
             PsOp::Sub if *sp >= 2 => {
                 *sp -= 1;
                 stack[*sp - 1] -= stack[*sp];
+                is_bool[*sp - 1] = false;
             }
             PsOp::Mul if *sp >= 2 => {
                 *sp -= 1;
                 stack[*sp - 1] *= stack[*sp];
+                is_bool[*sp - 1] = false;
             }
             PsOp::Div if *sp >= 2 => {
                 *sp -= 1;
                 let d = stack[*sp];
                 stack[*sp - 1] = if d != 0.0 { stack[*sp - 1] / d } else { 0.0 };
+                is_bool[*sp - 1] = false;
             }
             PsOp::Idiv if *sp >= 2 => {
                 *sp -= 1;
                 let a = stack[*sp - 1].trunc() as i64;
                 let b = stack[*sp].trunc() as i64;
                 stack[*sp - 1] = if b != 0 { a.wrapping_div(b) as f64 } else { 0.0 };
+                is_bool[*sp - 1] = false;
             }
             PsOp::Mod if *sp >= 2 => {
                 *sp -= 1;
                 let a = stack[*sp - 1].trunc() as i64;
                 let b = stack[*sp].trunc() as i64;
                 stack[*sp - 1] = if b != 0 { a.wrapping_rem(b) as f64 } else { 0.0 };
+                is_bool[*sp - 1] = false;
             }
-            PsOp::Neg if *sp >= 1 => stack[*sp - 1] = -stack[*sp - 1],
-            PsOp::Ceiling if *sp >= 1 => stack[*sp - 1] = stack[*sp - 1].ceil(),
-            PsOp::Floor if *sp >= 1 => stack[*sp - 1] = stack[*sp - 1].floor(),
-            PsOp::Round if *sp >= 1 => stack[*sp - 1] = (stack[*sp - 1] + 0.5).floor(),
-            PsOp::Truncate | PsOp::Cvi if *sp >= 1 => stack[*sp - 1] = stack[*sp - 1].trunc(),
-            PsOp::Cvr => {}
-            PsOp::Sqrt if *sp >= 1 => stack[*sp - 1] = stack[*sp - 1].max(0.0).sqrt(),
+            PsOp::Neg if *sp >= 1 => {
+                stack[*sp - 1] = -stack[*sp - 1];
+                is_bool[*sp - 1] = false;
+            }
+            PsOp::Ceiling if *sp >= 1 => {
+                stack[*sp - 1] = stack[*sp - 1].ceil();
+                is_bool[*sp - 1] = false;
+            }
+            PsOp::Floor if *sp >= 1 => {
+                stack[*sp - 1] = stack[*sp - 1].floor();
+                is_bool[*sp - 1] = false;
+            }
+            PsOp::Round if *sp >= 1 => {
+                stack[*sp - 1] = (stack[*sp - 1] + 0.5).floor();
+                is_bool[*sp - 1] = false;
+            }
+            PsOp::Truncate | PsOp::Cvi if *sp >= 1 => {
+                stack[*sp - 1] = stack[*sp - 1].trunc();
+                is_bool[*sp - 1] = false;
+            }
+            PsOp::Cvr if *sp >= 1 => {
+                is_bool[*sp - 1] = false;
+            }
+            PsOp::Sqrt if *sp >= 1 => {
+                stack[*sp - 1] = stack[*sp - 1].max(0.0).sqrt();
+                is_bool[*sp - 1] = false;
+            }
             PsOp::Exp if *sp >= 2 => {
                 *sp -= 1;
                 stack[*sp - 1] = stack[*sp - 1].powf(stack[*sp]);
+                is_bool[*sp - 1] = false;
             }
-            PsOp::Ln if *sp >= 1 => stack[*sp - 1] = stack[*sp - 1].ln(),
-            PsOp::Log if *sp >= 1 => stack[*sp - 1] = stack[*sp - 1].log10(),
-            PsOp::Sin if *sp >= 1 => stack[*sp - 1] = (stack[*sp - 1] * deg_to_rad).sin(),
-            PsOp::Cos if *sp >= 1 => stack[*sp - 1] = (stack[*sp - 1] * deg_to_rad).cos(),
+            PsOp::Ln if *sp >= 1 => {
+                stack[*sp - 1] = stack[*sp - 1].ln();
+                is_bool[*sp - 1] = false;
+            }
+            PsOp::Log if *sp >= 1 => {
+                stack[*sp - 1] = stack[*sp - 1].log10();
+                is_bool[*sp - 1] = false;
+            }
+            PsOp::Sin if *sp >= 1 => {
+                stack[*sp - 1] = (stack[*sp - 1] * deg_to_rad).sin();
+                is_bool[*sp - 1] = false;
+            }
+            PsOp::Cos if *sp >= 1 => {
+                stack[*sp - 1] = (stack[*sp - 1] * deg_to_rad).cos();
+                is_bool[*sp - 1] = false;
+            }
             PsOp::Atan if *sp >= 2 => {
                 *sp -= 1;
                 let num = stack[*sp - 1];
@@ -821,52 +950,84 @@ fn eval_ps4_ops(ops: &[PsOp], stack: &mut [f64; 1024], sp: &mut usize) {
                     a += 360.0;
                 }
                 stack[*sp - 1] = a;
+                is_bool[*sp - 1] = false;
             }
             PsOp::Eq if *sp >= 2 => {
                 *sp -= 1;
                 stack[*sp - 1] = if stack[*sp - 1] == stack[*sp] { 1.0 } else { 0.0 };
+                is_bool[*sp - 1] = true;
             }
             PsOp::Ne if *sp >= 2 => {
                 *sp -= 1;
                 stack[*sp - 1] = if stack[*sp - 1] != stack[*sp] { 1.0 } else { 0.0 };
+                is_bool[*sp - 1] = true;
             }
             PsOp::Gt if *sp >= 2 => {
                 *sp -= 1;
                 stack[*sp - 1] = if stack[*sp - 1] > stack[*sp] { 1.0 } else { 0.0 };
+                is_bool[*sp - 1] = true;
             }
             PsOp::Ge if *sp >= 2 => {
                 *sp -= 1;
                 stack[*sp - 1] = if stack[*sp - 1] >= stack[*sp] { 1.0 } else { 0.0 };
+                is_bool[*sp - 1] = true;
             }
             PsOp::Lt if *sp >= 2 => {
                 *sp -= 1;
                 stack[*sp - 1] = if stack[*sp - 1] < stack[*sp] { 1.0 } else { 0.0 };
+                is_bool[*sp - 1] = true;
             }
             PsOp::Le if *sp >= 2 => {
                 *sp -= 1;
                 stack[*sp - 1] = if stack[*sp - 1] <= stack[*sp] { 1.0 } else { 0.0 };
+                is_bool[*sp - 1] = true;
             }
             PsOp::Not if *sp >= 1 => {
-                let v = stack[*sp - 1];
-                stack[*sp - 1] = if v == 0.0 { 1.0 } else if v == 1.0 { 0.0 } else { (!(v as i64)) as f64 };
+                // `A3-ALTO-10` (ISO 32000-1 Table 42): boolean `not` is logical; integer `not` is bitwise `!n`.
+                if is_bool[*sp - 1] {
+                    stack[*sp - 1] = if stack[*sp - 1] == 0.0 { 1.0 } else { 0.0 };
+                } else {
+                    let v = stack[*sp - 1].trunc() as i64;
+                    stack[*sp - 1] = (!v) as f64;
+                }
             }
             PsOp::And if *sp >= 2 => {
                 *sp -= 1;
-                let a = stack[*sp - 1] as i64;
-                let b = stack[*sp] as i64;
-                stack[*sp - 1] = (a & b) as f64;
+                if is_bool[*sp - 1] && is_bool[*sp] {
+                    stack[*sp - 1] = if stack[*sp - 1] != 0.0 && stack[*sp] != 0.0 { 1.0 } else { 0.0 };
+                    is_bool[*sp - 1] = true;
+                } else {
+                    let a = stack[*sp - 1].trunc() as i64;
+                    let b = stack[*sp].trunc() as i64;
+                    stack[*sp - 1] = (a & b) as f64;
+                    is_bool[*sp - 1] = false;
+                }
             }
             PsOp::Or if *sp >= 2 => {
                 *sp -= 1;
-                let a = stack[*sp - 1] as i64;
-                let b = stack[*sp] as i64;
-                stack[*sp - 1] = (a | b) as f64;
+                if is_bool[*sp - 1] && is_bool[*sp] {
+                    stack[*sp - 1] = if stack[*sp - 1] != 0.0 || stack[*sp] != 0.0 { 1.0 } else { 0.0 };
+                    is_bool[*sp - 1] = true;
+                } else {
+                    let a = stack[*sp - 1].trunc() as i64;
+                    let b = stack[*sp].trunc() as i64;
+                    stack[*sp - 1] = (a | b) as f64;
+                    is_bool[*sp - 1] = false;
+                }
             }
             PsOp::Xor if *sp >= 2 => {
                 *sp -= 1;
-                let a = stack[*sp - 1] as i64;
-                let b = stack[*sp] as i64;
-                stack[*sp - 1] = (a ^ b) as f64;
+                if is_bool[*sp - 1] && is_bool[*sp] {
+                    let a = stack[*sp - 1] != 0.0;
+                    let b = stack[*sp] != 0.0;
+                    stack[*sp - 1] = if a ^ b { 1.0 } else { 0.0 };
+                    is_bool[*sp - 1] = true;
+                } else {
+                    let a = stack[*sp - 1].trunc() as i64;
+                    let b = stack[*sp].trunc() as i64;
+                    stack[*sp - 1] = (a ^ b) as f64;
+                    is_bool[*sp - 1] = false;
+                }
             }
             PsOp::Bitshift if *sp >= 2 => {
                 *sp -= 1;
@@ -880,21 +1041,25 @@ fn eval_ps4_ops(ops: &[PsOp], stack: &mut [f64; 1024], sp: &mut usize) {
                     0
                 };
                 stack[*sp - 1] = res as f64;
+                is_bool[*sp - 1] = false;
             }
             PsOp::Pop if *sp >= 1 => *sp -= 1,
             PsOp::Dup if *sp >= 1 && *sp < max_sp => {
                 stack[*sp] = stack[*sp - 1];
+                is_bool[*sp] = is_bool[*sp - 1];
                 *sp += 1;
             }
             PsOp::Exch if *sp >= 2 => {
                 stack.swap(*sp - 1, *sp - 2);
+                is_bool.swap(*sp - 1, *sp - 2);
             }
             PsOp::Index if *sp >= 1 => {
                 *sp -= 1;
                 let n = stack[*sp] as i64;
                 if n >= 0 && (n as usize) < *sp && *sp < max_sp {
-                    let v = stack[*sp - 1 - n as usize];
-                    stack[*sp] = v;
+                    let src = *sp - 1 - n as usize;
+                    stack[*sp] = stack[src];
+                    is_bool[*sp] = is_bool[src];
                     *sp += 1;
                 }
             }
@@ -906,6 +1071,7 @@ fn eval_ps4_ops(ops: &[PsOp], stack: &mut [f64; 1024], sp: &mut usize) {
                     let start = *sp - nu;
                     for i in 0..nu {
                         stack[*sp + i] = stack[start + i];
+                        is_bool[*sp + i] = is_bool[start + i];
                     }
                     *sp += nu;
                 }
@@ -920,6 +1086,7 @@ fn eval_ps4_ops(ops: &[PsOp], stack: &mut [f64; 1024], sp: &mut usize) {
                     if shift > 0 {
                         let base = *sp - nu;
                         stack[base..*sp].rotate_right(shift);
+                        is_bool[base..*sp].rotate_right(shift);
                     }
                 }
             }

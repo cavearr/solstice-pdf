@@ -436,8 +436,9 @@ pub fn dash_subpaths_into(
 
     let period: f64 = pat.iter().sum();
     if period <= 0.0 || !period.is_finite() {
+        // ISO 32000-1 §8.4.3.6 (`A3-ALTO-02`): all-zero dash array `[0 0] 0 d` paints nothing.
         out.clear();
-        return (false, 1.0);
+        return (true, 0.0);
     }
     let on_sum: f64 = pat.iter().step_by(2).sum();
     if period < 0.25 {
@@ -483,13 +484,20 @@ pub fn dash_subpaths_into(
     let mut cur_pts: Vec<(f64, f64)> = Vec::with_capacity(16);
 
     for sp in subpaths {
-        if sp.pts.len() < 2 {
-            push_dash(&sp.pts, sp.closed, out, &mut used);
+        if sp.pts.is_empty() {
             continue;
         }
         let mut arc_phase = init_phase;
         let (mut idx, mut dash_rem, mut is_on) = locate_dash_state(pat, period, arc_phase);
+        if sp.pts.len() < 2 {
+            // Zero-length subpath (`m h`): emit only if initial dash phase is ON (`A3-ALTO-02`).
+            if is_on {
+                push_dash(&[sp.pts[0], sp.pts[0]], sp.closed, out, &mut used);
+            }
+            continue;
+        }
         let seg_count = if sp.closed { sp.pts.len() } else { sp.pts.len() - 1 };
+        let mut any_nonzero_seg = false;
         cur_pts.clear();
 
         for s in 0..seg_count {
@@ -501,6 +509,7 @@ pub fn dash_subpaths_into(
             if seg_len < 1e-12 || !seg_len.is_finite() {
                 continue;
             }
+            any_nonzero_seg = true;
 
             // Compute visible parameter interval [t_start, t_end] against clip_bbox
             let (t_start, t_end) = if let Some(bb) = clip_bbox {
@@ -613,21 +622,6 @@ pub fn dash_subpaths_into(
                     }
                 }
             }
-            // Emit trailing zero-length ON dash landing at the exact endpoint of an open subpath
-            if !sp.closed
-                && s + 1 == seg_count
-                && t_end >= 1.0 - 1e-12
-                && is_on
-                && dash_rem <= 1e-12
-                && used < MAX_DASHES
-            {
-                if !cur_pts.is_empty() {
-                    push_dash(&cur_pts, false, out, &mut used);
-                    cur_pts.clear();
-                }
-                push_dash(&[p1, p1], false, out, &mut used);
-            }
-
             // Advance exact phase to end of full unclipped segment in O(1)
             arc_phase = (arc_phase + seg_len.rem_euclid(period)).rem_euclid(period);
             if t_end < 1.0 - 1e-12 {
@@ -641,7 +635,12 @@ pub fn dash_subpaths_into(
                 is_on = st.2;
             }
         }
-        if !cur_pts.is_empty() {
+        if !any_nonzero_seg {
+            // Degenerate zero-length subpath (`x y m x y l`): preserve `[p0, p0]` when dash is ON (`A3-ALTO-02`).
+            if is_on {
+                push_dash(&[sp.pts[0], sp.pts[0]], sp.closed, out, &mut used);
+            }
+        } else if !cur_pts.is_empty() {
             push_dash(&cur_pts, false, out, &mut used);
             cur_pts.clear();
         }
@@ -884,7 +883,7 @@ pub fn stroke_subpaths_into_edges<F>(
     }
 }
 
-/// Expand flattened device-space polylines into filled stroke outline polygons.
+/// Expand flattened polylines into filled stroke outline polygons.
 /// Handles miter/round/bevel joins, butt/round/square caps, and zero-length round-cap disks!
 pub fn stroke_to_polygons(
     subpaths: &[Subpath],
@@ -893,7 +892,21 @@ pub fn stroke_to_polygons(
     line_join: u8,
     miter_limit: f64,
 ) -> Vec<Subpath> {
+    stroke_to_polygons_scaled(subpaths, line_width_px, line_cap, line_join, miter_limit, 1.0)
+}
+
+/// Same as `stroke_to_polygons` with `arc_scale` specifying the maximum device-space scale factor
+/// (used for non-uniform/anisotropic CTMs so round caps/joins/disks stay smooth after scaling, `A3-ALTO-01`).
+pub fn stroke_to_polygons_scaled(
+    subpaths: &[Subpath],
+    line_width_px: f64,
+    line_cap: u8,
+    line_join: u8,
+    miter_limit: f64,
+    arc_scale: f64,
+) -> Vec<Subpath> {
     let hw = (line_width_px * 0.5).max(1e-6);
+    let eff_hw = (hw * arc_scale.max(1.0)).max(hw);
     let mut polys: Vec<Subpath> = Vec::new();
 
     for sp in subpaths {
@@ -924,7 +937,7 @@ pub fn stroke_to_polygons(
         // paints a filled circle of diameter line_width; with butt (`0 J`) or square (`2 J`) cap paints nothing.
         if pts.len() <= 1 {
             if (sp.pts.len() >= 2 || sp.closed) && line_cap == 1 {
-                polys.push(make_disk_poly(pts[0], hw));
+                polys.push(make_disk_poly_scaled(pts[0], hw, eff_hw));
             }
             continue;
         }
@@ -977,7 +990,7 @@ pub fn stroke_to_polygons(
                 let dot = t0.0 * t1.0 + t0.1 * t1.1;
                 if dot < -0.5 && line_join == 1 {
                     let steps =
-                        ((hw * 0.8).ceil() as usize).clamp(if hw < 0.5 { 3 } else { 6 }, 24);
+                        ((eff_hw * 0.8).ceil() as usize).clamp(if eff_hw < 0.5 { 3 } else { 6 }, 48);
                     let a0 = (-n0.1).atan2(-n0.0);
                     let mut jp = Vec::with_capacity(steps + 2);
                     jp.push(p);
@@ -999,7 +1012,7 @@ pub fn stroke_to_polygons(
             };
             let mut jp = Vec::with_capacity(8);
             jp.push(p);
-            add_join(&mut jp, p, u0, u1, hw, line_join, miter_limit, true);
+            add_join_scaled(&mut jp, p, u0, u1, hw, eff_hw, line_join, miter_limit, true);
             polys.push(Subpath {
                 pts: jp,
                 closed: true,
@@ -1007,7 +1020,7 @@ pub fn stroke_to_polygons(
         }
         if !sp.closed && line_cap != 0 {
             let mut c1 = Vec::with_capacity(16);
-            build_ccw_cap(&mut c1, pts[n - 1], normals[n - 2], tangents[n - 2], hw, line_cap);
+            build_ccw_cap_scaled(&mut c1, pts[n - 1], normals[n - 2], tangents[n - 2], hw, eff_hw, line_cap);
             if c1.len() >= 3 {
                 polys.push(Subpath {
                     pts: c1,
@@ -1015,12 +1028,13 @@ pub fn stroke_to_polygons(
                 });
             }
             let mut c0 = Vec::with_capacity(16);
-            build_ccw_cap(
+            build_ccw_cap_scaled(
                 &mut c0,
                 pts[0],
                 (-normals[0].0, -normals[0].1),
                 (-tangents[0].0, -tangents[0].1),
                 hw,
+                eff_hw,
                 line_cap,
             );
             if c0.len() >= 3 {
@@ -1045,16 +1059,28 @@ fn build_ccw_cap(
     hw: f64,
     cap: u8,
 ) {
+    build_ccw_cap_scaled(out, p, n, t, hw, hw, cap);
+}
+
+fn build_ccw_cap_scaled(
+    out: &mut Vec<(f64, f64)>,
+    p: (f64, f64),
+    n: (f64, f64),
+    t: (f64, f64),
+    hw: f64,
+    eff_hw: f64,
+    cap: u8,
+) {
     match cap {
         1 => {
             // Round cap: CCW semicircle from -n through +t to +n
-            if hw < 0.15 {
+            if eff_hw < 0.15 {
                 out.push((p.0 - n.0 * hw, p.1 - n.1 * hw));
                 out.push((p.0 + t.0 * hw, p.1 + t.1 * hw));
                 out.push((p.0 + n.0 * hw, p.1 + n.1 * hw));
                 return;
             }
-            let steps = ((hw * 0.8).ceil() as usize).clamp(if hw < 0.5 { 3 } else { 6 }, 24);
+            let steps = ((eff_hw * 0.8).ceil() as usize).clamp(if eff_hw < 0.5 { 3 } else { 6 }, 48);
             let a0 = (-n.1).atan2(-n.0);
             for i in 0..=steps {
                 let a = a0 + std::f64::consts::PI * (i as f64 / steps as f64);
@@ -1082,6 +1108,20 @@ fn add_join(
     miter_limit: f64,
     ccw: bool,
 ) {
+    add_join_scaled(out, p, n0, n1, hw, hw, join, miter_limit, ccw);
+}
+
+fn add_join_scaled(
+    out: &mut Vec<(f64, f64)>,
+    p: (f64, f64),
+    n0: (f64, f64),
+    n1: (f64, f64),
+    hw: f64,
+    eff_hw: f64,
+    join: u8,
+    miter_limit: f64,
+    ccw: bool,
+) {
     let p0 = (p.0 + n0.0 * hw, p.1 + n0.1 * hw);
     let p1 = (p.0 + n1.0 * hw, p.1 + n1.1 * hw);
     out.push(p0);
@@ -1103,7 +1143,7 @@ fn add_join(
         }
         1 => {
             // Round join (bevel for sub-pixel hairlines < 0.25px: chord error < 0.02 px, 0 trig calls!)
-            if hw < 0.25 {
+            if eff_hw < 0.25 {
                 out.push(p1);
                 return;
             }
@@ -1117,7 +1157,7 @@ fn add_join(
             } else if da > 0.0 {
                 da -= std::f64::consts::TAU;
             }
-            let steps = ((da.abs() * hw * 0.5).ceil() as usize).clamp(2, 16);
+            let steps = ((da.abs() * eff_hw * 0.5).ceil() as usize).clamp(2, 32);
             for i in 1..steps {
                 let a = a0 + da * (i as f64 / steps as f64);
                 out.push((p.0 + a.cos() * hw, p.1 + a.sin() * hw));
@@ -1132,7 +1172,11 @@ fn add_join(
 }
 
 pub fn make_disk_poly(center: (f64, f64), r: f64) -> Subpath {
-    let steps = ((r * 3.0).ceil() as usize).clamp(8, 32);
+    make_disk_poly_scaled(center, r, r)
+}
+
+pub fn make_disk_poly_scaled(center: (f64, f64), r: f64, eff_r: f64) -> Subpath {
+    let steps = ((eff_r * 3.0).ceil() as usize).clamp(12, 96);
     let mut pts = Vec::with_capacity(steps);
     for i in 0..steps {
         let a = std::f64::consts::TAU * (i as f64 / steps as f64);

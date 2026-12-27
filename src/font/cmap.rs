@@ -80,6 +80,47 @@ impl CMap {
         }
     }
 
+    /// Predefined UTF-16BE CJK CMap (`UniJIS-UTF16-H/V`, `UniGB-UTF16-H/V`, `UniCNS-UTF16-H/V`, `UniKS-UTF16-H/V`):
+    /// handles both 2-byte BMP codes and 4-byte UTF-16BE surrogate pairs (`A2-ALTO-08` & `A2-MEDIO-12`).
+    pub fn utf16_cjk(vertical: bool) -> Self {
+        Self {
+            wmode: if vertical { 1 } else { 0 },
+            is_identity: true,
+            codespaces: vec![
+                CodeSpaceRange { len: 2, lo: 0x0000, hi: 0xD7FF },
+                CodeSpaceRange { len: 2, lo: 0xE000, hi: 0xFFFF },
+                CodeSpaceRange { len: 4, lo: 0xD800DC00, hi: 0xDBFFDFFF },
+            ],
+            cid_chars: HashMap::new(),
+            cid_ranges: Vec::new(),
+            use_cmap: None,
+        }
+    }
+
+    /// Predefined 1-byte ASCII + 2-byte EUC/GBK/Big5/UHC CJK CMap (`A2-ALTO-08`):
+    /// cleanly separates 1-byte ASCII (`0x00..=0x7F` -> CID `1..=95` for `0x20..=0x7E`) from 2-byte CJK codes
+    /// so 1-byte ASCII strings are never mis-paired as 2-byte Identity-H codes!
+    pub fn cjk_multibyte(vertical: bool, ascii_cid_base: u32, hi_lo: u32, hi_hi: u32) -> Self {
+        Self {
+            wmode: if vertical { 1 } else { 0 },
+            is_identity: false,
+            codespaces: vec![
+                CodeSpaceRange { len: 1, lo: 0x00, hi: 0x80 },
+                CodeSpaceRange { len: 2, lo: hi_lo, hi: hi_hi },
+            ],
+            cid_chars: HashMap::new(),
+            cid_ranges: vec![
+                CidRange {
+                    len: 1,
+                    lo: 0x20,
+                    hi: 0x7E,
+                    start_cid: ascii_cid_base,
+                },
+            ],
+            use_cmap: None,
+        }
+    }
+
     /// Predefined Adobe-Japan1 Shift-JIS CMap (`90ms-RKSJ-H` / `90ms-RKSJ-V` / `90msp-RKSJ-*`).
     /// Maps 1-byte ASCII (`0x20..=0x7E` -> CID `1..=95`), 1-byte halfwidth Katakana
     /// (`0xA1..=0xDF` -> CID `326..=388`), and 2-byte Shift-JIS Kana/Fullwidth/Symbols to

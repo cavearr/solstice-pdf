@@ -4,7 +4,19 @@
 use std::sync::Arc;
 
 use crate::color::ColorSpace;
+use crate::pdf::object::PdfObj;
 use crate::render::blend::{BlendMode, SoftMask};
+
+/// Pattern bound at `sc`/`scn`/`SC`/`SCN` time (`A3-ALTO-16`, ISO 32000-1 §8.7.3.1):
+/// preserves the resolved pattern dictionary/stream, object number, and pattern-space anchor CTM
+/// across nested Form XObjects with distinct `/Resources` or `/Matrix`!
+#[derive(Clone)]
+pub struct BoundPattern {
+    pub name: Vec<u8>,
+    pub obj_num: u32,
+    pub obj: Option<Arc<PdfObj>>,
+    pub anchor_base_ctm: Matrix,
+}
 
 pub const MAX_GSTATE_DEPTH: usize = 512;
 
@@ -371,8 +383,8 @@ pub struct GraphicsState {
     pub stroke_cs: ColorSpace,
     pub fill_color: Vec<f64>,
     pub stroke_color: Vec<f64>,
-    pub fill_pattern: Option<Vec<u8>>,
-    pub stroke_pattern: Option<Vec<u8>>,
+    pub fill_pattern: Option<BoundPattern>,
+    pub stroke_pattern: Option<BoundPattern>,
     pub fill_alpha: f32,
     pub stroke_alpha: f32,
     pub line_width: f64,

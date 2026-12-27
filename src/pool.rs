@@ -21,6 +21,7 @@ struct PoolInner {
     cv_work: Condvar,
     cv_done: Condvar,
     n_threads: usize,
+    spawned_workers: AtomicUsize,
     busy: AtomicBool,
     panic_payload: Mutex<Option<Box<dyn std::any::Any + Send>>>,
 }
@@ -90,6 +91,7 @@ fn get_pool() -> &'static PoolInner {
             cv_work: Condvar::new(),
             cv_done: Condvar::new(),
             n_threads,
+            spawned_workers: AtomicUsize::new(0),
             busy: AtomicBool::new(false),
             panic_payload: Mutex::new(None),
         };
@@ -102,12 +104,18 @@ static WORKERS_STARTED: OnceLock<()> = OnceLock::new();
 fn ensure_workers() -> &'static PoolInner {
     let pool = get_pool();
     WORKERS_STARTED.get_or_init(|| {
+        let mut spawned = 0usize;
         for _ in 1..pool.n_threads {
             let p: &'static PoolInner = pool;
-            let _ = std::thread::Builder::new()
+            if std::thread::Builder::new()
                 .name("solstice-w".into())
-                .spawn(move || worker_loop(p));
+                .spawn(move || worker_loop(p))
+                .is_ok()
+            {
+                spawned += 1;
+            }
         }
+        pool.spawned_workers.store(spawned, Ordering::Release);
     });
     pool
 }
@@ -173,7 +181,8 @@ where
         return;
     }
     let pool = ensure_workers();
-    if pool.n_threads <= 1
+    let n_workers = pool.spawned_workers.load(Ordering::Acquire);
+    if n_workers == 0
         || pool
             .busy
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -190,7 +199,6 @@ where
         f(idx);
     }
 
-    let n_workers = pool.n_threads - 1;
     let job = Job {
         func: trampoline::<F>,
         ctx: (&f as *const F) as *const (),

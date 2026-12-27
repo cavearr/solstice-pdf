@@ -1,6 +1,8 @@
 // Copyright (c) 2026 Carlos Venegas Arrabé <carlos@magnitude.es> (https://x.com/cavearr)
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::collections::HashMap;
+
 use crate::error::{PdfError, Result};
 use crate::pdf::object::PdfObj;
 
@@ -27,6 +29,8 @@ pub struct SecurityHandler {
     pub stream_method: CryptMethod,
     pub string_method: CryptMethod,
     pub encrypt_obj_num: Option<u32>,
+    /// Named crypt filters from `/Encrypt /CF` (for explicit per-stream `/Filter /Crypt`, `A2-MEDIO-22`).
+    pub cf_methods: HashMap<Vec<u8>, CryptMethod>,
 }
 
 impl SecurityHandler {
@@ -84,43 +88,43 @@ impl SecurityHandler {
                 let intermediate_key = hash_v5(&u_entry[40..48], b"");
                 aes256_cbc_decrypt_no_pad(&intermediate_key, &[0u8; 16], &ue_entry[..32])
             };
-            let resolve_cf_v5 = |cf_name: &[u8]| -> CryptMethod {
-                if cf_name == b"Identity" {
-                    return CryptMethod::None;
+            let mut cf_methods = HashMap::new();
+            cf_methods.insert(b"Identity".to_vec(), CryptMethod::None);
+            if let Some(cf_entries) = enc.dict_get(b"CF").and_then(|o| o.as_dict()) {
+                for (name, entry) in cf_entries {
+                    let m = match entry.dict_get(b"CFM").and_then(|o| o.as_name()) {
+                        Some(b"AESV3") => CryptMethod::Aes256,
+                        Some(b"AESV2") => CryptMethod::Aes128,
+                        Some(b"V2") => CryptMethod::Rc4,
+                        Some(b"None") => CryptMethod::None,
+                        _ => CryptMethod::Aes256,
+                    };
+                    cf_methods.insert(name.clone(), m);
                 }
-                let cfm = enc
-                    .dict_get(b"CF")
-                    .and_then(|cf| cf.dict_get(cf_name))
-                    .and_then(|entry| entry.dict_get(b"CFM"))
-                    .and_then(|o| o.as_name());
-                match cfm {
-                    Some(b"AESV3") => CryptMethod::Aes256,
-                    Some(b"AESV2") => CryptMethod::Aes128,
-                    Some(b"V2") => CryptMethod::Rc4,
-                    Some(b"None") => CryptMethod::None,
-                    _ => CryptMethod::Aes256,
-                }
-            };
+            }
+            // ISO 32000-2 Table 20 (`A2-MEDIO-22`): default `/StmF` and `/StrF` is `/Identity`!
             let stmf = enc
                 .dict_get(b"StmF")
                 .and_then(|o| o.as_name())
-                .unwrap_or(b"StdCF");
+                .unwrap_or(b"Identity");
             let strf = enc
                 .dict_get(b"StrF")
                 .and_then(|o| o.as_name())
-                .unwrap_or(b"StdCF");
+                .unwrap_or(b"Identity");
             return Ok(Self {
                 file_key,
-                stream_method: resolve_cf_v5(stmf),
-                string_method: resolve_cf_v5(strf),
+                stream_method: cf_methods.get(stmf).copied().unwrap_or(CryptMethod::None),
+                string_method: cf_methods.get(strf).copied().unwrap_or(CryptMethod::None),
                 encrypt_obj_num,
+                cf_methods,
             });
         }
 
+        // ISO 32000-1 Table 20 (`A2-MEDIO-23`): default `/Length` for `/V 1` and `/V 2` is 40 bits!
         let key_bits = enc
             .dict_get(b"Length")
             .and_then(|o| o.as_i64())
-            .unwrap_or(if v == 1 { 40 } else { 128 });
+            .unwrap_or(if v <= 2 { 40 } else { 128 });
         let key_len = ((key_bits / 8).clamp(5, 16)) as usize;
 
         let o_entry = enc
@@ -156,24 +160,23 @@ impl SecurityHandler {
         }
         let file_key = digest[..key_len].to_vec();
 
-        // Determine methods for streams and strings
-        let (stream_method, string_method) = if v == 4 {
-            let resolve_cf = |cf_name: &[u8]| -> CryptMethod {
-                if cf_name == b"Identity" {
-                    return CryptMethod::None;
-                }
-                let cfm = enc
-                    .dict_get(b"CF")
-                    .and_then(|cf| cf.dict_get(cf_name))
-                    .and_then(|entry| entry.dict_get(b"CFM"))
-                    .and_then(|o| o.as_name());
-                match cfm {
+        let mut cf_methods = HashMap::new();
+        cf_methods.insert(b"Identity".to_vec(), CryptMethod::None);
+        if let Some(cf_entries) = enc.dict_get(b"CF").and_then(|o| o.as_dict()) {
+            for (name, entry) in cf_entries {
+                let m = match entry.dict_get(b"CFM").and_then(|o| o.as_name()) {
+                    Some(b"AESV3") => CryptMethod::Aes256,
                     Some(b"AESV2") => CryptMethod::Aes128,
                     Some(b"V2") => CryptMethod::Rc4,
                     Some(b"None") => CryptMethod::None,
                     _ => CryptMethod::Rc4,
-                }
-            };
+                };
+                cf_methods.insert(name.clone(), m);
+            }
+        }
+
+        // Determine methods for streams and strings
+        let (stream_method, string_method) = if v == 4 {
             let stmf = enc
                 .dict_get(b"StmF")
                 .and_then(|o| o.as_name())
@@ -182,7 +185,10 @@ impl SecurityHandler {
                 .dict_get(b"StrF")
                 .and_then(|o| o.as_name())
                 .unwrap_or(b"Identity");
-            (resolve_cf(stmf), resolve_cf(strf))
+            (
+                cf_methods.get(stmf).copied().unwrap_or(CryptMethod::None),
+                cf_methods.get(strf).copied().unwrap_or(CryptMethod::None),
+            )
         } else if v == 1 || v == 2 {
             (CryptMethod::Rc4, CryptMethod::Rc4)
         } else {
@@ -194,6 +200,7 @@ impl SecurityHandler {
             stream_method,
             string_method,
             encrypt_obj_num,
+            cf_methods,
         })
     }
 

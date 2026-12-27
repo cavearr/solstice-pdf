@@ -35,6 +35,14 @@ pub struct IccRgbLut {
     pub lut: Vec<[u8; 3]>,
 }
 
+/// Special Separation colorant kinds per ISO 32000-1 §8.6.6.4 (`A3-ALTO-09`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeparationKind {
+    Spot,
+    All,
+    None,
+}
+
 /// ISO 32000 §8.6 Color Spaces.
 #[derive(Debug, Clone)]
 pub enum ColorSpace {
@@ -64,11 +72,13 @@ pub enum ColorSpace {
         lookup: Arc<[u8]>,
     },
     Separation {
+        kind: SeparationKind,
         alternate: Arc<ColorSpace>,
         tint: Arc<PdfFunction>,
     },
     DeviceN {
         n: usize,
+        all_none: bool,
         alternate: Arc<ColorSpace>,
         tint: Arc<PdfFunction>,
     },
@@ -76,6 +86,19 @@ pub enum ColorSpace {
 }
 
 impl ColorSpace {
+    /// Returns true if this color space produces no visible marks per ISO 32000-1 §8.6.6.4–5
+    /// (`/Separation /None` or `/DeviceN` whose colorants are all `/None`).
+    #[inline]
+    pub fn is_none_colorant(&self) -> bool {
+        match self {
+            ColorSpace::Separation {
+                kind: SeparationKind::None,
+                ..
+            } => true,
+            ColorSpace::DeviceN { all_none: true, .. } => true,
+            _ => false,
+        }
+    }
     pub fn num_components(&self) -> usize {
         match self {
             ColorSpace::DeviceGray
@@ -288,7 +311,7 @@ impl ColorSpace {
                         let lookup_obj = doc.resolve(&arr[3])?;
                         let lookup = match lookup_obj {
                             PdfObj::Str(s) => s,
-                            PdfObj::Stream(st) => doc.decode_stream(&st, 256 * 16)?,
+                            PdfObj::Stream(st) => doc.decode_stream(&st, 256 * 32 + 4096)?,
                             _ => Vec::new(),
                         };
                         Ok(ColorSpace::Indexed {
@@ -301,9 +324,16 @@ impl ColorSpace {
                         if arr.len() < 4 {
                             return Err(PdfError::Syntax("Separation CS needs 4 elements".into()));
                         }
+                        let colorant = doc.resolve(&arr[1]).ok();
+                        let kind = match colorant.as_ref().and_then(|o| o.as_name()) {
+                            Some(b"None") => SeparationKind::None,
+                            Some(b"All") => SeparationKind::All,
+                            _ => SeparationKind::Spot,
+                        };
                         let alternate = Self::from_obj_depth(doc, &arr[2], resources, depth + 1, visiting)?;
                         let tint = PdfFunction::from_obj(doc, &arr[3])?;
                         Ok(ColorSpace::Separation {
+                            kind,
                             alternate: Arc::new(alternate),
                             tint: Arc::new(tint),
                         })
@@ -313,11 +343,24 @@ impl ColorSpace {
                             return Err(PdfError::Syntax("DeviceN CS needs 4 elements".into()));
                         }
                         let names = doc.resolve(&arr[1])?;
-                        let n = names.as_array().map(|a| a.len()).unwrap_or(1).max(1);
+                        let (n, all_none) = if let Some(a) = names.as_array() {
+                            let cnt = a.len().max(1);
+                            let all_n = !a.is_empty()
+                                && a.iter().all(|item| {
+                                    doc.resolve(item)
+                                        .ok()
+                                        .and_then(|o| o.as_name().map(|s| s == b"None"))
+                                        .unwrap_or(false)
+                                });
+                            (cnt, all_n)
+                        } else {
+                            (1, false)
+                        };
                         let alternate = Self::from_obj_depth(doc, &arr[2], resources, depth + 1, visiting)?;
                         let tint = PdfFunction::from_obj(doc, &arr[3])?;
                         Ok(ColorSpace::DeviceN {
                             n,
+                            all_none,
                             alternate: Arc::new(alternate),
                             tint: Arc::new(tint),
                         })
@@ -361,20 +404,8 @@ impl ColorSpace {
                 let x = matrix[0] * a + matrix[3] * b + matrix[6] * cc;
                 let y = matrix[1] * a + matrix[4] * b + matrix[7] * cc;
                 let z = matrix[2] * a + matrix[5] * b + matrix[8] * cc;
-                // Chromatic adaptation from `/WhitePoint` (`wp`) to D65 when `wp` differs (ISO 32000-1 §8.6.5.3)
-                let (x65, y65, z65) = if wp[0] > 1e-6
-                    && wp[1] > 1e-6
-                    && wp[2] > 1e-6
-                    && ((wp[0] - 0.95047).abs() > 0.01 || (wp[2] - 1.08883).abs() > 0.01)
-                {
-                    (
-                        x * (0.95047 / wp[0]),
-                        y * (1.00000 / wp[1]),
-                        z * (1.08883 / wp[2]),
-                    )
-                } else {
-                    (x, y, z)
-                };
+                // Exact Bradford chromatic adaptation from `/WhitePoint` (`wp`) to D65 (`A3-ALTO-06`)
+                let [x65, y65, z65] = adapt_xyz_bradford_to_d65(x, y, z, *wp);
                 xyz_to_srgb(x65, y65, z65)
             }
             ColorSpace::IccGray(prof) => {
@@ -432,14 +463,11 @@ impl ColorSpace {
                         (108.0 / 841.0) * (x - 4.0 / 29.0)
                     }
                 };
-                // Normalize relative to D65 whitepoint so neutral a*=b*=0 stays exact neutral gray
                 let x = wp[0] * g(l);
                 let y = wp[1] * g(m);
                 let z = wp[2] * g(n);
-                // Simple Bradford/von Kries whitepoint scaling to D65 (0.95047, 1.0, 1.08883)
-                let x65 = if wp[0] > 0.0 { x * (0.95047 / wp[0]) } else { x };
-                let y65 = if wp[1] > 0.0 { y * (1.00000 / wp[1]) } else { y };
-                let z65 = if wp[2] > 0.0 { z * (1.08883 / wp[2]) } else { z };
+                // Exact Bradford chromatic adaptation from `/WhitePoint` (`wp`) to D65 (`A3-ALTO-06`)
+                let [x65, y65, z65] = adapt_xyz_bradford_to_d65(x, y, z, *wp);
                 xyz_to_srgb(x65, y65, z65)
             }
             ColorSpace::Indexed {
@@ -468,13 +496,25 @@ impl ColorSpace {
                 }
                 base.to_rgb(&tmp[..nc.min(32)])
             }
-            ColorSpace::Separation { alternate, tint } => {
+            ColorSpace::Separation {
+                kind,
+                alternate,
+                tint,
+            } => {
                 let x = c.first().copied().unwrap_or(1.0).clamp(0.0, 1.0);
+                if *kind == SeparationKind::All {
+                    return cmyk_swop_to_srgb(x, x, x, x);
+                }
                 let mut out = [0.0f64; 32];
                 let n = tint.eval(&[x], &mut out);
                 alternate.to_rgb(&out[..n])
             }
-            ColorSpace::DeviceN { n, alternate, tint } => {
+            ColorSpace::DeviceN {
+                n,
+                alternate,
+                tint,
+                ..
+            } => {
                 let mut inp = [0.0f64; 32];
                 let cnt = (*n).min(32);
                 for i in 0..cnt {
@@ -795,6 +835,49 @@ fn linear_to_srgb(v: f64) -> f64 {
     }
 }
 
+/// Exact Bradford chromatic adaptation from source whitepoint `wp` to CIE D65 (`A3-ALTO-06`, ISO 32000-1 §8.6.5).
+#[inline]
+fn adapt_xyz_bradford_to_d65(x: f64, y: f64, z: f64, wp: [f64; 3]) -> [f64; 3] {
+    const D65: [f64; 3] = [0.95047, 1.00000, 1.08883];
+    if wp[0] <= 1e-6
+        || wp[1] <= 1e-6
+        || wp[2] <= 1e-6
+        || ((wp[0] - D65[0]).abs() < 1e-4
+            && (wp[1] - D65[1]).abs() < 1e-4
+            && (wp[2] - D65[2]).abs() < 1e-4)
+    {
+        return [x, y, z];
+    }
+    // Standard Bradford cone response matrix M_BFD and its exact inverse
+    const M_BFD: [f64; 9] = [
+         0.8951000,  0.2664000, -0.1614000,
+        -0.7502000,  1.7135000,  0.0367000,
+         0.0389000, -0.0685000,  1.0296000,
+    ];
+    const M_BFD_INV: [f64; 9] = [
+         0.9869929, -0.1470543,  0.1599627,
+         0.4323053,  0.5183603,  0.0492912,
+        -0.0085287,  0.0400428,  0.9684867,
+    ];
+    let src_l = M_BFD[0] * wp[0] + M_BFD[1] * wp[1] + M_BFD[2] * wp[2];
+    let src_m = M_BFD[3] * wp[0] + M_BFD[4] * wp[1] + M_BFD[5] * wp[2];
+    let src_s = M_BFD[6] * wp[0] + M_BFD[7] * wp[1] + M_BFD[8] * wp[2];
+    let dst_l = M_BFD[0] * D65[0] + M_BFD[1] * D65[1] + M_BFD[2] * D65[2];
+    let dst_m = M_BFD[3] * D65[0] + M_BFD[4] * D65[1] + M_BFD[5] * D65[2];
+    let dst_s = M_BFD[6] * D65[0] + M_BFD[7] * D65[1] + M_BFD[8] * D65[2];
+    if src_l.abs() < 1e-9 || src_m.abs() < 1e-9 || src_s.abs() < 1e-9 {
+        return [x, y, z];
+    }
+    let l = (M_BFD[0] * x + M_BFD[1] * y + M_BFD[2] * z) * (dst_l / src_l);
+    let m = (M_BFD[3] * x + M_BFD[4] * y + M_BFD[5] * z) * (dst_m / src_m);
+    let s = (M_BFD[6] * x + M_BFD[7] * y + M_BFD[8] * z) * (dst_s / src_s);
+    [
+        M_BFD_INV[0] * l + M_BFD_INV[1] * m + M_BFD_INV[2] * s,
+        M_BFD_INV[3] * l + M_BFD_INV[4] * m + M_BFD_INV[5] * s,
+        M_BFD_INV[6] * l + M_BFD_INV[7] * m + M_BFD_INV[8] * s,
+    ]
+}
+
 #[inline]
 fn xyz_to_srgb(x: f64, y: f64, z: f64) -> [f32; 3] {
     let rl = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z;
@@ -1076,7 +1159,8 @@ fn parse_icc_profile(data: &[u8], expected_n: usize) -> Option<ColorSpace> {
         }
     }
 
-    if expected_n == 3 && cs_sig == b"RGB " && a2b0_span.is_none() {
+    // Fall back to Matrix+TRC if A2B0 is absent or could not be parsed (`A3-MEDIO-07`).
+    if expected_n == 3 && cs_sig == b"RGB " {
         let rx = r_xyz?;
         let gx = g_xyz?;
         let bx = b_xyz?;
@@ -1534,41 +1618,50 @@ fn parse_icc_a2b0_baked(
         } else {
             None
         };
-        if clut_off == 0 || clut_off + 20 > tag.len() {
-            return None;
-        }
-        let mut dims = Vec::with_capacity(in_ch);
-        let mut total_nodes = 1usize;
-        for d in 0..in_ch {
-            let g = tag[clut_off + d] as usize;
-            if g < 2 || g > 65 {
+        let (dims, clut) = if clut_off == 0 {
+            // ICC v4 `mAB ` without CLUT (`A3-MEDIO-07`): only valid when in_ch == 3 (A -> M -> Mat -> B)
+            if in_ch != 3 {
                 return None;
             }
-            total_nodes = total_nodes.checked_mul(g)?;
-            if total_nodes > 500_000 {
+            (Vec::new(), Vec::new())
+        } else {
+            if clut_off + 20 > tag.len() {
                 return None;
             }
-            dims.push(g);
-        }
-        let prec = tag[clut_off + 16] as usize;
-        if prec != 1 && prec != 2 {
-            return None;
-        }
-        let clut_vals = total_nodes.checked_mul(3)?;
-        let data_off = clut_off + 20;
-        let data_bytes = clut_vals.checked_mul(prec)?;
-        if data_off.checked_add(data_bytes)? > tag.len() {
-            return None;
-        }
-        let mut clut = Vec::with_capacity(clut_vals);
-        for j in 0..clut_vals {
-            let v = if prec == 2 {
-                read_be_u16(tag, data_off + j * 2)? as f64 / 65535.0
-            } else {
-                tag[data_off + j] as f64 / 255.0
-            };
-            clut.push(v);
-        }
+            let mut dims = Vec::with_capacity(in_ch);
+            let mut total_nodes = 1usize;
+            for d in 0..in_ch {
+                let g = tag[clut_off + d] as usize;
+                if g < 2 || g > 65 {
+                    return None;
+                }
+                total_nodes = total_nodes.checked_mul(g)?;
+                if total_nodes > 500_000 {
+                    return None;
+                }
+                dims.push(g);
+            }
+            let prec = tag[clut_off + 16] as usize;
+            if prec != 1 && prec != 2 {
+                return None;
+            }
+            let clut_vals = total_nodes.checked_mul(3)?;
+            let data_off = clut_off + 20;
+            let data_bytes = clut_vals.checked_mul(prec)?;
+            if data_off.checked_add(data_bytes)? > tag.len() {
+                return None;
+            }
+            let mut clut = Vec::with_capacity(clut_vals);
+            for j in 0..clut_vals {
+                let v = if prec == 2 {
+                    read_be_u16(tag, data_off + j * 2)? as f64 / 65535.0
+                } else {
+                    tag[data_off + j] as f64 / 255.0
+                };
+                clut.push(v);
+            }
+            (dims, clut)
+        };
 
         Box::new(move |inp: &[f64]| {
             let mut x = [0.0f64; 4];
@@ -1579,7 +1672,11 @@ fn parse_icc_a2b0_baked(
                     inp[i].clamp(0.0, 1.0)
                 };
             }
-            let mut p = eval_clut_nd(&clut, &dims, &x[..in_ch]);
+            let mut p = if clut.is_empty() {
+                [x[0], x[1], x[2]]
+            } else {
+                eval_clut_nd(&clut, &dims, &x[..in_ch])
+            };
             if !m_curves.is_empty() {
                 for c in 0..3 {
                     p[c] = eval_trc_lut(&m_curves[c], p[c]);

@@ -777,6 +777,56 @@ fn read_dynamic_tables(br: &mut BitReader<'_>) -> Result<(HuffTable, HuffTable)>
     Ok((lit_table, dist_table))
 }
 
+/// Decompress only the first `exact_bytes` of a zlib-wrapped (or raw deflate) stream
+/// serially with zero speculative RAM, stopping cleanly once `exact_bytes` are produced (`A2-CRIT-04`).
+pub fn inflate_zlib_prefix(input: &[u8], exact_bytes: usize) -> Result<Vec<u8>> {
+    if exact_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    let mut start = 0;
+    while start < input.len() && matches!(input[start], b' ' | b'\t' | b'\r' | b'\n') {
+        start += 1;
+    }
+    let s = &input[start..];
+    let payload = if s.len() >= 2 {
+        let cmf = s[0];
+        let flg = s[1];
+        let cm = cmf & 0x0f;
+        let cinfo = cmf >> 4;
+        let check = ((cmf as u16) << 8) | (flg as u16);
+        if cm == 8 && cinfo <= 7 && check % 31 == 0 {
+            let hdr = if (flg & 0x20) != 0 { 6 } else { 2 };
+            if hdr <= s.len() { &s[hdr..] } else { s }
+        } else {
+            s
+        }
+    } else {
+        s
+    };
+
+    let mut out = Vec::with_capacity(exact_bytes.min(16 * 1024 * 1024));
+    let res = inflate_raw_streaming_serial(payload, exact_bytes as u64 + 65536, |chunk| {
+        let need = exact_bytes.saturating_sub(out.len());
+        let take = need.min(chunk.len());
+        out.extend_from_slice(&chunk[..take]);
+        if out.len() >= exact_bytes {
+            return Err(PdfError::Limit("__PREFIX_DONE__".into()));
+        }
+        Ok(())
+    });
+    match res {
+        Ok(()) => Ok(out),
+        Err(PdfError::Limit(ref m)) if m == "__PREFIX_DONE__" => Ok(out),
+        Err(e) => {
+            if out.len() >= exact_bytes {
+                Ok(out)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
 /// Decompress zlib-wrapped (or raw deflate fallback) stream with strict output cap.
 pub fn inflate_zlib(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
     // Strip leading whitespace sometimes present in PDF streams
@@ -2383,6 +2433,10 @@ fn decode_chunk_speculative_inplace_into(
     // Eliminates scanning 64 KB every 48 KB on chunks with long-distance repeated echoes!
     let mut check_step = 65536usize;
     let mut next_check = 65536usize;
+    // Cap speculative `u16` unconverged output at 32 MB (16M symbols) per chunk (`A2-CRIT-04`):
+    // if a run-length bomb never converges (e.g. `dist = 1` across 1 GB), bail out of parallel
+    // speculation so the caller cleanly finishes via exact 1×-RSS serial inflate!
+    let max_unconverged_syms = max_chunk_out.min(16 * 1024 * 1024).saturating_add(32768);
 
     loop {
         let bp = br.bit_pos();
@@ -2622,6 +2676,11 @@ fn decode_chunk_speculative_inplace_into(
                                     acc |= (tail_p.add(j) as *const u128).read_unaligned();
                                     j += 8;
                                 }
+                            }
+                            if (acc & 0x8000_8000_8000_8000_8000_8000_8000_8000u128) != 0
+                                && sym_len > max_unconverged_syms
+                            {
+                                return Err(PdfError::Limit("flate: speculative chunk unconverged".into()));
                             }
                             if (acc & 0x8000_8000_8000_8000_8000_8000_8000_8000u128) == 0 {
                                 let mut last_u = win_start;
@@ -3164,15 +3223,24 @@ fn inflate_raw_parallel_chunks(input: &[u8], max_out: usize, n_threads: usize) -
         return Ok(if v.is_empty() { Vec::new() } else { vec![v] });
     }
 
-    // Stage 2: Decode ALL `k` chunks in a single dynamic work-stealing `parallel_for`!
+    // Stage 2: Decode ALL `k` chunks in a single dynamic work-stealing `parallel_for`
+    // with a shared atomic byte budget so total peak RSS across all chunks stays bounded (`A2-CRIT-04`)!
+    let per_chunk_cap = (max_out / k.max(1)).saturating_mul(3).max(8 * 1024 * 1024).min(max_out);
+    let shared_syms = std::sync::atomic::AtomicUsize::new(0);
+    let budget_tripped = std::sync::atomic::AtomicBool::new(false);
     let slots: Vec<std::sync::Mutex<Option<Result<InplaceSpecChunk>>>> =
         (0..k).map(|_| std::sync::Mutex::new(None)).collect();
     let starts_ref = &active_starts;
+    let shared_ref = &shared_syms;
+    let tripped_ref = &budget_tripped;
     crate::pool::parallel_for(k, |ci| {
+        if tripped_ref.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let st = starts_ref[ci];
         let sp = if ci + 1 < k { starts_ref[ci + 1] } else { usize::MAX };
         let res = if ci == 0 {
-            decode_chunk_known_u8(input, st, sp, None, max_out).map(|(raw, end_bit, hit_stop, hit_bfinal)| {
+            decode_chunk_known_u8(input, st, sp, None, per_chunk_cap).map(|(raw, end_bit, hit_stop, hit_bfinal)| {
                 let out_symbols = raw.len();
                 InplaceSpecChunk {
                     raw,
@@ -3185,10 +3253,33 @@ fn inflate_raw_parallel_chunks(input: &[u8], max_out: usize, n_threads: usize) -
                 }
             })
         } else {
-            decode_chunk_speculative_inplace(input, st, sp, max_out)
+            decode_chunk_speculative_inplace(input, st, sp, per_chunk_cap)
         };
+        match &res {
+            Ok(sc) => {
+                // Count actual allocated bytes (u16 unconverged counts 2x!) against `max_out`
+                let alloc_est = if sc.already_u8 { sc.out_symbols } else { sc.out_symbols.saturating_mul(2) };
+                let prev = shared_ref.fetch_add(alloc_est, std::sync::atomic::Ordering::Relaxed);
+                if prev.saturating_add(alloc_est) > max_out.saturating_add(64 * 1024 * 1024) {
+                    tripped_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+            }
+            Err(PdfError::Limit(_)) => {
+                tripped_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            Err(_) => {
+                // Speculative false sync point: let Stage 3 do local serial catch-up without aborting all chunks!
+            }
+        }
         *slots[ci].lock().unwrap() = Some(res);
     });
+    if budget_tripped.load(std::sync::atomic::Ordering::Relaxed) {
+        drop(slots);
+        let v = inflate_raw_serial(input, max_out)?;
+        return Ok(if v.is_empty() { Vec::new() } else { vec![v] });
+    }
 
     // Stage 3: Stitch exact 32 KB windows sequentially (~0.1 ms!) and resolve IN-PLACE in parallel!
     let mut win = [0u8; 32768];

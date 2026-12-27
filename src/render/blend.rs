@@ -274,6 +274,9 @@ pub struct Surface {
 /// Fast Porter-Duff SrcOver pixel blend onto `[f32; 4]` (zero divisions when `premul == true`!).
 #[inline(always)]
 pub fn blend_f32_pixel(p: &mut [f32; 4], rgb: [f32; 3], a_s: f32, premul: bool) {
+    if a_s <= 0.0 || !a_s.is_finite() {
+        return;
+    }
     if a_s >= 0.99999 {
         *p = [rgb[0], rgb[1], rgb[2], 1.0];
     } else if premul {

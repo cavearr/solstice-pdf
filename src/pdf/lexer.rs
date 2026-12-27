@@ -415,7 +415,7 @@ impl<'a> Lexer<'a> {
             let val = self.parse_obj_depth(depth)?;
             entries.push((key, val));
         }
-        Ok(PdfObj::Dict(entries))
+        Ok(PdfObj::Dict(crate::pdf::object::PdfDict::new(entries)))
     }
 
     /// Parse an indirect object `N G obj <obj> [stream ... endstream] endobj`.
@@ -450,30 +450,44 @@ impl<'a> Lexer<'a> {
         if self.data[self.pos..].starts_with(b"endobj") {
             return Ok((obj_num, gen_num, PdfObj::Null));
         }
-        // Recover single corrupted first byte of `<<` dict opener (e.g. `E< /CF ...` in PDFBOX-4352-0)
-        if self.pos + 3 < self.data.len()
-            && self.data[self.pos] != b'<'
-            && self.data[self.pos + 1] == b'<'
-        {
-            let mut k = self.pos + 2;
-            while k < self.data.len() && is_whitespace(self.data[k]) {
-                k += 1;
-            }
-            if k < self.data.len() && self.data[k] == b'/' {
-                self.pos += 2;
-                let obj = self.parse_dict(1)?;
-                return Ok((obj_num, gen_num, obj));
-            }
-        }
 
-        let mut obj = self.parse_obj()?;
+        // Try normal object parse first (`A2-MEDIO-26`: never misclassify valid `(</...)` strings as broken `<<`).
+        let saved_obj_pos = self.pos;
+        let mut obj = match self.parse_obj() {
+            Ok(o) => o,
+            Err(orig_err) => {
+                // Recover single corrupted first byte of `<<` dict opener (e.g. `E< /CF ...` in PDFBOX-4352-0)
+                if saved_obj_pos + 3 < self.data.len()
+                    && self.data[saved_obj_pos] != b'<'
+                    && self.data[saved_obj_pos + 1] == b'<'
+                {
+                    let mut k = saved_obj_pos + 2;
+                    while k < self.data.len() && is_whitespace(self.data[k]) {
+                        k += 1;
+                    }
+                    if k < self.data.len() && self.data[k] == b'/' {
+                        self.pos = saved_obj_pos + 2;
+                        let o = self.parse_dict(1)?;
+                        return Ok((obj_num, gen_num, o));
+                    }
+                }
+                return Err(orig_err);
+            }
+        };
         self.skip_ws_and_comments();
 
         if let PdfObj::Dict(dict) = obj {
             let after_dict = self.pos;
             let kw = self.read_word();
             if kw == b"stream" {
-                // ISO 32000 §7.3.8.1: keyword "stream" followed by CRLF or LF (or tolerate CR)
+                // ISO 32000 §7.3.8.1: skip optional spaces/tabs before EOL (`A2-BAJO-11`), then CRLF/LF/CR
+                let mut sp = self.pos;
+                while sp < self.data.len() && (self.data[sp] == b' ' || self.data[sp] == b'\t') {
+                    sp += 1;
+                }
+                if sp < self.data.len() && (self.data[sp] == b'\r' || self.data[sp] == b'\n') {
+                    self.pos = sp;
+                }
                 if self.pos < self.data.len() && self.data[self.pos] == b'\r' {
                     self.pos += 1;
                     if self.pos < self.data.len() && self.data[self.pos] == b'\n' {
@@ -486,7 +500,7 @@ impl<'a> Lexer<'a> {
                 let max_avail = self.data.len().saturating_sub(data_offset);
 
                 // Resolve /Length safely (clamped to actual remaining bytes in file!)
-                let declared_len: Option<usize> = match crate::pdf::object::dict_get(&dict, b"Length") {
+                let declared_len: Option<usize> = match dict.get(b"Length") {
                     Some(PdfObj::Int(n)) if *n >= 0 => Some((*n as usize).min(max_avail)),
                     Some(PdfObj::Ref(rn, rg)) => {
                         if *rn == obj_num {
@@ -517,7 +531,7 @@ impl<'a> Lexer<'a> {
                 };
 
                 obj = PdfObj::Stream(PdfStream {
-                    dict,
+                    dict: dict.into_vec(),
                     data_offset,
                     data_len,
                     obj_num,

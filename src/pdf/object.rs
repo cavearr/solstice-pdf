@@ -5,6 +5,96 @@
 /// Streams store a byte range into the underlying `FileBacking` rather than copying raw bytes,
 /// allowing multi-gigabyte PDFs to be opened in O(1) time and memory.
 
+use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
+
+/// PDF dictionary with automatic O(1) hash index for wide dictionaries (`> 32` entries),
+/// preserving PDF "last duplicate key wins" semantics and zero extra allocation for small dicts.
+#[derive(Debug, Clone)]
+pub struct PdfDict {
+    pub entries: Vec<(Vec<u8>, PdfObj)>,
+    index: Option<Box<HashMap<Vec<u8>, usize>>>,
+}
+
+impl PdfDict {
+    pub fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: None,
+        }
+    }
+
+    pub fn new(entries: Vec<(Vec<u8>, PdfObj)>) -> Self {
+        let index = if entries.len() > 32 {
+            let mut map = HashMap::with_capacity(entries.len());
+            for (i, (k, _)) in entries.iter().enumerate() {
+                map.insert(k.clone(), i);
+            }
+            Some(Box::new(map))
+        } else {
+            None
+        };
+        Self { entries, index }
+    }
+
+    #[inline]
+    pub fn get(&self, key: &[u8]) -> Option<&PdfObj> {
+        if let Some(ref idx) = self.index {
+            return idx.get(key).map(|&i| &self.entries[i].1);
+        }
+        for (k, v) in self.entries.iter().rev() {
+            if k.as_slice() == key {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    pub fn push(&mut self, key: Vec<u8>, val: PdfObj) {
+        let pos = self.entries.len();
+        if let Some(ref mut idx) = self.index {
+            idx.insert(key.clone(), pos);
+        }
+        self.entries.push((key, val));
+        if self.index.is_none() && self.entries.len() > 32 {
+            let mut map = HashMap::with_capacity(self.entries.len());
+            for (i, (k, _)) in self.entries.iter().enumerate() {
+                map.insert(k.clone(), i);
+            }
+            self.index = Some(Box::new(map));
+        }
+    }
+
+    #[inline]
+    pub fn into_vec(self) -> Vec<(Vec<u8>, PdfObj)> {
+        self.entries
+    }
+}
+
+impl Deref for PdfDict {
+    type Target = [(Vec<u8>, PdfObj)];
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl DerefMut for PdfDict {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.entries
+    }
+}
+
+impl IntoIterator for PdfDict {
+    type Item = (Vec<u8>, PdfObj);
+    type IntoIter = std::vec::IntoIter<(Vec<u8>, PdfObj)>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PdfStream {
     pub dict: Vec<(Vec<u8>, PdfObj)>,
@@ -23,7 +113,7 @@ pub enum PdfObj {
     Name(Vec<u8>),
     Str(Vec<u8>),
     Array(Vec<PdfObj>),
-    Dict(Vec<(Vec<u8>, PdfObj)>),
+    Dict(PdfDict),
     Stream(PdfStream),
     Ref(u32, u16),
 }
@@ -89,7 +179,7 @@ impl PdfObj {
     #[inline]
     pub fn as_dict(&self) -> Option<&[(Vec<u8>, PdfObj)]> {
         match self {
-            PdfObj::Dict(d) => Some(d.as_slice()),
+            PdfObj::Dict(d) => Some(&d.entries),
             PdfObj::Stream(s) => Some(s.dict.as_slice()),
             _ => None,
         }
@@ -113,15 +203,11 @@ impl PdfObj {
 
     #[inline]
     pub fn dict_get(&self, key: &[u8]) -> Option<&PdfObj> {
-        let entries = self.as_dict()?;
-        // In PDF, if a dictionary repeats a key, last or first can occur; scan in reverse so
-        // later overrides win, or scan forward? ISO says duplicates are undefined; reverse is common.
-        for (k, v) in entries.iter().rev() {
-            if k.as_slice() == key {
-                return Some(v);
-            }
+        match self {
+            PdfObj::Dict(d) => d.get(key),
+            PdfObj::Stream(s) => dict_get(&s.dict, key),
+            _ => None,
         }
-        None
     }
 }
 

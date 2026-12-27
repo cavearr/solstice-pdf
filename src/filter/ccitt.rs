@@ -432,6 +432,7 @@ pub struct CcittParams {
     pub black_is_1: bool,
     pub encoded_byte_align: bool,
     pub end_of_line: bool,
+    pub end_of_block: bool,
 }
 
 pub fn decode_ccitt(input: &[u8], params: CcittParams, max_out: usize) -> Result<Vec<u8>> {
@@ -441,8 +442,14 @@ pub fn decode_ccitt(input: &[u8], params: CcittParams, max_out: usize) -> Result
     }
     let row_bytes = (cols + 7) / 8;
     let max_rows_by_mem = (max_out / row_bytes.max(1)).min(262_144);
-    let target_rows = if params.rows > 0 {
+    // ISO 32000-1 Table 11 (`A2-MEDIO-11`): when `EndOfBlock == true`, EOFB/RTC terminates the stream
+    // even if `/Rows` is smaller or 0; when `EndOfBlock == false`, decode exactly `/Rows` lines!
+    let target_rows = if params.rows > 0 && !params.end_of_block {
         params.rows.min(max_rows_by_mem)
+    } else if params.rows > 0 {
+        // Still allow decoding up to max_rows_by_mem if EndOfBlock is true and stream has more rows,
+        // or stop at EOFB/RTC (bounded by max_rows_by_mem).
+        max_rows_by_mem
     } else {
         max_rows_by_mem
     };
@@ -469,13 +476,16 @@ pub fn decode_ccitt(input: &[u8], params: CcittParams, max_out: usize) -> Result
         if br.remaining() == 0 {
             break;
         }
-        if params.encoded_byte_align {
-            br.align_byte();
-        }
-
+        // `A2-ALTO-07`: in Group 3 with `/EncodedByteAlign true` and EOL markers, fill zeros precede
+        // the EOL so the EOL's final `1` bit lands on a byte boundary -> consume EOL BEFORE byte-aligning!
         if params.k < 0 {
-            // Group 4 (T.6): check for EOFB (24 bits: two EOLs)
-            if br.peek_bits(24) == Some(0x001001) || br.peek_bits(12) == Some(0x001) {
+            if params.encoded_byte_align {
+                br.align_byte();
+            }
+            // Group 4 (T.6): check for EOFB (24 bits: two EOLs) when EndOfBlock is true
+            if params.end_of_block
+                && (br.peek_bits(24) == Some(0x001001) || br.peek_bits(12) == Some(0x001))
+            {
                 break;
             }
             cur_line.fill(0);
@@ -486,15 +496,27 @@ pub fn decode_ccitt(input: &[u8], params: CcittParams, max_out: usize) -> Result
             std::mem::swap(&mut ref_line, &mut cur_line);
             row_idx += 1;
         } else {
-            // Group 3 (T.4): optional leading EOL(s)
-            let is_1d = if params.k == 0 {
-                try_consume_eol(&mut br);
-                if br.remaining() == 0 {
-                    break;
+            // Group 3 (T.4): if EncodedByteAlign without EOL, align first; with EOL, let try_consume_eol
+            // consume fill zeros + 12-bit EOL (whose terminating `1` is already byte-aligned!).
+            let consumed_eol = if params.end_of_line {
+                let ok = try_consume_eol(&mut br);
+                if !ok && params.encoded_byte_align {
+                    br.align_byte();
+                    try_consume_eol(&mut br)
+                } else {
+                    ok
                 }
-                // Check for RTC (consecutive EOLs)
-                if br.peek_bits(12) == Some(0x001) {
-                    // Consume leading EOL if it was an empty line or RTC
+            } else {
+                if params.encoded_byte_align {
+                    br.align_byte();
+                }
+                try_consume_eol(&mut br)
+            };
+            if br.remaining() == 0 {
+                break;
+            }
+            let is_1d = if params.k == 0 {
+                if params.end_of_block && consumed_eol && br.peek_bits(12) == Some(0x001) {
                     let saved = br.bit_pos;
                     if try_consume_eol(&mut br) && br.peek_bits(12) == Some(0x001) {
                         break;
@@ -504,7 +526,7 @@ pub fn decode_ccitt(input: &[u8], params: CcittParams, max_out: usize) -> Result
                 true
             } else {
                 // K > 0: EOL followed by tag bit (1 = 1D, 0 = 2D)
-                if try_consume_eol(&mut br) {
+                if consumed_eol {
                     match br.read_bit() {
                         Some(1) => true,
                         Some(0) => false,

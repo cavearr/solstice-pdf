@@ -113,6 +113,10 @@ fn decode_one(
                 .and_then(|p| p.dict_get(b"EndOfLine"))
                 .and_then(|o| o.as_bool())
                 .unwrap_or(false);
+            let end_of_block = parms
+                .and_then(|p| p.dict_get(b"EndOfBlock"))
+                .and_then(|o| o.as_bool())
+                .unwrap_or(true);
             ccitt::decode_ccitt(
                 input,
                 ccitt::CcittParams {
@@ -122,6 +126,7 @@ fn decode_one(
                     black_is_1,
                     encoded_byte_align,
                     end_of_line,
+                    end_of_block,
                 },
                 max_out,
             )
