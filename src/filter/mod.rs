@@ -45,18 +45,19 @@ pub fn decode_filters(
         _ => vec![None; filters.len()],
     };
 
-    // Cap multi-stage filter pipelines so consecutive decompression stages cannot hold
-    // multiple multi-GB buffers simultaneously (`poc_contents_dos_filtros`).
-    let stage_max = if filters.len() > 1 {
-        max_out.min(256 * 1024 * 1024)
-    } else {
-        max_out
-    };
+    // Cap intermediate stages of multi-filter pipelines at 256 MB so consecutive decompression
+    // stages cannot hold multiple multi-GB buffers (`poc_contents_dos_filtros`), while honoring
+    // the caller's `max_out` on the final stage (e.g., `[/ASCII85Decode /FlateDecode]` on large pages).
     let mut buf: Vec<u8> = Vec::new();
     for (idx, &fname) in filters.iter().enumerate() {
         let prev = std::mem::take(&mut buf);
         let inp: &[u8] = if idx == 0 { raw } else { &prev };
         let parms = parms_list.get(idx).copied().flatten();
+        let stage_max = if idx + 1 < filters.len() {
+            max_out.min(256 * 1024 * 1024)
+        } else {
+            max_out
+        };
         buf = decode_one(inp, fname, parms, stage_max)?;
     }
     Ok(buf)

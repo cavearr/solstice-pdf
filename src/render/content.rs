@@ -230,7 +230,7 @@ impl<'a> Interpreter<'a> {
         };
         let has_giant_flate = streams
             .iter()
-            .any(|st| doc.giant_raw_flate_bytes(st).is_some());
+            .any(|st| doc.giant_flate_payload(st).is_some());
 
         if has_giant_flate {
             let mut wave_st = WaveExecState::new();
@@ -238,9 +238,9 @@ impl<'a> Interpreter<'a> {
             let n_streams = streams.len();
             for (si, st) in streams.iter().enumerate() {
                 let is_last_stream = si + 1 == n_streams;
-                if let Some(raw) = doc.giant_raw_flate_bytes(st) {
+                if let Some(raw) = doc.giant_flate_payload(st) {
                     crate::filter::flate::inflate_zlib_wave_pooled(
-                        raw,
+                        &raw,
                         rem_budget,
                         |wave_cks, recycle, is_stream_end| {
                             if is_stream_end {
@@ -6032,10 +6032,70 @@ impl<'a> Interpreter<'a> {
             Some(a) => a,
             None => parent_res,
         };
-        let body = self.doc.decode_stream(st, 64 * 1024 * 1024)?;
         let saved_base = self.base_ctm;
         self.base_ctm = self.state.ctm;
-        let res = self.execute_stream(&body, form_res);
+        let form_max = if self.form_depth <= 1 {
+            1536 * 1024 * 1024
+        } else {
+            128 * 1024 * 1024
+        };
+        let res = if self.form_depth <= 1
+            && crate::pool::num_threads() >= 2
+            && self.surface.width * self.surface.height <= 4_000_000
+        {
+            if let Some(payload) = self.doc.giant_flate_payload(st) {
+                let mut wave_st = WaveExecState::new();
+                let r = crate::filter::flate::inflate_zlib_wave_pooled(
+                    &payload,
+                    form_max,
+                    |wave_cks, recycle, is_stream_end| {
+                        if is_stream_end {
+                            if let Some(last) = wave_cks.last_mut() {
+                                last.push(b'\n');
+                            }
+                        }
+                        self.execute_wave_chunks(
+                            wave_cks,
+                            recycle,
+                            is_stream_end,
+                            &mut wave_st,
+                            form_res,
+                        )
+                    },
+                );
+                if r.is_ok() && (!wave_st.tail_buf.is_empty() || !wave_st.carry_pure.is_empty()) {
+                    let mut empty = Vec::new();
+                    let mut dummy_recycle = Vec::new();
+                    self.execute_wave_chunks(
+                        &mut empty,
+                        &mut dummy_recycle,
+                        true,
+                        &mut wave_st,
+                        form_res,
+                    )
+                } else {
+                    r
+                }
+            } else {
+                let mut chunks = self.doc.decode_stream_chunks(st, form_max)?;
+                if chunks.len() == 1 {
+                    self.execute_stream(&chunks[0], form_res)
+                } else if chunks.len() >= 2 {
+                    self.execute_stream_chunks(&mut chunks, form_res)
+                } else {
+                    Ok(())
+                }
+            }
+        } else {
+            let mut chunks = self.doc.decode_stream_chunks(st, form_max)?;
+            if chunks.len() == 1 {
+                self.execute_stream(&chunks[0], form_res)
+            } else if chunks.len() >= 2 {
+                self.execute_stream_chunks(&mut chunks, form_res)
+            } else {
+                Ok(())
+            }
+        };
         self.base_ctm = saved_base;
         res
     }
@@ -6104,7 +6164,10 @@ impl<'a> Interpreter<'a> {
                 .and_then(|o| o.as_i64())
                 .map(|v| v.clamp(1, 16) as usize);
             let screen_span = screen_w.max(screen_h);
-            let hint = if has_color_key_mask {
+            // Never discard JPX wavelet resolution levels on `/Indexed` images (averaging palette
+            // indices corrupts colors, e.g. `issue12213`) or `/Mask` color-keyed images!
+            let is_indexed = matches!(pdf_cs, Some(ColorSpace::Indexed { .. }));
+            let hint = if has_color_key_mask || is_indexed {
                 None
             } else {
                 Some(
@@ -6347,16 +6410,9 @@ impl<'a> Interpreter<'a> {
         if bpc != 8 {
             return;
         }
-        let filter_name = dict_get(&st.dict, b"Filter")
-            .and_then(|o| self.doc.resolve(o).ok())
-            .and_then(|o| match o {
-                PdfObj::Name(n) => Some(n),
-                PdfObj::Array(a) if a.len() == 1 => a[0].as_name().map(|s| s.to_vec()),
-                _ => None,
-            });
-        if !matches!(filter_name.as_deref(), Some(b"FlateDecode" | b"Fl")) {
+        let Some(raw) = self.doc.stream_flate_payload(st) else {
             return;
-        }
+        };
         let cs = match dict_get(&st.dict, b"ColorSpace") {
             Some(cso) => ColorSpace::from_obj(self.doc, cso, Some(resources))
                 .unwrap_or(ColorSpace::DeviceRGB),
@@ -6747,10 +6803,9 @@ impl<'a> Interpreter<'a> {
         } else {
             Vec::new()
         };
-        let raw = self.doc.stream_decrypted_bytes(st);
         let max_stream_bytes = (ih as u64)
             .saturating_mul(in_row_bytes as u64)
-            .min(4u64 * 1024 * 1024 * 1024);
+            .min(16u64 * 1024 * 1024 * 1024);
         let _ = crate::filter::flate::inflate_zlib_streaming(&raw, max_stream_bytes, |chunk| {
             let mut off = 0usize;
 
@@ -7254,10 +7309,12 @@ impl<'a> Interpreter<'a> {
             *cur_row += 1;
         };
 
-        let raw = self.doc.stream_decrypted_bytes(st);
+        let Some(raw) = self.doc.stream_flate_payload(st) else {
+            return;
+        };
         let max_stream_bytes = (ih as u64)
             .saturating_mul(in_row_bytes as u64)
-            .min(4u64 * 1024 * 1024 * 1024);
+            .min(16u64 * 1024 * 1024 * 1024);
         let _ = crate::filter::flate::inflate_zlib_streaming(&raw, max_stream_bytes, |chunk| {
             let mut off = 0usize;
             if !row_buf.is_empty() && cur_row < ih {
@@ -7332,16 +7389,9 @@ impl<'a> Interpreter<'a> {
         is_mask: bool,
         resources: &PdfObj,
     ) {
-        let filter_name = dict_get(&st.dict, b"Filter")
-            .and_then(|o| self.doc.resolve(o).ok())
-            .and_then(|o| match o {
-                PdfObj::Name(n) => Some(n),
-                PdfObj::Array(a) if a.len() == 1 => a[0].as_name().map(|s| s.to_vec()),
-                _ => None,
-            });
-        if !matches!(filter_name.as_deref(), Some(b"FlateDecode" | b"Fl")) {
+        let Some(raw) = self.doc.stream_flate_payload(st) else {
             return;
-        }
+        };
 
         let decode_parms = dict_get(&st.dict, b"DecodeParms")
             .and_then(|o| self.doc.resolve(o).ok())
@@ -7536,10 +7586,9 @@ impl<'a> Interpreter<'a> {
             *cur_row += 1;
         };
 
-        let raw = self.doc.stream_decrypted_bytes(st);
         let max_stream_bytes = (ih as u64)
             .saturating_mul(in_row_bytes as u64)
-            .min(4u64 * 1024 * 1024 * 1024);
+            .min(16u64 * 1024 * 1024 * 1024);
         let _ = crate::filter::flate::inflate_zlib_streaming(&raw, max_stream_bytes, |chunk| {
             let mut off = 0usize;
             if !row_buf.is_empty() && cur_row < ih {

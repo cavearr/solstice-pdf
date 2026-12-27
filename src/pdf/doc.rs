@@ -1,9 +1,10 @@
 // Copyright (c) 2026 Carlos Venegas Arrabé <carlos@magnitude.es> (https://x.com/cavearr)
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::error::{PdfError, Result};
@@ -16,10 +17,10 @@ use crate::pdf::xref::{XRefEntry, XRefTable};
 
 const MAX_RESOLVE_DEPTH: usize = 64;
 const MAX_PAGE_TREE_STEPS: usize = 2_500_000;
-const MAX_OBJSTM_CACHE_BYTES: usize = 128 * 1024 * 1024;
-const MAX_OBJ_CACHE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_OBJSTM_CACHE_BYTES: usize = 512 * 1024 * 1024;
+const MAX_OBJ_CACHE_BYTES: usize = 256 * 1024 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_PRELOAD_OBJSTM_BYTES: usize = 128 * 1024 * 1024;
+const MAX_PRELOAD_OBJSTM_BYTES: usize = 512 * 1024 * 1024;
 
 fn estimate_obj_bytes(obj: &PdfObj, depth: usize) -> usize {
     if depth >= 12 {
@@ -67,6 +68,10 @@ struct ObjStmCache {
     data: Vec<u8>,
     /// `(obj_num, offset_in_data)` pairs parsed from the ObjStm header.
     offsets: Vec<(u32, usize)>,
+    /// Estimated heap bytes of this ObjStm entry.
+    est_bytes: usize,
+    /// Monotonic access tick for true LRU partial eviction (never wipes hot `/Pages` spine!).
+    last_used: AtomicU64,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +116,7 @@ pub struct Document {
     pub ocg_on: HashSet<u32>,
     objstm_cache: RwLock<HashMap<u32, Arc<ObjStmCache>>>,
     objstm_cache_bytes: AtomicUsize,
+    objstm_clock: AtomicU64,
     obj_cache: RwLock<HashMap<u32, Arc<PdfObj>>>,
     obj_cache_bytes: AtomicUsize,
     /// Negative cache of object numbers that failed parsing/limits (prevents O(N) re-parse DoS).
@@ -148,6 +154,7 @@ impl Document {
             ocg_on: HashSet::new(),
             objstm_cache: RwLock::new(HashMap::new()),
             objstm_cache_bytes: AtomicUsize::new(0),
+            objstm_clock: AtomicU64::new(1),
             obj_cache: RwLock::new(HashMap::new()),
             obj_cache_bytes: AtomicUsize::new(0),
             failed_objs: RwLock::new(HashSet::new()),
@@ -521,7 +528,7 @@ impl Document {
         if est_bytes <= MAX_OBJ_CACHE_BYTES / 4 {
             let mut cache = self.obj_cache.write().unwrap();
             let cur_bytes = self.obj_cache_bytes.load(Ordering::Relaxed);
-            if cache.len() > 65536 || cur_bytes.saturating_add(est_bytes) > MAX_OBJ_CACHE_BYTES {
+            if cache.len() > 131_072 || cur_bytes.saturating_add(est_bytes) > MAX_OBJ_CACHE_BYTES {
                 cache.clear();
                 self.obj_cache_bytes.store(0, Ordering::Relaxed);
             }
@@ -534,6 +541,8 @@ impl Document {
 
     fn load_objstm(&self, objstm_num: u32, seen: &mut HashSet<u32>) -> Result<Arc<ObjStmCache>> {
         if let Some(cached) = self.objstm_cache.read().unwrap().get(&objstm_num) {
+            let tick = self.objstm_clock.fetch_add(1, Ordering::Relaxed);
+            cached.last_used.store(tick, Ordering::Relaxed);
             return Ok(Arc::clone(cached));
         }
         if !seen.insert(objstm_num) {
@@ -593,16 +602,37 @@ impl Document {
         }
 
         let stm_bytes = decoded.len().saturating_add(offsets.len().saturating_mul(16));
+        let tick = self.objstm_clock.fetch_add(1, Ordering::Relaxed);
         let arc = Arc::new(ObjStmCache {
             data: decoded,
             offsets,
+            est_bytes: stm_bytes,
+            last_used: AtomicU64::new(tick),
         });
         if stm_bytes <= MAX_OBJSTM_CACHE_BYTES {
             let mut cache = self.objstm_cache.write().unwrap();
             let cur_bytes = self.objstm_cache_bytes.load(Ordering::Relaxed);
-            if cache.len() > 8192 || cur_bytes.saturating_add(stm_bytes) > MAX_OBJSTM_CACHE_BYTES {
-                cache.clear();
-                self.objstm_cache_bytes.store(0, Ordering::Relaxed);
+            if cache.len() >= 65_536 || cur_bytes.saturating_add(stm_bytes) > MAX_OBJSTM_CACHE_BYTES
+            {
+                // True LRU partial eviction (~25% oldest entries or enough to make room),
+                // preserving hot `/Pages` tree spine ObjStms so deep random page seeks never thrash!
+                let mut entries: Vec<(u32, u64, usize)> = cache
+                    .iter()
+                    .map(|(&k, v)| (k, v.last_used.load(Ordering::Relaxed), v.est_bytes))
+                    .collect();
+                entries.sort_unstable_by_key(|e| e.1);
+                let target_bytes = (MAX_OBJSTM_CACHE_BYTES * 3 / 4).saturating_sub(stm_bytes);
+                let target_len = 49_152usize;
+                let mut bytes_now = cur_bytes;
+                for (k, _, sz) in entries {
+                    if cache.len() <= target_len && bytes_now <= target_bytes {
+                        break;
+                    }
+                    if cache.remove(&k).is_some() {
+                        bytes_now = bytes_now.saturating_sub(sz);
+                    }
+                }
+                self.objstm_cache_bytes.store(bytes_now, Ordering::Relaxed);
             }
             if cache.insert(objstm_num, Arc::clone(&arc)).is_none() {
                 self.objstm_cache_bytes.fetch_add(stm_bytes, Ordering::Relaxed);
@@ -770,6 +800,8 @@ impl Document {
                             Arc::new(ObjStmCache {
                                 data: decoded,
                                 offsets,
+                                est_bytes: stm_bytes,
+                                last_used: AtomicU64::new(1),
                             }),
                             stm_bytes,
                         ));
@@ -782,7 +814,7 @@ impl Document {
         for vec in results {
             for (k, v, sz) in vec {
                 let cur = self.objstm_cache_bytes.load(Ordering::Relaxed);
-                if cache.len() >= 8192 || cur.saturating_add(sz) > MAX_OBJSTM_CACHE_BYTES {
+                if cache.len() >= 65_536 || cur.saturating_add(sz) > MAX_OBJSTM_CACHE_BYTES {
                     break;
                 }
                 if cache.insert(k, v).is_none() {
@@ -1193,7 +1225,71 @@ impl Document {
 
     /// If `st` is an unencrypted plain `/FlateDecode` stream with >= 16 MB compressed bytes and no
     /// predictor, returns its raw compressed slice for bounded-RAM wave-pipelined decompression.
-    pub fn giant_raw_flate_bytes<'a>(&'a self, st: &PdfStream) -> Option<&'a [u8]> {
+    /// Classify whether a stream's `/Filter` is plain `/FlateDecode` or an ASCII wrapper
+    /// (`[/ASCII85Decode /FlateDecode]` / `[/ASCIIHexDecode /FlateDecode]`).
+    fn flate_wrapper_kind(&self, st: &PdfStream) -> Option<u8> {
+        // 0 = plain FlateDecode, 1 = [ASCII85Decode, FlateDecode], 2 = [ASCIIHexDecode, FlateDecode]
+        let filter_obj = dict_get(&st.dict, b"Filter").and_then(|f| self.resolve(f).ok())?;
+        match filter_obj {
+            PdfObj::Name(n) if n == b"FlateDecode" || n == b"Fl" => Some(0),
+            PdfObj::Array(a) => {
+                let mut names: Vec<Vec<u8>> = Vec::with_capacity(a.len());
+                for item in &a {
+                    if let Ok(ro) = self.resolve_arc(item) {
+                        if let Some(nm) = ro.as_name() {
+                            names.push(nm.to_vec());
+                        }
+                    }
+                }
+                match names.as_slice() {
+                    [f] if f == b"FlateDecode" || f == b"Fl" => Some(0),
+                    [a0, f]
+                        if (a0 == b"ASCII85Decode" || a0 == b"A85")
+                            && (f == b"FlateDecode" || f == b"Fl") =>
+                    {
+                        Some(1)
+                    }
+                    [a0, f]
+                        if (a0 == b"ASCIIHexDecode" || a0 == b"AHx")
+                            && (f == b"FlateDecode" || f == b"Fl") =>
+                    {
+                        Some(2)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Return the zlib/Flate payload for a stream whose filter is `/FlateDecode` or
+    /// `[/ASCII85Decode|/ASCIIHexDecode /FlateDecode]` (decrypting if needed).
+    /// Borrows zero-copy for unencrypted plain `/FlateDecode`!
+    pub fn stream_flate_payload<'a>(&'a self, st: &PdfStream) -> Option<Cow<'a, [u8]>> {
+        let kind = self.flate_wrapper_kind(st)?;
+        let encrypted = self.security.as_ref().map_or(false, |sec| {
+            sec.stream_method != CryptMethod::None && sec.encrypt_obj_num != Some(st.obj_num)
+        });
+        let dec: Cow<'a, [u8]> = if encrypted {
+            Cow::Owned(self.stream_decrypted_bytes(st))
+        } else {
+            Cow::Borrowed(self.stream_raw_bytes(st))
+        };
+        match kind {
+            0 => Some(dec),
+            1 => filter::ascii::decode_ascii85(&dec, 256 * 1024 * 1024)
+                .ok()
+                .map(Cow::Owned),
+            2 => filter::ascii::decode_ascii_hex(&dec, 256 * 1024 * 1024)
+                .ok()
+                .map(Cow::Owned),
+            _ => None,
+        }
+    }
+
+    /// Return the zlib payload for a large (`/FlateDecode` or `[/ASCII85Decode /FlateDecode]`,
+    /// no predictor, unencrypted) stream eligible for bounded-RAM pooled wave decompression!
+    pub fn giant_flate_payload<'a>(&'a self, st: &PdfStream) -> Option<Cow<'a, [u8]>> {
         let encrypted = self.security.as_ref().map_or(false, |sec| {
             sec.stream_method != CryptMethod::None && sec.encrypt_obj_num != Some(st.obj_num)
         });
@@ -1201,20 +1297,10 @@ impl Document {
             return None;
         }
         let raw = self.stream_raw_bytes(st);
-        if raw.len() < 16 * 1024 * 1024 {
+        if raw.len() < 4 * 1024 * 1024 {
             return None;
         }
-        let filter_obj = dict_get(&st.dict, b"Filter").and_then(|f| self.resolve(f).ok());
-        let is_plain_flate = match filter_obj.as_ref() {
-            Some(PdfObj::Name(n)) => n == b"FlateDecode" || n == b"Fl",
-            Some(PdfObj::Array(a)) if a.len() == 1 => {
-                matches!(a[0].as_name(), Some(b"FlateDecode" | b"Fl"))
-            }
-            _ => false,
-        };
-        if !is_plain_flate {
-            return None;
-        }
+        let kind = self.flate_wrapper_kind(st)?;
         let has_predictor = dict_get(&st.dict, b"DecodeParms")
             .and_then(|p| self.resolve(p).ok())
             .map(|po| match po {
@@ -1234,29 +1320,28 @@ impl Document {
         if has_predictor {
             return None;
         }
-        Some(raw)
+        match kind {
+            0 => Some(Cow::Borrowed(raw)),
+            1 => filter::ascii::decode_ascii85(raw, 256 * 1024 * 1024)
+                .ok()
+                .map(Cow::Owned),
+            2 => filter::ascii::decode_ascii_hex(raw, 256 * 1024 * 1024)
+                .ok()
+                .map(Cow::Owned),
+            _ => None,
+        }
     }
 
-    /// Decode a stream directly into zero-copy chunks for giant plain `/FlateDecode` streams,
-    /// avoiding a 515 MB contiguous allocation + memcpy + double-free!
+    /// Decode a stream directly into zero-copy chunks for giant `/FlateDecode` (or
+    /// `[/ASCII85Decode|/ASCIIHexDecode /FlateDecode]`) streams, avoiding a contiguous
+    /// multi-hundred-MB allocation + memcpy + double-free!
     pub fn decode_stream_chunks(&self, st: &PdfStream, max_out: usize) -> Result<Vec<Vec<u8>>> {
         let encrypted = self.security.as_ref().map_or(false, |sec| {
             sec.stream_method != CryptMethod::None && sec.encrypt_obj_num != Some(st.obj_num)
         });
         let raw = self.stream_raw_bytes(st);
         if !encrypted && raw.len() >= 262_144 {
-            let filter_obj = match dict_get(&st.dict, b"Filter") {
-                Some(f) => Some(self.resolve(f)?),
-                None => None,
-            };
-            let is_plain_flate = match filter_obj.as_ref() {
-                Some(PdfObj::Name(n)) => n == b"FlateDecode" || n == b"Fl",
-                Some(PdfObj::Array(a)) if a.len() == 1 => {
-                    matches!(a[0].as_name(), Some(b"FlateDecode" | b"Fl"))
-                }
-                _ => false,
-            };
-            if is_plain_flate {
+            if let Some(kind) = self.flate_wrapper_kind(st) {
                 let has_predictor = dict_get(&st.dict, b"DecodeParms")
                     .and_then(|p| self.resolve(p).ok())
                     .map(|po| match po {
@@ -1274,7 +1359,18 @@ impl Document {
                     })
                     .unwrap_or(false);
                 if !has_predictor {
-                    return filter::flate::inflate_zlib_chunks(raw, max_out);
+                    let payload: Cow<'_, [u8]> = match kind {
+                        0 => Cow::Borrowed(raw),
+                        1 => Cow::Owned(filter::ascii::decode_ascii85(
+                            raw,
+                            max_out.min(256 * 1024 * 1024),
+                        )?),
+                        _ => Cow::Owned(filter::ascii::decode_ascii_hex(
+                            raw,
+                            max_out.min(256 * 1024 * 1024),
+                        )?),
+                    };
+                    return filter::flate::inflate_zlib_chunks(&payload, max_out);
                 }
             }
         }
