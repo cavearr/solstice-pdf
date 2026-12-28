@@ -7515,8 +7515,21 @@ impl<'a> Interpreter<'a> {
                             let target = (screen * 4.0 - 1e-6).ceil().max(min_b as f64) as usize;
                             BUCKETS.iter().copied().find(|&b| b >= target && b <= cap_b).unwrap_or(cap_b)
                         };
-                        let rw = pick_bucket(screen_w);
-                        let rh = pick_bucket(screen_h);
+                        let mut rw = pick_bucket(screen_w);
+                        let mut rh = pick_bucket(screen_h);
+                        // A group drawn straight onto the page, upright and on whole device pixels, is
+                        // rastered at exactly 4 x 4 texels per pixel: every pixel then averages its own
+                        // 16 texels and no resampling filter comes between the group and the page.
+                        if self.screen_scale >= 0.999 {
+                            let [ta, tb, tc, td, _, _] = total_ctm.0;
+                            let upright = tb.abs() <= 1e-9 * ta.abs() && tc.abs() <= 1e-9 * td.abs();
+                            let on_grid = [min_x, max_x, min_y, max_y].iter().all(|v| (v - v.round()).abs() < 1e-6);
+                            let (aw, ah) = (((max_x - min_x) * 4.0).round(), ((max_y - min_y) * 4.0).round());
+                            if upright && on_grid && aw >= 64.0 && ah >= 64.0 && aw <= cap_b as f64 && ah <= cap_b as f64 {
+                                rw = aw as usize;
+                                rh = ah as usize;
+                            }
+                        }
                         let state_hash = inherited_form_state_hash_with(&self.state, false);
                         let key = (st.obj_num, rw, rh, state_hash);
                         let cached = if let Some(hit) = self.cache.isolated_forms.get(&key) {
