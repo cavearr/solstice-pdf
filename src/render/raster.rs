@@ -430,7 +430,7 @@ fn radix_sort_u16(slice: &mut [u16], tmp: &mut Vec<u16>) {
 }
 
 /// One orientation pass (horizontal, or vertical via `(x, y)` swap) of exact 15-bit fixed-point
-/// (`1/32767 px`) 1D interval-union scanline integration with `SUB = 4` subscanlines.
+/// (`1/32767 px`) 1D interval-union scanline integration with 4 to 16 scanlines per pixel row.
 /// Splits active edges into full-row (branch-free additive stepping) vs partial edges and packs
 /// per-pixel crossings into 2-byte `u16` L1-resident buckets.
 fn rasterize_exact_union_pass(
@@ -442,11 +442,26 @@ fn rasterize_exact_union_pass(
     rule: FillRule,
     want_var: bool,
 ) -> (Vec<f32>, Vec<f32>) {
+    // Scanlines per pixel row. Small jobs take 16 and ordinary ones 4. A path with hundreds of
+    // thousands of edges piles up slivers far thinner than a pixel, where the integral across the
+    // row is the whole answer: it gets as many lines (16 or 8) as fit in a bounded number of
+    // crossings (one per edge and scanline it spans).
+    const MAX_CROSSINGS: f64 = 2.5e9;
     let sub: usize = if bw.saturating_mul(bh) <= 65_536 && edges.len() <= 32_768 {
         16
+    } else if edges.len() >= 100_000 {
+        let row_crossings: f64 = edges.iter().map(|e| (e.y1 - e.y0).max(0.0)).sum();
+        if row_crossings * 16.0 <= MAX_CROSSINGS {
+            16
+        } else if row_crossings * 8.0 <= MAX_CROSSINGS {
+            8
+        } else {
+            4
+        }
     } else {
         4
     };
+
     let inv_sub: f32 = 1.0 / sub as f32;
     let inv_sub_f64: f64 = 1.0 / sub as f64;
     const FIXED_MAX: u16 = 32_767;

@@ -5,8 +5,8 @@
 //!
 //! A rotated or sheared image is a filled parallelogram whose paint is a texture: its outline gets
 //! exact analytical area coverage (like any other filled path) and its interior is reconstructed
-//! with bilinear interpolation between texel centres when magnified, or with a box of bilinear
-//! taps spanning the pixel footprint when minified.
+//! with linear interpolation between texel centres along each axis magnified less than 4x (flat
+//! texels beyond that), and with a box of taps spanning the pixel footprint when minified.
 
 use crate::render::path::Subpath;
 use crate::render::raster::{rasterize_subpaths_analytical, FillRule};
@@ -53,17 +53,36 @@ const BLOCKY_FROM: f64 = 4.0;
 /// Most taps per axis when minifying (beyond this the footprint is strided).
 const MAX_TAPS: usize = 8;
 
+/// One texture axis: nearest texel (`linear == false`) or the two texels around the sample with
+/// the second one's weight. Texel centres sit at integer + 0.5 and the edge texels are replicated.
 #[inline(always)]
-fn bilinear<F: Fn(usize, usize) -> [f32; 3]>(fetch: &F, w: usize, h: usize, s: f64, t: f64) -> [f32; 3] {
-    // Texel centres sit at integer + 0.5; clamp to the outermost centres (edge replication).
-    let fs = (s - 0.5).clamp(0.0, (w - 1) as f64);
-    let ft = (t - 0.5).clamp(0.0, (h - 1) as f64);
-    let x0 = fs as usize;
-    let y0 = ft as usize;
-    let x1 = (x0 + 1).min(w - 1);
-    let y1 = (y0 + 1).min(h - 1);
-    let qx = (fs - x0 as f64) as f32;
-    let qy = (ft - y0 as f64) as f32;
+fn axis_taps(coord: f64, n: usize, linear: bool) -> (usize, usize, f32) {
+    if linear {
+        let f = (coord - 0.5).clamp(0.0, (n - 1) as f64);
+        let i0 = f as usize;
+        (i0, (i0 + 1).min(n - 1), (f - i0 as f64) as f32)
+    } else {
+        let i = (coord.max(0.0) as usize).min(n - 1);
+        (i, i, 0.0)
+    }
+}
+
+/// Texture lookup at `(s, t)` texels, interpolating only along the axes flagged as linear.
+#[inline(always)]
+fn sample<F: Fn(usize, usize) -> [f32; 3]>(
+    fetch: &F,
+    w: usize,
+    h: usize,
+    s: f64,
+    t: f64,
+    lin_s: bool,
+    lin_t: bool,
+) -> [f32; 3] {
+    let (x0, x1, qx) = axis_taps(s, w, lin_s);
+    let (y0, y1, qy) = axis_taps(t, h, lin_t);
+    if !lin_s && !lin_t {
+        return fetch(x0, y0);
+    }
     let (a, b, c, d) = (fetch(x0, y0), fetch(x1, y0), fetch(x0, y1), fetch(x1, y1));
     let mut out = [0.0f32; 3];
     for k in 0..3 {
@@ -72,13 +91,6 @@ fn bilinear<F: Fn(usize, usize) -> [f32; 3]>(fetch: &F, w: usize, h: usize, s: f
         out[k] = top + (bot - top) * qy;
     }
     out
-}
-
-#[inline(always)]
-fn nearest<F: Fn(usize, usize) -> [f32; 3]>(fetch: &F, w: usize, h: usize, s: f64, t: f64) -> [f32; 3] {
-    let x = (s.max(0.0) as usize).min(w - 1);
-    let y = (t.max(0.0) as usize).min(h - 1);
-    fetch(x, y)
 }
 
 /// Resample `img`, drawn on the unit square mapped by `ctm`, over the device box
@@ -120,8 +132,22 @@ pub fn resample_affine(
     }
     let taps_x = (tx - 0.01).ceil().clamp(1.0, MAX_TAPS as f64) as usize;
     let taps_y = (ty - 0.01).ceil().clamp(1.0, MAX_TAPS as f64) as usize;
-    // Blocks only when every axis is magnified past the threshold.
-    let blocky = !img.interpolate && tx.max(ty) * BLOCKY_FROM <= 1.0;
+    // Each texture axis decides on its own: texels at most `1 / BLOCKY_FROM` per device pixel along
+    // an axis (magnified 4x or more) are drawn as flat blocks along it, others are interpolated.
+    // An image can be minified hundreds of times along one axis and magnified along the other.
+    let linear_axes = |tw: usize, th: usize| -> (bool, bool) {
+        let ds = tw as f64 * ia.hypot(ic);
+        let dt = th as f64 * ib.hypot(id);
+        (
+            img.interpolate || ds * BLOCKY_FROM > 1.0,
+            img.interpolate || dt * BLOCKY_FROM > 1.0,
+        )
+    };
+    let (lin_s, lin_t) = linear_axes(iw, ih);
+    let (alin_s, alin_t) = match img.alpha {
+        Some((sw, sh, _)) => linear_axes(sw, sh),
+        None => (false, false),
+    };
 
     let bw = x1 - x0;
     let bh = y1 - y0;
@@ -160,23 +186,14 @@ pub fn resample_affine(
                         }
                         let (uc, vc) = (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
                         let (s, t) = (uc * iw as f64, (1.0 - vc) * ih as f64);
-                        let rgb = if blocky {
-                            nearest(&fetch, iw, ih, s, t)
-                        } else {
-                            bilinear(&fetch, iw, ih, s, t)
-                        };
+                        let rgb = sample(&fetch, iw, ih, s, t, lin_s, lin_t);
                         let a = match alpha {
                             Some((sw, sh, sa)) => {
                                 let af = |x: usize, y: usize| {
                                     let v = sa[y * sw + x] as f32 * (1.0 / 255.0);
                                     [v, v, v]
                                 };
-                                let (ss, st) = (uc * sw as f64, (1.0 - vc) * sh as f64);
-                                if blocky {
-                                    nearest(&af, sw, sh, ss, st)[0]
-                                } else {
-                                    bilinear(&af, sw, sh, ss, st)[0]
-                                }
+                                sample(&af, sw, sh, uc * sw as f64, (1.0 - vc) * sh as f64, alin_s, alin_t)[0]
                             }
                             None => 1.0,
                         };
@@ -191,14 +208,14 @@ pub fn resample_affine(
                     // Minified edge pixel whose taps all miss: fall back to the clamped centre.
                     let (u, v) = inv.transform(px as f64 + 0.5, py as f64 + 0.5);
                     let (uc, vc) = (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
-                    let rgb = bilinear(&fetch, iw, ih, uc * iw as f64, (1.0 - vc) * ih as f64);
+                    let rgb = sample(&fetch, iw, ih, uc * iw as f64, (1.0 - vc) * ih as f64, lin_s, lin_t);
                     let a = match alpha {
                         Some((sw, sh, sa)) => {
                             let af = |x: usize, y: usize| {
                                 let v = sa[y * sw + x] as f32 * (1.0 / 255.0);
                                 [v, v, v]
                             };
-                            bilinear(&af, sw, sh, uc * sw as f64, (1.0 - vc) * sh as f64)[0]
+                            sample(&af, sw, sh, uc * sw as f64, (1.0 - vc) * sh as f64, alin_s, alin_t)[0]
                         }
                         None => 1.0,
                     };
