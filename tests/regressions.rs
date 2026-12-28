@@ -1413,3 +1413,54 @@ fn regression_rotated_image_is_interpolated_with_antialiased_outline() {
     }
     assert!(worst <= 3.0, "magnified rotated image is blocky: worst ramp error {worst:.1} levels");
 }
+
+#[test]
+fn regression_plain_form_inside_nested_groups_keeps_per_object_alpha() {
+    // Three nested isolated groups (a "Form -> Form -> Form" DAG) whose innermost child is a plain
+    // Form painting one fill and one stroke. Each object of a plain Form is composited on its
+    // own, the fill with `ca` and the stroke with `CA`: flattening the Form into a single raster
+    // would give the stroke the fill's alpha (and blend the two with each other first).
+    let leaf = stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100]",
+        b"0 0 1 rg 10 10 80 80 re f 20 w 1 0 0 RG 0 50 m 100 50 l S",
+    );
+    let group = |child: u32| {
+        stream_obj(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true /CS /DeviceRGB >> \
+                 /Resources << /XObject << /F {child} 0 R >> /ExtGState << /G << /Type /ExtGState /ca 0.5 /CA 1 >> >> >>"
+            ),
+            b"q /G gs /F Do Q",
+        )
+    };
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /F 7 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", b"/F Do"),
+        leaf,
+        group(5),
+        // Outer levels draw their child opaquely so only the innermost alpha is observed.
+        stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true /CS /DeviceRGB >> \
+             /Resources << /XObject << /F 6 0 R >> >>",
+            b"/F Do",
+        ),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    // Fill alone (above the stroke band): blue at 50 % over white.
+    let fill = px_rgb(&pix, 50, 25);
+    assert!(
+        (fill[0] as i32 - 128).abs() <= 3 && (fill[1] as i32 - 128).abs() <= 3 && fill[2] >= 252,
+        "fill of a plain Form inside nested groups lost its `ca`: {fill:?}"
+    );
+    // Stroke band: opaque red (`CA` = 1), not red at the fill's 50 %.
+    let stroke = px_rgb(&pix, 50, 50);
+    assert!(
+        stroke[0] >= 250 && stroke[1] <= 5 && stroke[2] <= 5,
+        "stroke of a plain Form inside nested groups was composited with the fill alpha: {stroke:?}"
+    );
+    // Outside the fill but on the stroke (x < 10): still opaque red; elsewhere the page stays white.
+    assert!(px_rgb(&pix, 4, 50)[0] >= 250 && px_rgb(&pix, 4, 50)[1] <= 5);
+    assert_eq!(px_rgb(&pix, 4, 25), [255, 255, 255]);
+}

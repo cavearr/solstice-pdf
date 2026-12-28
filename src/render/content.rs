@@ -7405,6 +7405,18 @@ impl<'a> Interpreter<'a> {
             return;
         }
 
+        // A plain Form repeated inside a cached group DAG: one texture per painted object.
+        if group_info.is_none()
+            && st.obj_num != 0
+            && self.screen_scale < 0.999
+            && self.form_depth >= 1
+            && self.state.fill_pattern.is_none()
+            && self.state.stroke_pattern.is_none()
+            && self.try_draw_layered_plain_form(st, parent_res)
+        {
+            return;
+        }
+
         // Resolution-aware Isolated Form XObject cache ONLY for true multi-level recursive Form DAGs
         // (`Form -> Form -> Form`, e.g. `fractal` 48.8M rosettes, `infinito` 3125 rosettes!).
         // Flat or 1-level isolated transparency groups (e.g. InDesign page/chart groups `3949072`,
@@ -7428,12 +7440,14 @@ impl<'a> Interpreter<'a> {
                 };
                 // Inside an active recursive DAG (`form_depth >= 1`), leaf isolated Forms invoked >= 2×
                 // (e.g. level 1 of `fractal`/`infinito`) also enter the mipmap cache!
+                // Inside a cached DAG raster every copy of a leaf group comes from the same texture
+                // (the first one included, so all copies are reconstructed alike).
                 let nested_leaf_repeat = if !is_recursive_dag && self.form_depth >= 1 {
                     let seen = self.cache.seen_isolated_forms.contains(&st.obj_num);
                     if !seen {
                         self.cache.seen_isolated_forms.insert(st.obj_num);
                     }
-                    seen
+                    seen || self.screen_scale < 0.999
                 } else {
                     false
                 };
@@ -7473,20 +7487,21 @@ impl<'a> Interpreter<'a> {
                         750.0
                     };
                     if screen_w <= max_screen && screen_h <= max_screen {
+                        // Smallest power of two holding 4 x 4 samples per screen pixel, never below 64.
                         const BUCKETS: [usize; 7] = [64, 128, 256, 512, 1024, 2048, 4096];
-                        let min_b = if has_nested_xobjects { 128 } else { 64 };
+                        let min_b = 64usize;
                         let cap_b = if has_nested_xobjects && self.form_depth == 0 {
                             4096
                         } else {
                             2048
                         };
                         let pick_bucket = |screen: f64| -> usize {
-                            let target = (screen * 3.7).ceil().max(min_b as f64) as usize;
+                            let target = (screen * 4.0 - 1e-6).ceil().max(min_b as f64) as usize;
                             BUCKETS.iter().copied().find(|&b| b >= target && b <= cap_b).unwrap_or(cap_b)
                         };
                         let rw = pick_bucket(screen_w);
                         let rh = pick_bucket(screen_h);
-                        let state_hash = inherited_form_state_hash(&self.state);
+                        let state_hash = inherited_form_state_hash_with(&self.state, false);
                         let key = (st.obj_num, rw, rh, state_hash);
                         let cached = if let Some(hit) = self.cache.isolated_forms.get(&key) {
                             Arc::clone(hit)
@@ -7878,6 +7893,168 @@ impl<'a> Interpreter<'a> {
         self.state = saved_state;
         self.path = saved_path;
         self.pending_clip = saved_clip;
+    }
+
+    /// Draw a plain (non-group) Form from a cache of object layers: each painting operator of its
+    /// content is rasterized once, alone, into a premultiplied mip pyramid, and every use of the
+    /// Form composites those layers in order with the caller's own alpha constants, blend mode,
+    /// clip and soft mask, exactly as its objects would be composited one by one (ISO 32000-1
+    /// §11.6.6: a Form that is not a group contributes its objects individually).
+    /// Returns `false` when the Form does not qualify and must be interpreted directly.
+    fn try_draw_layered_plain_form(&mut self, st: &PdfStream, parent_res: &PdfObj) -> bool {
+        let Some(bb) = read_form_bbox(self.doc, st) else {
+            return false;
+        };
+        let bw_pt = bb[2] - bb[0];
+        let bh_pt = bb[3] - bb[1];
+        if !(bw_pt > 1e-6 && bh_pt > 1e-6) {
+            return false;
+        }
+        let total_ctm = self.state.ctm.concat(read_form_matrix(self.doc, st));
+        let corners = [
+            total_ctm.transform(bb[0], bb[1]),
+            total_ctm.transform(bb[2], bb[1]),
+            total_ctm.transform(bb[2], bb[3]),
+            total_ctm.transform(bb[0], bb[3]),
+        ];
+        if corners.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
+            return false;
+        }
+        // Footprint in texels of the raster being drawn (already supersampled): 1 texel per texel.
+        let edge_w = (corners[1].0 - corners[0].0).hypot(corners[1].1 - corners[0].1);
+        let edge_h = (corners[3].0 - corners[0].0).hypot(corners[3].1 - corners[0].1);
+        if !(edge_w <= 2048.0 && edge_h <= 2048.0) {
+            return false;
+        }
+        let pick = |texels: f64| -> usize { ((texels - 1e-6).ceil().max(64.0) as usize).next_power_of_two().min(2048) };
+        let (rw, rh) = (pick(edge_w), pick(edge_h));
+
+        let plan = match self.cache.form_layer_plans.get(&st.obj_num) {
+            Some(p) => p.clone(),
+            None => {
+                let form_res = dict_get(&st.dict, b"Resources")
+                    .and_then(|r| self.doc.resolve_arc(r).ok());
+                let res: &PdfObj = form_res.as_deref().unwrap_or(parent_res);
+                let plan = if st.data_len <= 1024 * 1024 {
+                    self.doc
+                        .decode_stream(st, 4 * 1024 * 1024)
+                        .ok()
+                        .and_then(|body| plain_form_layer_cuts(self.doc, &body, res).map(|cuts| Arc::new((body, cuts))))
+                } else {
+                    None
+                };
+                if self.cache.form_layer_plans.len() < 4096 {
+                    self.cache.form_layer_plans.insert(st.obj_num, plan.clone());
+                }
+                plan
+            }
+        };
+        let Some(plan) = plan else {
+            return false;
+        };
+
+        let key = (st.obj_num, rw, rh, inherited_form_state_hash_with(&self.state, false));
+        let layers = if let Some(hit) = self.cache.layered_forms.get(&key) {
+            Arc::clone(hit)
+        } else {
+            let local_ctm = Matrix([
+                rw as f64 / bw_pt,
+                0.0,
+                0.0,
+                -(rh as f64) / bh_pt,
+                -bb[0] * (rw as f64 / bw_pt),
+                bb[3] * (rh as f64 / bh_pt),
+            ]);
+            let blank = |w: usize, h: usize| Surface {
+                width: w,
+                height: h,
+                pixels: vec![[0.0, 0.0, 0.0, 0.0]; w * h],
+                rgb8: None,
+                initial_backdrop: None,
+                group_shape: None,
+                group_alpha: None,
+                isolated: true,
+                knockout: false,
+                pending_bg: None,
+                premul: false,
+                dirty_y0: 0,
+                dirty_y1: h,
+            };
+            self.flush_pending_clip_fill();
+            let saved_surf = std::mem::replace(&mut self.surface, blank(rw, rh));
+            let saved_state = self.state.clone();
+            let saved_stack_len = self.stack.len();
+            let saved_path = std::mem::take(&mut self.path);
+            let saved_clip = self.pending_clip.take();
+            let saved_base = self.base_ctm;
+            let saved_screen_scale = self.screen_scale;
+            let saved_hairline = self.hairline_scale;
+
+            let mut child_state = saved_state.clone();
+            child_state.ctm = local_ctm;
+            child_state.clip = None;
+            child_state.fill_alpha = 1.0;
+            child_state.stroke_alpha = 1.0;
+            child_state.blend_mode = BlendMode::Normal;
+            child_state.soft_mask = None;
+            self.state = child_state;
+            self.base_ctm = local_ctm;
+            let screen_w = edge_w * saved_screen_scale;
+            let screen_h = edge_h * saved_screen_scale;
+            self.screen_scale = (screen_w / rw as f64).max(screen_h / rh as f64);
+            self.hairline_scale = ((rw as f64 / screen_w.max(1.0)).max(rh as f64 / screen_h.max(1.0))).clamp(1.0, 16.0);
+            self.form_depth += 1;
+            self.active_forms.push(st.obj_num);
+            let form_res = match dict_get(&st.dict, b"Resources") {
+                Some(r) => self.doc.resolve(r).unwrap_or_else(|_| parent_res.clone()),
+                None => parent_res.clone(),
+            };
+            let (body, cuts) = (&plan.0, &plan.1);
+            let mut built = Vec::with_capacity(cuts.len());
+            let mut start = 0usize;
+            self.active_font = None;
+            for &(end, is_stroke) in cuts {
+                let _ = self.execute_stream_serial(&body[start..end], &form_res);
+                self.flush_pending_clip_fill();
+                let done = std::mem::replace(&mut self.surface, blank(rw, rh));
+                built.push((CachedFormSurface::from_straight(rw, rh, bb, done.pixels), is_stroke));
+                start = end;
+            }
+            self.active_font = None;
+            self.active_forms.pop();
+            self.form_depth -= 1;
+            self.surface = saved_surf;
+            self.stack.truncate(saved_stack_len);
+            self.state = saved_state;
+            self.path = saved_path;
+            self.pending_clip = saved_clip;
+            self.base_ctm = saved_base;
+            self.screen_scale = saved_screen_scale;
+            self.hairline_scale = saved_hairline;
+
+            let entry = Arc::new(built);
+            if self.cache.layered_forms.len() < 256 {
+                self.cache
+                    .charge_bytes(rw.saturating_mul(rh).saturating_mul(22).saturating_mul(entry.len()));
+                self.cache.layered_forms.insert(key, Arc::clone(&entry));
+            }
+            entry
+        };
+
+        for (layer, is_stroke) in layers.iter() {
+            let alpha = if *is_stroke { self.state.stroke_alpha } else { self.state.fill_alpha };
+            blit_cached_form(
+                &mut self.surface,
+                layer,
+                total_ctm,
+                alpha,
+                self.state.blend_mode,
+                self.state.clip.as_deref(),
+                self.state.soft_mask.as_deref(),
+                false,
+            );
+        }
+        true
     }
 
     fn render_form_body(&mut self, st: &PdfStream, parent_res: &PdfObj) -> Result<()> {
@@ -13689,6 +13866,73 @@ fn form_resources_normal_blend_only(
 /// e.g. `fractal`, `infinito`, or self-referencing/multi-child Form hierarchies).
 /// Flat or 1-level isolated transparency groups return `false` so they render at exact 1× device
 /// resolution instead of paying 3.7× (2048–4096px) mipmap pyramid overhead!
+/// Split points of a plain Form's content into single-object layers: `(end offset, is stroke)` after
+/// each painting operator. `None` unless the content is only path construction, clipping, colour,
+/// line-style and `q`/`Q`/`cm` state, a few fills, strokes and shadings, and graphics state
+/// dictionaries that leave the transparency parameters alone (so every object is composited with
+/// the alpha constants, blend mode and soft mask in force when the Form is invoked).
+fn plain_form_layer_cuts(doc: &Document, body: &[u8], resources: &PdfObj) -> Option<Vec<(usize, bool)>> {
+    const MAX_LAYERS: usize = 8;
+    let mut cuts = Vec::new();
+    let mut lex = Lexer::new(body, 0);
+    let mut last_name: Option<Vec<u8>> = None;
+    while let Some(tok) = next_content_token(&mut lex) {
+        match tok {
+            ContentToken::Obj(PdfObj::Name(n)) => last_name = Some(n),
+            ContentToken::Obj(_) => {}
+            ContentToken::InlineImage { .. } => return None,
+            ContentToken::Op(op) => {
+                match op {
+                    b"q" | b"Q" | b"cm" | b"w" | b"J" | b"j" | b"M" | b"d" | b"ri" | b"i" | b"g" | b"G"
+                    | b"rg" | b"RG" | b"k" | b"K" | b"cs" | b"CS" | b"sc" | b"SC" | b"m" | b"l" | b"c"
+                    | b"v" | b"y" | b"h" | b"re" | b"W" | b"W*" | b"n" | b"BMC" | b"BDC" | b"EMC" | b"MP"
+                    | b"DP" | b"BX" | b"EX" => {}
+                    // Pattern colours would need the Form's own pattern space: not handled here.
+                    b"scn" | b"SCN" => {
+                        if last_name.is_some() {
+                            return None;
+                        }
+                    }
+                    b"gs" => {
+                        let name = last_name.as_deref()?;
+                        let gs = resources
+                            .dict_get(b"ExtGState")
+                            .and_then(|d| doc.resolve(d).ok())
+                            .and_then(|d| d.dict_get(name).and_then(|o| doc.resolve(o).ok()))?;
+                        let neutral = |key: &[u8]| match gs.dict_get(key).and_then(|o| doc.resolve(o).ok()) {
+                            None => true,
+                            Some(v) => match key {
+                                b"ca" | b"CA" => v.as_f64().map_or(false, |a| a >= 1.0),
+                                b"BM" => v.as_name() == Some(b"Normal") || v.as_name() == Some(b"Compatible"),
+                                b"SMask" => v.as_name() == Some(b"None"),
+                                _ => false,
+                            },
+                        };
+                        if ![&b"ca"[..], b"CA", b"BM", b"SMask", b"Font", b"TR", b"TR2", b"AIS"]
+                            .iter()
+                            .all(|k| neutral(k))
+                        {
+                            return None;
+                        }
+                    }
+                    b"f" | b"F" | b"f*" | b"sh" => cuts.push((lex.pos, false)),
+                    b"S" | b"s" => cuts.push((lex.pos, true)),
+                    _ => return None,
+                }
+                last_name = None;
+                if cuts.len() > MAX_LAYERS {
+                    return None;
+                }
+            }
+        }
+    }
+    if cuts.is_empty() {
+        None
+    } else {
+        Some(cuts)
+    }
+}
+
 fn is_form_multilevel_dag(doc: &Document, st: &crate::pdf::object::PdfStream) -> bool {
     let Some(xo_dict) = dict_get(&st.dict, b"Resources")
         .and_then(|r| doc.resolve(r).ok())
@@ -17215,6 +17459,12 @@ impl<'a> Interpreter<'a> {
 /// (fill/stroke RGB, line width/cap/join/miter, dash array/phase) so Form caches never alias
 /// calls that differ in inherited color or stroke styling (ISO 32000 §8.10).
 fn inherited_form_state_hash(st: &GraphicsState) -> u64 {
+    inherited_form_state_hash_with(st, true)
+}
+
+/// `with_alpha = false` for rasters drawn with the alpha constants reset (isolated groups, object
+/// layers): the caller's `ca`/`CA` only apply when the finished raster is composited.
+fn inherited_form_state_hash_with(st: &GraphicsState, with_alpha: bool) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     #[inline(always)]
     fn mix(h: &mut u64, v: u64) {
@@ -17230,8 +17480,10 @@ fn inherited_form_state_hash(st: &GraphicsState) -> u64 {
         mix(&mut h, (c.clamp(0.0, 1.0) * 65535.0).round() as u64);
     }
     // `A3-ALTO-15`: include fill/stroke alpha, text leading, transfer fn, and CS discriminants!
-    mix(&mut h, st.fill_alpha.to_bits() as u64);
-    mix(&mut h, st.stroke_alpha.to_bits() as u64);
+    if with_alpha {
+        mix(&mut h, st.fill_alpha.to_bits() as u64);
+        mix(&mut h, st.stroke_alpha.to_bits() as u64);
+    }
     mix(&mut h, st.text.leading.to_bits());
     mix(&mut h, st.fill_cs.is_none_colorant() as u64);
     mix(&mut h, st.stroke_cs.is_none_colorant() as u64);

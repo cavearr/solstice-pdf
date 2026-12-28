@@ -184,6 +184,11 @@ pub struct RenderCache {
     pub fonts: HashMap<u32, Arc<PdfFont>>,
     /// Keyed by `(form_obj_num, target_w, target_h, inherited_state_hash)` for isolated transparency group Forms (`fractal`, `infinito`).
     pub isolated_forms: HashMap<(u32, usize, usize, u64), Arc<CachedFormSurface>>,
+    /// Plain (non-group) Forms stamped inside cached group DAGs, one premultiplied layer per painting
+    /// operator (`true` = stroke, composited with the stroking alpha); same key as `isolated_forms`.
+    pub layered_forms: HashMap<(u32, usize, usize, u64), Arc<Vec<(CachedFormSurface, bool)>>>,
+    /// Where a plain Form's content splits into single-object layers (`None`: not layerable).
+    pub form_layer_plans: HashMap<u32, Option<Arc<(Vec<u8>, Vec<(usize, bool)>)>>>,
     /// Structural classification of Form XObjects (`obj_num -> is_recursive_dag`).
     /// Only true multi-level recursive Form DAGs (`Form -> Form -> Form`, e.g. `fractal`, `infinito`)
     /// use power-of-two oversampled mipmap pyramids; flat/1-level isolated Forms render directly at 1×!
@@ -227,6 +232,7 @@ impl RenderCache {
     pub fn charge_bytes(&mut self, added: usize) {
         if self.total_bytes.saturating_add(added) > Self::MAX_CACHE_BYTES {
             self.isolated_forms.clear();
+            self.layered_forms.clear();
             self.page_forms.clear();
             self.soft_masks.clear();
             self.glyph_masks.clear();
