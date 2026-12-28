@@ -60,6 +60,9 @@ fn main() {
                 eprintln!(
                     "[trace]             fill batches: {nf} flushes ({small} with < 24 items), {items} items, {cold} cold glyphs, {ms:.2} ms"
                 );
+                for (name, ms, n) in solstice_pdf::trace::take_phases() {
+                    eprintln!("[trace]             phase {name:<28} {ms:8.2} ms  ({n} calls)");
+                }
             }
         }
     }

@@ -74,3 +74,36 @@ pub fn take_flush_totals() -> (u64, u64, u64, u64, f64) {
         FLUSH_NS.swap(0, Ordering::Relaxed) as f64 / 1e6,
     )
 }
+
+static PHASES: std::sync::Mutex<Vec<(&'static str, f64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds wall-clock time to a named phase (kept in first-seen order).
+pub fn add_phase(name: &'static str, ms: f64) {
+    let mut p = PHASES.lock().unwrap();
+    if let Some(e) = p.iter_mut().find(|e| e.0 == name) {
+        e.1 += ms;
+        e.2 += 1;
+    } else {
+        p.push((name, ms, 1));
+    }
+}
+
+/// Times a named phase until dropped.
+pub struct Phase(&'static str, std::time::Instant);
+
+impl Phase {
+    pub fn new(name: &'static str) -> Self {
+        Self(name, std::time::Instant::now())
+    }
+}
+
+impl Drop for Phase {
+    fn drop(&mut self) {
+        add_phase(self.0, self.1.elapsed().as_secs_f64() * 1000.0);
+    }
+}
+
+/// `(phase, total ms, calls)` since the last call.
+pub fn take_phases() -> Vec<(&'static str, f64, u64)> {
+    std::mem::take(&mut *PHASES.lock().unwrap())
+}

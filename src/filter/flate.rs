@@ -3506,6 +3506,8 @@ where
     let sync_bits: Vec<std::sync::atomic::AtomicUsize> = (0..total_chunks)
         .map(|i| std::sync::atomic::AtomicUsize::new(if i == 0 { 0 } else { usize::MAX }))
         .collect();
+    #[cfg(feature = "trace")]
+    let trace_sync = crate::trace::Phase::new("wave: find sync points");
     crate::pool::parallel_for(total_chunks - 1, |idx| {
         let t = idx + 1;
         let st = t * chunk_bits;
@@ -3514,6 +3516,8 @@ where
             sync_bits[t].store(sb, std::sync::atomic::Ordering::Relaxed);
         }
     });
+    #[cfg(feature = "trace")]
+    drop(trace_sync);
     let mut active_starts: Vec<usize> = vec![0];
     for sb_atom in sync_bits.iter().skip(1) {
         let sb = sb_atom.load(std::sync::atomic::Ordering::Relaxed);
@@ -3570,6 +3574,8 @@ where
         });
         let inf_order_ref = &inf_order;
 
+        #[cfg(feature = "trace")]
+        let trace_spec = crate::trace::Phase::new("wave: speculative inflate");
         crate::pool::parallel_for(b_len, |oi| {
             let j = inf_order_ref[oi];
             let ci = w_start + j;
@@ -3602,6 +3608,10 @@ where
             };
             *slots[j].lock().unwrap() = Some(res);
         });
+        #[cfg(feature = "trace")]
+        drop(trace_spec);
+        #[cfg(feature = "trace")]
+        let trace_chain = crate::trace::Phase::new("wave: window chain (serial)");
 
         let mut wave_chunks: Vec<Vec<u8>> = Vec::with_capacity(b_len + 1);
         let mut to_resolve: Vec<(usize, usize, [u8; 32768])> = Vec::with_capacity(b_len);
@@ -3690,6 +3700,10 @@ where
             prev_hit_bfinal = hbf;
         }
 
+        #[cfg(feature = "trace")]
+        drop(trace_chain);
+        #[cfg(feature = "trace")]
+        let trace_res = crate::trace::Phase::new("wave: resolve u16 -> u8");
         // Resolve `u16 -> u8` IN-PLACE in parallel using LPT scheduling (largest chunks first!)
         // so P-cores grab the largest chunks immediately and E-cores never stall the tail!
         if !to_resolve.is_empty() {
@@ -3708,44 +3722,35 @@ where
                 let base = ptrs_ref[ri] as *mut u8;
                 let sp = unsafe { (base as *const u16).add(32768) };
                 let dp = base;
-                let ew_ptr = ew.as_ptr();
+                // One table lookup per symbol, no branches: a literal maps to itself and a marker
+                // (`0x8000 | k`) to byte `k` of the window this chunk started with. In these streams
+                // a fifth to a half of the symbols are markers, spread over most groups of eight.
+                let mut lut = vec![0u8; 65536];
+                for (v, l) in lut[..256].iter_mut().enumerate() {
+                    *l = v as u8;
+                }
+                lut[32768..].copy_from_slice(&ew[..]);
+                let lp = lut.as_ptr();
                 let mut i = 0usize;
                 unsafe {
+                    // Writing byte `i` never overtakes the symbols still to read (`65536 + 2 * i`).
                     while i + 8 <= n_syms {
-                        let v0 = (sp.add(i) as *const u128).read_unaligned().to_le();
-                        if (v0 & 0x8000_8000_8000_8000_8000_8000_8000_8000u128) == 0 {
-                            let out8 = [
-                                v0 as u8,
-                                (v0 >> 16) as u8,
-                                (v0 >> 32) as u8,
-                                (v0 >> 48) as u8,
-                                (v0 >> 64) as u8,
-                                (v0 >> 80) as u8,
-                                (v0 >> 96) as u8,
-                                (v0 >> 112) as u8,
-                            ];
-                            (dp.add(i) as *mut [u8; 8]).write_unaligned(out8);
-                        } else {
-                            let mut out8 = [0u8; 8];
-                            for k in 0..8 {
-                                let v = sp.add(i + k).read_unaligned();
-                                out8[k] = if v < 256 {
-                                    v as u8
-                                } else {
-                                    *ew_ptr.add((v & 0x7fff) as usize)
-                                };
-                            }
-                            (dp.add(i) as *mut [u8; 8]).write_unaligned(out8);
-                        }
+                        let v = (sp.add(i) as *const [u16; 8]).read_unaligned();
+                        let out8 = [
+                            *lp.add(v[0] as usize),
+                            *lp.add(v[1] as usize),
+                            *lp.add(v[2] as usize),
+                            *lp.add(v[3] as usize),
+                            *lp.add(v[4] as usize),
+                            *lp.add(v[5] as usize),
+                            *lp.add(v[6] as usize),
+                            *lp.add(v[7] as usize),
+                        ];
+                        (dp.add(i) as *mut [u8; 8]).write_unaligned(out8);
                         i += 8;
                     }
                     while i < n_syms {
-                        let v = sp.add(i).read_unaligned();
-                        *dp.add(i) = if v < 256 {
-                            v as u8
-                        } else {
-                            *ew_ptr.add((v & 0x7fff) as usize)
-                        };
+                        *dp.add(i) = *lp.add(sp.add(i).read_unaligned() as usize);
                         i += 1;
                     }
                 }
@@ -3772,7 +3777,13 @@ where
             prev_hit_bfinal = true;
         }
 
-        on_wave(&mut wave_chunks, &mut recycle_bin, is_last_wave)?;
+        #[cfg(feature = "trace")]
+        drop(trace_res);
+        {
+            #[cfg(feature = "trace")]
+            let _trace_exec = crate::trace::Phase::new("wave: consumer (interpret)");
+            on_wave(&mut wave_chunks, &mut recycle_bin, is_last_wave)?;
+        }
 
         // Recycle all returned buffers back into `buf_pool` (preserving heap allocations for next wave!)
         for v in wave_chunks.drain(..).chain(recycle_bin.drain(..)) {
