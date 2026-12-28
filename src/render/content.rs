@@ -11520,6 +11520,30 @@ impl<'a> Interpreter<'a> {
                 alpha: img_smask.as_ref().map(|(sw, sh, sa)| (*sw, *sh, sa.as_slice())),
                 interpolate,
             };
+            // Opaque RGB8 canvas, Normal blending: sample and composite in one parallel pass.
+            if self.surface.rgb8.is_some()
+                && self.surface.isolated
+                && !self.surface.knockout
+                && mode == BlendMode::Normal
+                && smask_ref.is_none()
+            {
+                self.surface.ensure_bg();
+                let (sw_px, sh_px) = (self.surface.width, self.surface.height);
+                if let Some(ref mut rgb8) = self.surface.rgb8 {
+                    if crate::render::resample::blit_affine_rgb8(
+                        &img,
+                        self.state.ctm,
+                        [x0, y0, x1, y1],
+                        sw_px,
+                        sh_px,
+                        rgb8,
+                        clip_ref.as_deref(),
+                        fill_alpha,
+                    ) {
+                        return;
+                    }
+                }
+            }
             if let Some(grid) = crate::render::resample::resample_affine(
                 &img,
                 self.state.ctm,
