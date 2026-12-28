@@ -1719,7 +1719,9 @@ fn decode_chunk_speculative(
                                             }
                                         }
                                     }
-                                    br.refill_unchecked();
+                                    if br.bits < 48 {
+                                        br.refill_unchecked();
+                                    }
                                 }
                                 if (e & LIT_FLAG_SUB) != 0 {
                                     let sub_off = ((e >> 8) & 0xFFFF) as usize;
@@ -1919,7 +1921,9 @@ fn decode_chunk_speculative(
                                             continue;
                                         }
                                     }
-                                    br.refill_unchecked();
+                                    if br.bits < 48 {
+                                        br.refill_unchecked();
+                                    }
                                 }
                                 if (e & LIT_FLAG_SUB) != 0 {
                                     let sub_off = ((e >> 8) & 0xFFFF) as usize;
@@ -2559,7 +2563,9 @@ fn decode_chunk_speculative_inplace_into(
                                             }
                                         }
                                     }
-                                    br.refill_unchecked();
+                                    if br.bits < 48 {
+                                        br.refill_unchecked();
+                                    }
                                 }
                                 if (e & LIT_FLAG_SUB) != 0 {
                                     let sub_off = ((e >> 8) & 0xFFFF) as usize;
@@ -3478,15 +3484,20 @@ where
     };
 
     let n_threads = crate::pool::num_threads();
-    if payload.len() < 4 * 1024 * 1024 || n_threads < 2 {
+    if payload.len() < 1024 * 1024 || n_threads < 2 {
         let mut cks = inflate_zlib_chunks(input, max_out)?;
         let mut recycle = Vec::new();
         return on_wave(&mut cks, &mut recycle, true);
     }
 
     let total_bits = payload.len() * 8;
-    // Align wave width to exact multiple of `n_threads` (`2 * n_threads`) to eliminate half-empty tail waves!
-    let wave_n = (n_threads * 2).clamp(16, 24);
+    // Scale wave width to stream size: `n_threads` for 1-8 MB streams (`obj 13` in `abismo`),
+    // `2 * n_threads` for giant streams (`obj 15`) so peak RSS stays lean (~120 MB) with LPT balance!
+    let wave_n = if payload.len() < 8 * 1024 * 1024 {
+        n_threads.clamp(4, 12)
+    } else {
+        (n_threads * 2).clamp(16, 24)
+    };
     let n_waves = ((payload.len() / (750 * 1024)) / wave_n).clamp(1, 8);
     let total_chunks = (n_waves * wave_n).max(wave_n);
     let chunk_bits = total_bits / total_chunks;
@@ -3547,8 +3558,20 @@ where
             None
         };
         let starts_ref = &active_starts;
+        // LPT scheduling: dispatch longest compressed chunks first so P-cores take heavy chunks
+        // and E-cores never stall the wave barrier!
+        let mut inf_order: Vec<usize> = (0..b_len).collect();
+        inf_order.sort_unstable_by(|&a, &b| {
+            let ca = w_start + a;
+            let cb = w_start + b;
+            let la = if ca + 1 < k { starts_ref[ca + 1] } else { total_bits }.saturating_sub(starts_ref[ca]);
+            let lb = if cb + 1 < k { starts_ref[cb + 1] } else { total_bits }.saturating_sub(starts_ref[cb]);
+            lb.cmp(&la)
+        });
+        let inf_order_ref = &inf_order;
 
-        crate::pool::parallel_for(b_len, |j| {
+        crate::pool::parallel_for(b_len, |oi| {
+            let j = inf_order_ref[oi];
             let ci = w_start + j;
             let st = starts_ref[ci];
             let sp = if ci + 1 < k { starts_ref[ci + 1] } else { usize::MAX };
@@ -3685,70 +3708,47 @@ where
                 let base = ptrs_ref[ri] as *mut u8;
                 let sp = unsafe { (base as *const u16).add(32768) };
                 let dp = base;
-                thread_local! {
-                    static WAVE_RESOLVE_LUT: std::cell::RefCell<Box<[u8]>> =
-                        std::cell::RefCell::new({
-                            let mut b = vec![0u8; 65536].into_boxed_slice();
-                            for j in 0..256usize {
-                                b[j] = j as u8;
+                let ew_ptr = ew.as_ptr();
+                let mut i = 0usize;
+                unsafe {
+                    while i + 8 <= n_syms {
+                        let v0 = (sp.add(i) as *const u128).read_unaligned().to_le();
+                        if (v0 & 0x8000_8000_8000_8000_8000_8000_8000_8000u128) == 0 {
+                            let out8 = [
+                                v0 as u8,
+                                (v0 >> 16) as u8,
+                                (v0 >> 32) as u8,
+                                (v0 >> 48) as u8,
+                                (v0 >> 64) as u8,
+                                (v0 >> 80) as u8,
+                                (v0 >> 96) as u8,
+                                (v0 >> 112) as u8,
+                            ];
+                            (dp.add(i) as *mut [u8; 8]).write_unaligned(out8);
+                        } else {
+                            let mut out8 = [0u8; 8];
+                            for k in 0..8 {
+                                let v = sp.add(i + k).read_unaligned();
+                                out8[k] = if v < 256 {
+                                    v as u8
+                                } else {
+                                    *ew_ptr.add((v & 0x7fff) as usize)
+                                };
                             }
-                            b
-                        });
-                }
-                WAVE_RESOLVE_LUT.with(|cell| {
-                    let mut lut = cell.borrow_mut();
-                    let mut lut_loaded = false;
-                    let mut i = 0usize;
-                    unsafe {
-                        while i + 16 <= n_syms {
-                            let v0 = (sp.add(i) as *const u128).read_unaligned().to_le();
-                            let v1 = (sp.add(i + 8) as *const u128).read_unaligned().to_le();
-                            if ((v0 | v1) & 0x8000_8000_8000_8000_8000_8000_8000_8000u128) == 0 {
-                                let out16 = [
-                                    v0 as u8,
-                                    (v0 >> 16) as u8,
-                                    (v0 >> 32) as u8,
-                                    (v0 >> 48) as u8,
-                                    (v0 >> 64) as u8,
-                                    (v0 >> 80) as u8,
-                                    (v0 >> 96) as u8,
-                                    (v0 >> 112) as u8,
-                                    v1 as u8,
-                                    (v1 >> 16) as u8,
-                                    (v1 >> 32) as u8,
-                                    (v1 >> 48) as u8,
-                                    (v1 >> 64) as u8,
-                                    (v1 >> 80) as u8,
-                                    (v1 >> 96) as u8,
-                                    (v1 >> 112) as u8,
-                                ];
-                                (dp.add(i) as *mut [u8; 16]).write_unaligned(out16);
-                            } else {
-                                if !lut_loaded {
-                                    lut[32768..65536].copy_from_slice(ew);
-                                    lut_loaded = true;
-                                }
-                                let lp = lut.as_ptr();
-                                let mut out16 = [0u8; 16];
-                                for k in 0..16 {
-                                    out16[k] = *lp.add(sp.add(i + k).read_unaligned() as usize);
-                                }
-                                (dp.add(i) as *mut [u8; 16]).write_unaligned(out16);
-                            }
-                            i += 16;
+                            (dp.add(i) as *mut [u8; 8]).write_unaligned(out8);
                         }
-                        if i < n_syms {
-                            if !lut_loaded {
-                                lut[32768..65536].copy_from_slice(ew);
-                            }
-                            let lp = lut.as_ptr();
-                            while i < n_syms {
-                                *dp.add(i) = *lp.add(sp.add(i).read_unaligned() as usize);
-                                i += 1;
-                            }
-                        }
+                        i += 8;
                     }
-                });
+                    while i < n_syms {
+                        let v = sp.add(i).read_unaligned();
+                        *dp.add(i) = if v < 256 {
+                            v as u8
+                        } else {
+                            *ew_ptr.add((v & 0x7fff) as usize)
+                        };
+                        i += 1;
+                    }
+                }
             });
             for &(slot_idx, n_syms, _) in &to_resolve {
                 unsafe { wave_chunks[slot_idx].set_len(n_syms); }

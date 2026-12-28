@@ -209,7 +209,9 @@ pub fn paint_pattern(
             } else {
                 1
             };
-            if !has_sub_patterns && bb_w > 1e-9 && bb_h > 1e-9 && ox.saturating_mul(oy) <= 64 {
+            // Allow tile-once-blit-parallel EVEN when `has_sub_patterns` is true if `render_pattern_pyramid`
+            // above declined (e.g. a Tiling Pattern whose body paints a PatternType 2 Shading, `3949713`!).
+            if bb_w > 1e-9 && bb_h > 1e-9 && ox.saturating_mul(oy) <= 64 {
                 if render_single_tile_and_repeat(
                     interp,
                     st,
@@ -2431,6 +2433,7 @@ fn render_single_tile_and_repeat(
             // Ultra-fast pure integer 8-bit premultiplied SrcOver axis-aligned tile path
             // (handles BOTH opaque AND semi-transparent tiles with ZERO f32 and ZERO `1/a`!)
             if tile_u8_fast && is_rgb8 {
+                let tile_opaque = tile_pm_u8_ref.iter().all(|c| c[3] == 255);
                 for py in ry0..ry1 {
                     let (_, v) = inv_pat.transform(x0_mid, py as f64 + 0.5);
                     let v_rel = fast_mod(v - bb[1], ystep, inv_ystep);
@@ -2458,6 +2461,51 @@ fn render_single_tile_and_repeat(
                             mw * 3,
                         )
                     };
+                    if tile_opaque && clip_opt.is_none() {
+                        for dx in 0..mw {
+                            let mc = mrow[dx];
+                            if mc <= 0.0 {
+                                continue;
+                            }
+                            let (ix0_i, ix1_u, tx_q) = x_lut_q_ref[dx];
+                            if ix0_i < 0 {
+                                continue;
+                            }
+                            let (r8, g8, b8) = if !use_bilinear || (tx_q == 0 && ty_q == 0) {
+                                let c = r0_sl[ix0_i as usize];
+                                (c[0], c[1], c[2])
+                            } else {
+                                let c00 = r0_sl[ix0_i as usize];
+                                let c10 = r0_sl[ix1_u as usize];
+                                let c01 = r1_sl[ix0_i as usize];
+                                let c11 = r1_sl[ix1_u as usize];
+                                let tx = tx_q as u32;
+                                let itx = 256u32 - tx;
+                                let w00 = itx * it_y;
+                                let w10 = tx * it_y;
+                                let w01 = itx * ty_q;
+                                let w11 = tx * ty_q;
+                                (
+                                    ((w00 * c00[0] as u32 + w10 * c10[0] as u32 + w01 * c01[0] as u32 + w11 * c11[0] as u32 + 32768) >> 16) as u8,
+                                    ((w00 * c00[1] as u32 + w10 * c10[1] as u32 + w01 * c01[1] as u32 + w11 * c11[1] as u32 + 32768) >> 16) as u8,
+                                    ((w00 * c00[2] as u32 + w10 * c10[2] as u32 + w01 * c01[2] as u32 + w11 * c11[2] as u32 + 32768) >> 16) as u8,
+                                )
+                            };
+                            let o = dx * 3;
+                            if mc >= 0.9999 {
+                                dst_row[o] = r8;
+                                dst_row[o + 1] = g8;
+                                dst_row[o + 2] = b8;
+                            } else {
+                                let mc_u = (mc * 255.0 + 0.5) as u32;
+                                let inv = 255u32 - mc_u;
+                                dst_row[o] = ((r8 as u32 * mc_u + dst_row[o] as u32 * inv + 127) / 255) as u8;
+                                dst_row[o + 1] = ((g8 as u32 * mc_u + dst_row[o + 1] as u32 * inv + 127) / 255) as u8;
+                                dst_row[o + 2] = ((b8 as u32 * mc_u + dst_row[o + 2] as u32 * inv + 127) / 255) as u8;
+                            }
+                        }
+                        continue;
+                    }
                     for dx in 0..mw {
                         let mut mc = mrow[dx];
                         if mc <= 0.0 {

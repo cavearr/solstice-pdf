@@ -1148,6 +1148,10 @@ fn paint_type3(
                 surface.mark_dirty_rows(bbox[1], bbox[3]);
                 surface.pixels.as_mut_ptr() as usize
             };
+            let gs_ptr: usize = surface
+                .group_shape
+                .as_mut()
+                .map_or(0usize, |v| v.as_mut_ptr() as usize);
             let ga_ptr: usize = surface
                 .group_alpha
                 .as_mut()
@@ -1163,11 +1167,18 @@ fn paint_type3(
                 let ry0 = by0 + tid * rpb;
                 let ry1 = (ry0 + rpb).min(by1);
                 let write_p = |idx: usize, rgb: [f32; 3], cov: f32| {
+                    let f_s = cov.clamp(0.0, 1.0);
+                    if gs_ptr != 0 {
+                        unsafe {
+                            let gs = &mut *(gs_ptr as *mut f32).add(idx);
+                            *gs = *gs + f_s - *gs * f_s;
+                        }
+                    }
                     let mut q_s = opacity.clamp(0.0, 1.0);
                     if let Some(sm) = smask {
                         q_s *= sm.sample_idx(idx);
                     }
-                    let a_s = (cov.clamp(0.0, 1.0) * q_s).clamp(0.0, 1.0);
+                    let a_s = (f_s * q_s).clamp(0.0, 1.0);
                     if a_s <= 1e-6 {
                         return;
                     }
@@ -1402,6 +1413,15 @@ impl<'a> MeshBits<'a> {
             rem -= avail;
         }
         Some(v as u32)
+    }
+
+    /// Advance to the next byte boundary if not already byte-aligned (ISO 32000-1 §8.7.4.5.5).
+    #[inline(always)]
+    fn align_byte(&mut self) {
+        let rem = self.bit_pos & 7;
+        if rem != 0 {
+            self.bit_pos += 8 - rem;
+        }
     }
 }
 
@@ -1714,9 +1734,12 @@ fn paint_type4(
     let mut vc: Option<MeshVertex> = None;
 
     let has_func = func_lut.is_some();
+    // ISO 32000-1 §8.7.4.5.5: each vertex in a Type 4 shading stream begins on a byte boundary
+    // (padded with 0 bits after the last color component if flag+coords+colors isn't a multiple of 8).
     let read_v = |br: &mut MeshBits<'_>| -> Option<MeshVertex> {
         let (x, y) = read_mesh_coord(br, bpc, decode[0], decode[1], decode[2], decode[3])?;
         let rgb = read_mesh_color(br, bpcomp, ncomp, &decode, cs, has_func)?;
+        br.align_byte();
         let (dx, dy) = ctm.transform(x, y);
         Some(MeshVertex { x: dx, y: dy, rgb })
     };

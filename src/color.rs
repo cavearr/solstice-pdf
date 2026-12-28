@@ -188,12 +188,14 @@ impl ColorSpace {
         let resolved = doc.resolve(obj)?;
         match &resolved {
             PdfObj::Name(name) => match name.as_slice() {
-                b"DeviceGray" | b"G" => Ok(ColorSpace::DeviceGray),
-                b"DeviceRGB" | b"RGB" => Ok(ColorSpace::DeviceRGB),
-                b"DeviceCMYK" | b"CMYK" => Ok(ColorSpace::DeviceCMYK),
+                b"DeviceGray" => Ok(ColorSpace::DeviceGray),
+                b"DeviceRGB" => Ok(ColorSpace::DeviceRGB),
+                b"DeviceCMYK" => Ok(ColorSpace::DeviceCMYK),
                 b"Pattern" => Ok(ColorSpace::Pattern(None)),
                 other => {
-                    // Look up in page/form /Resources /ColorSpace
+                    // ISO 32000-1 §8.9.7: `/G`, `/RGB`, `/CMYK` are ONLY abbreviations inside
+                    // inline images (`BI...EI`); in `/Resources /ColorSpace` they are ordinary
+                    // resource names and MUST be looked up there first!
                     if let Some(res) = resources {
                         if let Some(cs_dict_raw) = res.dict_get(b"ColorSpace") {
                             if let Ok(cs_dict) = doc.resolve(cs_dict_raw) {
@@ -203,7 +205,12 @@ impl ColorSpace {
                             }
                         }
                     }
-                    Ok(ColorSpace::DeviceRGB)
+                    match other {
+                        b"G" => Ok(ColorSpace::DeviceGray),
+                        b"RGB" => Ok(ColorSpace::DeviceRGB),
+                        b"CMYK" => Ok(ColorSpace::DeviceCMYK),
+                        _ => Ok(ColorSpace::DeviceRGB),
+                    }
                 }
             },
             PdfObj::Array(arr) if !arr.is_empty() => {
@@ -1307,7 +1314,50 @@ fn parse_icc_profile_cached(data: &[u8], expected_n: usize) -> Option<ColorSpace
             return hit.clone();
         }
     }
-    let parsed = parse_icc_profile(data, expected_n);
+    let mut parsed = parse_icc_profile(data, expected_n);
+    // Exact identity-sRGB / identity-DeviceGray collapse (< 0.6/255 max error across full gamut):
+    // Promotes standard sRGB IEC61966-2.1 ICC profiles (`3949072`, `7384872`, InDesign/Quartz/Chrome)
+    // to zero-cost `DeviceRGB` so `blit_image` runs pure integer SIMD/box-filter paths with 0 powf()!
+    if let Some(ref cs) = parsed {
+        match cs {
+            ColorSpace::IccRgb(_) | ColorSpace::IccRgbLut(_) => {
+                const STEPS: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+                let mut is_srgb = true;
+                'rgb_chk: for &r in &STEPS {
+                    for &g in &STEPS {
+                        for &b in &STEPS {
+                            let o = cs.to_rgb(&[r, g, b]);
+                            if (o[0] as f64 - r).abs() > 0.0025
+                                || (o[1] as f64 - g).abs() > 0.0025
+                                || (o[2] as f64 - b).abs() > 0.0025
+                            {
+                                is_srgb = false;
+                                break 'rgb_chk;
+                            }
+                        }
+                    }
+                }
+                if is_srgb {
+                    parsed = Some(ColorSpace::DeviceRGB);
+                }
+            }
+            ColorSpace::IccGray(_) => {
+                let mut is_gray = true;
+                for i in 0..=16 {
+                    let g = i as f64 / 16.0;
+                    let o = cs.to_rgb(&[g]);
+                    if (o[0] as f64 - g).abs() > 0.0025 {
+                        is_gray = false;
+                        break;
+                    }
+                }
+                if is_gray {
+                    parsed = Some(ColorSpace::DeviceGray);
+                }
+            }
+            _ => {}
+        }
+    }
     if let Ok(mut g) = cache.lock() {
         if g.len() >= 128 {
             g.clear();

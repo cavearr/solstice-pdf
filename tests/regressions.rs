@@ -1030,3 +1030,280 @@ fn regression_type1_unknown_encoding_preserves_builtin() {
         .count();
     assert!(dark > 500, "unknown /Encoding /NULL blanked font output: dark_px={dark}");
 }
+
+#[test]
+fn regression_indexed_image_with_smask_no_palette_index_averaging() {
+    // Models `0205580|1`: downscaled `/Indexed` 8-bit image with `/SMask`.
+    // Palette: index 0 = black [0,0,0], index 1 = RED [255,0,0], index 2 = white [255,255,255].
+    // Checkerboard of indices 0 and 2 must average to GRAY [~128, ~128, ~128], NEVER index 1 (RED)!
+    let (iw, ih) = (200usize, 200usize);
+    let mut idxs = Vec::with_capacity(iw * ih);
+    let mut smask = Vec::with_capacity(iw * ih);
+    for y in 0..ih {
+        for x in 0..iw {
+            idxs.push(if (x + y) & 1 == 0 { 0u8 } else { 2u8 });
+            smask.push(255u8);
+        }
+    }
+    let content = b"q 50 0 0 50 25 25 cm /Im1 Do Q";
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", content),
+        stream_obj(
+            "/Type /XObject /Subtype /Image /Width 200 /Height 200 /ColorSpace [/Indexed /DeviceRGB 2 <000000FF0000FFFFFF>] /BitsPerComponent 8 /SMask 6 0 R",
+            &idxs,
+        ),
+        stream_obj(
+            "/Type /XObject /Subtype /Image /Width 200 /Height 200 /ColorSpace /DeviceGray /BitsPerComponent 8",
+            &smask,
+        ),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    let mid = px_rgb(&pix, 50, 50);
+    let rg_diff = (mid[0] as i32 - mid[1] as i32).abs();
+    let rb_diff = (mid[0] as i32 - mid[2] as i32).abs();
+    assert!(
+        rg_diff <= 10 && rb_diff <= 10 && mid[0] >= 90 && mid[0] <= 170,
+        "Indexed + /SMask box filter averaged raw palette indices into wrong color: mid={mid:?}"
+    );
+}
+
+#[test]
+fn regression_knockout_nested_group_preserves_initial_backdrop_and_shape() {
+    // ISO 32000-1 §11.4.6 (`knockout_anidado`): nested non-isolated group `/B` inside knockout `/A`
+    // rendered at 400×400 (>= 32k px parallel f32 path!) must composite against `/A`'s initial backdrop
+    // (NOT `/A`'s earlier sibling!) and propagate `group_shape` so `/B` knocks out `/A`'s sibling!
+    // Left half: ca=0.5 over bg=[1,1,0] with encima=[0,0,1] -> [0.5, 0.5, 0.5] ([128,128,128]).
+    // Right half: Multiply over bg=[1,0.5,0.5] -> bg=[1,1,0] * encima=[0.5,0.5,1] -> [0.5, 0.5, 0] ([128,128,0]).
+    let content = b"1 1 0 rg 0 0 200 200 re f /A Do /M Do";
+    let form_a = b"1 0 0 rg 0 0 100 200 re f /B Do";
+    let form_b = b"/H gs 0 0 1 rg 0 0 100 200 re f";
+    let form_m = b"1 0 0 rg 100 0 100 200 re f /N Do";
+    let form_n = b"/H gs 0.5 0.5 1 rg 100 0 100 200 re f";
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /A 5 0 R /M 7 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", content),
+        stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency /K true >> /Resources << /XObject << /B 6 0 R >> >>", form_a),
+        stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency >> /Resources << /ExtGState << /H << /ca 0.5 >> >> >>", form_b),
+        stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency /K true >> /Resources << /XObject << /N 8 0 R >> >>", form_m),
+        stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency >> /Resources << /ExtGState << /H << /BM /Multiply >> >> >>", form_n),
+    ]);
+    // Render at 400px (triggers parallel f32 `fill_surface_solid` path >= 32,768 px!)
+    let pix = render_mem_pdf(pdf, 400);
+    let left = px_rgb(&pix, 100, 200);
+    let right = px_rgb(&pix, 300, 200);
+    assert!(
+        (left[0] as i32 - 128).abs() <= 3 && (left[1] as i32 - 128).abs() <= 3 && (left[2] as i32 - 128).abs() <= 3,
+        "nested knockout left (ca=0.5) regressed: got {left:?}, expected ~[128,128,128]"
+    );
+    assert!(
+        (right[0] as i32 - 128).abs() <= 3 && (right[1] as i32 - 128).abs() <= 3 && right[2] <= 3,
+        "nested knockout right (Multiply) regressed: got {right:?}, expected ~[128,128,0]"
+    );
+}
+
+#[test]
+fn regression_type4_shading_byte_aligned_vertices_bpf2() {
+    // ISO 32000-1 §8.7.4.5.5 (`malla_relleno`): Type 4 shading with `/BitsPerFlag 2` pads each
+    // 58-bit vertex (`2 + 16 + 16 + 24`) to a byte boundary (64 bits = 8 bytes).
+    let mut mesh = Vec::new();
+    let v = |x: u16, y: u16, rgb: [u8; 3]| -> [u8; 8] {
+        let n: u64 = ((x as u64) << 40)
+            | ((y as u64) << 24)
+            | ((rgb[0] as u64) << 16)
+            | ((rgb[1] as u64) << 8)
+            | (rgb[2] as u64);
+        (n << 6).to_be_bytes()
+    };
+    let c = [200u8, 80, 60];
+    for &(x, y) in &[
+        (0u16, 0u16), (65535, 0), (0, 65535),
+        (65535, 0), (65535, 65535), (0, 65535),
+    ] {
+        mesh.extend_from_slice(&v(x, y, c));
+    }
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Shading << /S 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", b"/S sh"),
+        stream_obj(
+            "/ShadingType 4 /ColorSpace /DeviceRGB /BitsPerFlag 2 /BitsPerCoordinate 16 /BitsPerComponent 8 /Decode [0 100 0 100 0 1 0 1 0 1]",
+            &mesh,
+        ),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    let mid = px_rgb(&pix, 50, 50);
+    assert!(
+        (mid[0] as i32 - 200).abs() <= 2 && (mid[1] as i32 - 80).abs() <= 2 && (mid[2] as i32 - 60).abs() <= 2,
+        "Type 4 /BitsPerFlag 2 byte-alignment regressed: mid={mid:?}"
+    );
+}
+
+#[test]
+fn regression_colorspace_resource_names_rgb_g_cmyk_not_inline_abbrevs() {
+    // ISO 32000-1 §8.9.7 (`nombre_abreviado`): `/RGB`, `/G`, `/CMYK` in `/Resources /ColorSpace`
+    // are ordinary resource names outside inline images (`BI...EI`) and MUST be looked up there!
+    let sep = "[/Separation /Una /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [0.2 0.8 0.4] /N 1 >>]";
+    let res = format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 90 90] /Resources << /ColorSpace << /RGB {sep} /G {sep} /CMYK {sep} >> >> /Contents 4 0 R >>"
+    );
+    let content = b"/RGB cs 1 scn 0 0 30 90 re f /G cs 1 scn 30 0 30 90 re f /CMYK cs 1 scn 60 0 30 90 re f";
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        res.into_bytes(),
+        stream_obj("", content),
+    ]);
+    let pix = render_mem_pdf(pdf, 90);
+    for (label, x) in [("RGB", 15), ("G", 45), ("CMYK", 75)] {
+        let c = px_rgb(&pix, x, 45);
+        assert!(
+            (c[0] as i32 - 51).abs() <= 3 && (c[1] as i32 - 204).abs() <= 3 && (c[2] as i32 - 102).abs() <= 3,
+            "ColorSpace /{label} in /Resources was shadowed by inline abbreviation: got {c:?}"
+        );
+    }
+}
+
+#[test]
+fn regression_ocmd_visibility_expression_overrides_ocgs() {
+    // ISO 32000-1 §8.11.2.2 (`ocmd_ve`): `/VE` takes precedence over `/OCGs` and `/P`.
+    // OCG 5 is ON, OCG 6 is OFF; M0 has `/OCGs [5 0 R] /VE [/Not 5 0 R]` -> HIDDEN!
+    // M1 has `/OCGs [6 0 R] /VE [/And 5 0 R [/Not 6 0 R]]` -> VISIBLE!
+    let content = b"1 1 1 rg 0 0 100 100 re f /OC /M0 BDC 1 0 0 rg 0 0 50 100 re f EMC /OC /M1 BDC 0 0 1 rg 50 0 50 100 re f EMC";
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R 6 0 R] /D << /BaseState /ON /OFF [6 0 R] >> >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Properties << /M0 7 0 R /M1 8 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", content),
+        b"<< /Type /OCG /Name (OnLayer) >>".to_vec(),
+        b"<< /Type /OCG /Name (OffLayer) >>".to_vec(),
+        b"<< /Type /OCMD /OCGs [5 0 R] /VE [/Not 5 0 R] >>".to_vec(),
+        b"<< /Type /OCMD /OCGs [6 0 R] /VE [/And 5 0 R [/Not 6 0 R]] >>".to_vec(),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    assert_eq!(px_rgb(&pix, 25, 50), [255, 255, 255], "/VE [/Not 5 0 R] must hide M0");
+    assert_eq!(px_rgb(&pix, 75, 50), [0, 0, 255], "/VE [/And 5 0 R [/Not 6 0 R]] must show M1");
+}
+
+#[test]
+fn regression_image_smask_supersedes_mask() {
+    // ISO 32000-1 §11.6.5.3 (`smask_manda`): when an image has BOTH `/SMask` and `/Mask`,
+    // `/SMask` takes precedence and `/Mask` (both color-key and stencil) MUST be ignored!
+    let img = vec![200u8, 60, 180].repeat(64);
+    let smask = vec![255u8; 64];
+    let stencil = vec![0xFFu8; 8]; // 1 = masked out if stencil were applied!
+    let content = b"0 1 0 rg 0 0 100 100 re f q 50 0 0 100 0 0 cm /I Do Q q 50 0 0 100 50 0 cm /J Do Q";
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /I 5 0 R /J 6 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", content),
+        stream_obj("/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Mask [200 200 60 60 180 180] /SMask 7 0 R", &img),
+        stream_obj("/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Mask 8 0 R /SMask 7 0 R", &img),
+        stream_obj("/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 8", &smask),
+        stream_obj("/Type /XObject /Subtype /Image /ImageMask true /Width 8 /Height 8 /BitsPerComponent 1", &stencil),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    assert_eq!(px_rgb(&pix, 25, 50), [200, 60, 180], "/SMask must ignore color-key /Mask");
+    assert_eq!(px_rgb(&pix, 75, 50), [200, 60, 180], "/SMask must ignore stencil /Mask");
+}
+
+#[test]
+fn regression_nonzero_opposite_winding_adjacent_pieces_no_seams() {
+    // Models `e_ajedrez`: adjacent checkerboard squares with alternating CW/CCW winding in one
+    // NonZero path (`f`) at fractional pixel boundaries MUST produce a solid fill with ZERO seam gaps!
+    let mut content = String::from("1 1 1 rg 0 0 100 100 re f 0 0 1 rg ");
+    let step = 3.3f64; // fractional pixel seams!
+    for j in 0..20 {
+        for i in 0..20 {
+            let x0 = 15.0 + i as f64 * step;
+            let y0 = 15.0 + j as f64 * step;
+            let x1 = x0 + step;
+            let y1 = y0 + step;
+            if (i + j) & 1 == 0 {
+                content.push_str(&format!("{x0:.3} {y0:.3} m {x1:.3} {y0:.3} l {x1:.3} {y1:.3} l {x0:.3} {y1:.3} l h "));
+            } else {
+                content.push_str(&format!("{x0:.3} {y0:.3} m {x0:.3} {y1:.3} l {x1:.3} {y1:.3} l {x1:.3} {y0:.3} l h "));
+            }
+        }
+    }
+    content.push_str("f");
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>".to_vec(),
+        stream_obj("", content.as_bytes()),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    // Every pixel well inside [15..81, 15..81] must be solid blue [0,0,255] with zero seam dropout!
+    for y in 25..75 {
+        for x in 25..75 {
+            let c = px_rgb(&pix, x, y);
+            assert!(
+                c[2] >= 250 && c[0] <= 5 && c[1] <= 5,
+                "opposite-winding NonZero seam gap at ({x},{y}): got {c:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn regression_type0_sampled_function_large_size_over_65536() {
+    // Models `e_muestras` (`clase == 2`): 1D Type 0 Sampled Function with `/Size [100000]` (> 65536!).
+    // Left half red [255,0,0], right half blue [0,0,255]; clamping `/Size` to 65536 would shift boundary!
+    let n = 100_000usize;
+    let mut samples = Vec::with_capacity(n * 3);
+    for i in 0..n {
+        if i < n / 2 {
+            samples.extend_from_slice(&[255, 0, 0]);
+        } else {
+            samples.extend_from_slice(&[0, 0, 255]);
+        }
+    }
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Shading << /S 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", b"/S sh"),
+        b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Extend [true true] /Function 6 0 R >>".to_vec(),
+        stream_obj("/FunctionType 0 /Domain [0 1] /Range [0 1 0 1 0 1] /Size [100000] /BitsPerSample 8", &samples),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    let left = px_rgb(&pix, 25, 50);
+    let mid_right = px_rgb(&pix, 60, 50);
+    assert!(left[0] > 240 && left[2] < 15, "Type 0 /Size [100000] left wrong: {left:?}");
+    assert!(mid_right[2] > 240 && mid_right[0] < 15, "Type 0 /Size [100000] right shifted by 65536 clamp: {mid_right:?}");
+}
+
+#[test]
+fn regression_cmap_200k_codespace_ranges_fast_decode() {
+    // Models `codigos_rangos`: CMap with 50,000 codespace ranges + 50,000 char decode must run in < 100 ms!
+    let mut raw = String::from("begincmap\n");
+    for chunk in 0..500 {
+        raw.push_str("100 begincodespacerange\n");
+        for k in 0..100 {
+            let v = 0x0100_0000u32 + 2 * (chunk * 100 + k);
+            raw.push_str(&format!("<{v:08X}> <{v:08X}>\n"));
+        }
+        raw.push_str("endcodespacerange\n");
+    }
+    raw.push_str("1 begincodespacerange\n<0000> <00FF>\nendcodespacerange\n");
+    raw.push_str("1 begincidrange\n<0000> <00FF> 0\nendcidrange\nendcmap\n");
+    let t0 = Instant::now();
+    let cm = solstice_pdf::font::cmap::CMap::parse(raw.as_bytes());
+    let mut input = Vec::with_capacity(100_000);
+    for _ in 0..50_000 {
+        input.push(0x00);
+        input.push(0x24);
+    }
+    let out = cm.decode_cids(&input);
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(out.len(), 50_000);
+    assert_eq!(out[0], (0x24, 0x24));
+    assert!(ms < 500.0, "CMap 50k codespace ranges decode took {ms:.1} ms (O(N*M) regression!)");
+}

@@ -28,6 +28,9 @@ pub struct CMap {
     pub wmode: u8, // 0 = horizontal, 1 = vertical
     pub is_identity: bool,
     pub codespaces: Vec<CodeSpaceRange>,
+    /// Sorted, merged non-overlapping `(lo, hi)` codespace ranges indexed by `nbytes - 1` (`0..4`),
+    /// enabling O(log N) lookup even on hostile 200k-range CMaps (`codigos_rangos`).
+    pub codespaces_by_len: [Vec<(u32, u32)>; 4],
     pub cid_chars: HashMap<(usize, u32), u32>,
     pub cid_ranges: Vec<CidRange>,
     /// Optional parent CMap name referenced via `/Name usecmap` (ISO 32000-1 §9.7.5.2).
@@ -51,7 +54,7 @@ fn decode_utf16be_hex(nbytes: usize, val: u32) -> u32 {
 
 impl CMap {
     pub fn identity_h() -> Self {
-        Self {
+        let mut cm = Self {
             wmode: 0,
             is_identity: true,
             codespaces: vec![CodeSpaceRange {
@@ -59,14 +62,17 @@ impl CMap {
                 lo: 0,
                 hi: 0xffff,
             }],
+            codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             cid_chars: HashMap::new(),
             cid_ranges: Vec::new(),
             use_cmap: None,
-        }
+        };
+        cm.finalize_ranges();
+        cm
     }
 
     pub fn identity_v() -> Self {
-        Self {
+        let mut cm = Self {
             wmode: 1,
             is_identity: true,
             codespaces: vec![CodeSpaceRange {
@@ -74,16 +80,19 @@ impl CMap {
                 lo: 0,
                 hi: 0xffff,
             }],
+            codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             cid_chars: HashMap::new(),
             cid_ranges: Vec::new(),
             use_cmap: None,
-        }
+        };
+        cm.finalize_ranges();
+        cm
     }
 
     /// Predefined UTF-16BE CJK CMap (`UniJIS-UTF16-H/V`, `UniGB-UTF16-H/V`, `UniCNS-UTF16-H/V`, `UniKS-UTF16-H/V`):
     /// handles both 2-byte BMP codes and 4-byte UTF-16BE surrogate pairs (`A2-ALTO-08` & `A2-MEDIO-12`).
     pub fn utf16_cjk(vertical: bool) -> Self {
-        Self {
+        let mut cm = Self {
             wmode: if vertical { 1 } else { 0 },
             is_identity: true,
             codespaces: vec![
@@ -91,10 +100,13 @@ impl CMap {
                 CodeSpaceRange { len: 2, lo: 0xE000, hi: 0xFFFF },
                 CodeSpaceRange { len: 4, lo: 0xD800DC00, hi: 0xDBFFDFFF },
             ],
+            codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             cid_chars: HashMap::new(),
             cid_ranges: Vec::new(),
             use_cmap: None,
-        }
+        };
+        cm.finalize_ranges();
+        cm
     }
 
     /// Predefined 1-byte ASCII + 2-byte EUC/GBK/Big5/UHC CJK CMap (`A2-ALTO-08`):
@@ -109,6 +121,7 @@ impl CMap {
                 CodeSpaceRange { len: 1, lo: 0x00, hi: 0x80 },
                 CodeSpaceRange { len: 2, lo: hi_lo, hi: hi_hi },
             ],
+            codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             cid_chars: HashMap::new(),
             cid_ranges: vec![
                 CidRange {
@@ -181,6 +194,7 @@ impl CMap {
             wmode: if vertical { 1 } else { 0 },
             is_identity: false,
             codespaces,
+            codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             cid_chars,
             cid_ranges,
             use_cmap: None,
@@ -194,6 +208,7 @@ impl CMap {
             wmode: 0,
             is_identity: false,
             codespaces: Vec::new(),
+            codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             cid_chars: HashMap::new(),
             cid_ranges: Vec::new(),
             use_cmap: None,
@@ -479,6 +494,44 @@ impl CMap {
 
     pub fn finalize_ranges(&mut self) {
         self.cid_ranges.sort_by_key(|r| (r.len, r.lo));
+        let mut by_len: [Vec<(u32, u32)>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for cs in &self.codespaces {
+            if cs.len >= 1 && cs.len <= 4 && cs.lo <= cs.hi {
+                by_len[cs.len - 1].push((cs.lo, cs.hi));
+            }
+        }
+        for v in &mut by_len {
+            if v.len() > 1 {
+                v.sort_unstable();
+                let mut merged: Vec<(u32, u32)> = Vec::with_capacity(v.len());
+                for &(lo, hi) in v.iter() {
+                    if let Some(last) = merged.last_mut() {
+                        if lo <= last.1.saturating_add(1) {
+                            if hi > last.1 {
+                                last.1 = hi;
+                            }
+                            continue;
+                        }
+                    }
+                    merged.push((lo, hi));
+                }
+                *v = merged;
+            }
+        }
+        self.codespaces_by_len = by_len;
+    }
+
+    #[inline]
+    fn in_codespace(&self, nbytes: usize, val: u32) -> bool {
+        if !(1..=4).contains(&nbytes) {
+            return false;
+        }
+        let ranges = &self.codespaces_by_len[nbytes - 1];
+        if ranges.is_empty() {
+            return false;
+        }
+        let pos = ranges.partition_point(|&(lo, _)| lo <= val);
+        pos > 0 && val <= ranges[pos - 1].1
     }
 
     #[inline]
@@ -541,11 +594,7 @@ impl CMap {
                 for k in 0..nbytes {
                     val = (val << 8) | (bytes[i + k] as u32);
                 }
-                if self
-                    .codespaces
-                    .iter()
-                    .any(|cs| cs.len == nbytes && val >= cs.lo && val <= cs.hi)
-                {
+                if self.in_codespace(nbytes, val) {
                     matched = Some((nbytes, val));
                     break;
                 }

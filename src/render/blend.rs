@@ -600,6 +600,25 @@ impl Surface {
                 buf.fill([0.0, 0.0, 0.0, 0.0]);
             }
             buf
+        } else if parent.knockout {
+            // ISO 32000-1 §11.4.6: A nested non-isolated group inside a knockout parent group
+            // MUST inherit the parent knockout group's INITIAL backdrop `C_0` (NOT `parent.pixels`,
+            // which already contains earlier sibling elements that this nested group knocks out!).
+            if let Some(ref b0) = parent.initial_backdrop {
+                let mut buf = Vec::with_capacity(n);
+                unsafe {
+                    buf.set_len(n);
+                }
+                let pw = parent.width;
+                let src_sl = b0.as_slice();
+                for dy in 0..gh {
+                    let src_off = (y0 + dy) * pw + x0;
+                    buf[dy * gw..(dy + 1) * gw].copy_from_slice(&src_sl[src_off..src_off + gw]);
+                }
+                buf
+            } else {
+                vec![[0.0, 0.0, 0.0, 0.0]; n]
+            }
         } else if let Some(bg) = parent.pending_bg {
             let mut buf = Vec::with_capacity(n);
             unsafe {
@@ -701,10 +720,17 @@ impl Surface {
             }
             buf
         };
-        // Only knockout non-isolated groups need a dedicated `initial_backdrop` copy during child
-        // execution; non-knockout groups read `b0` directly from the frozen parent in `composite_group_cropped`!
-        let initial_backdrop = if knockout && !isolated {
+        // Knockout groups AND non-isolated children of knockout groups need an explicit
+        // `initial_backdrop` copy (the latter removes the parent's initial backdrop `C_0`,
+        // not `parent.pixels`!). Non-knockout children of non-knockout parents read `b0`
+        // directly from the frozen parent in `composite_group_cropped`!
+        let initial_backdrop = if (knockout || parent.knockout) && !isolated {
             Some(pixels.clone())
+        } else {
+            None
+        };
+        let group_shape = if parent.knockout {
+            Some(vec![0.0f32; n])
         } else {
             None
         };
@@ -742,7 +768,7 @@ impl Surface {
             pixels,
             rgb8: None,
             initial_backdrop,
-            group_shape: None,
+            group_shape,
             group_alpha,
             isolated,
             knockout,
@@ -1185,11 +1211,31 @@ impl Surface {
         }
 
         if child.isolated {
+            let cgs_opt = child.group_shape.as_deref();
             for dy in 0..ch {
                 let crow = dy * cw;
                 let prow = (oy + dy) * pw + ox;
                 for dx in 0..cw {
-                    let cp = child.pixels[crow + dx];
+                    let cidx = crow + dx;
+                    let cp = child.pixels[cidx];
+                    if self.knockout {
+                        if let Some(cgs) = cgs_opt {
+                            let f_g = cgs[cidx].clamp(0.0, 1.0);
+                            if f_g <= 1e-6 {
+                                continue;
+                            }
+                            let q_child = (cp[3] / f_g).clamp(0.0, 1.0);
+                            self.composite_pixel(
+                                prow + dx,
+                                [cp[0], cp[1], cp[2]],
+                                f_g,
+                                q_child * group_opacity,
+                                mode,
+                                smask,
+                            );
+                            continue;
+                        }
+                    }
                     if cp[3] > 0.0 {
                         self.composite_pixel(
                             prow + dx,
@@ -1207,6 +1253,7 @@ impl Surface {
                 return;
             };
             let b0_opt = child.initial_backdrop.as_deref();
+            let cgs_opt = child.group_shape.as_deref();
             if b0_opt.is_none() {
                 self.promote_to_f32();
             }
@@ -1216,10 +1263,37 @@ impl Surface {
                 for dx in 0..cw {
                     let cidx = crow + dx;
                     let a_g = ga_buf[cidx];
+                    let pidx = prow + dx;
+                    if self.knockout {
+                        if let Some(cgs) = cgs_opt {
+                            let f_g = cgs[cidx].clamp(0.0, 1.0);
+                            if f_g <= 1e-6 {
+                                continue;
+                            }
+                            let q_child = (a_g / f_g).clamp(0.0, 1.0);
+                            let cg = if a_g > 1e-6 {
+                                let cn = child.pixels[cidx];
+                                let b0 = match b0_opt {
+                                    Some(b0_buf) => b0_buf[cidx],
+                                    None => self.pixels[pidx],
+                                };
+                                let a_0 = b0[3];
+                                let factor = (a_0 / a_g) - a_0;
+                                [
+                                    (cn[0] + (cn[0] - b0[0]) * factor).clamp(0.0, 1.0),
+                                    (cn[1] + (cn[1] - b0[1]) * factor).clamp(0.0, 1.0),
+                                    (cn[2] + (cn[2] - b0[2]) * factor).clamp(0.0, 1.0),
+                                ]
+                            } else {
+                                [0.0, 0.0, 0.0]
+                            };
+                            self.composite_pixel(pidx, cg, f_g, q_child * group_opacity, mode, smask);
+                            continue;
+                        }
+                    }
                     if a_g <= 1e-6 {
                         continue;
                     }
-                    let pidx = prow + dx;
                     let cn = child.pixels[cidx];
                     let b0 = match b0_opt {
                         Some(b0_buf) => b0_buf[cidx],

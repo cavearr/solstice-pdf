@@ -236,7 +236,7 @@ impl PdfFunction {
                     .unwrap_or_default();
                 let size: Vec<usize> = size_arr
                     .iter()
-                    .map(|o| doc.resolve(o).ok().and_then(|r| r.as_i64()).unwrap_or(1).clamp(1, 65536) as usize)
+                    .map(|o| doc.resolve(o).ok().and_then(|r| r.as_i64()).unwrap_or(1).clamp(1, 16_777_216) as usize)
                     .collect();
                 let bps = resolved
                     .dict_get(b"BitsPerSample")

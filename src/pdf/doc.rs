@@ -378,6 +378,15 @@ impl Document {
     }
 
     fn eval_ocmd(&self, dict: &PdfObj) -> bool {
+        // ISO 32000-1 §8.11.2.2 Table 97: if `/VE` (Visibility Expression) is present,
+        // it takes precedence over `/OCGs` and `/P`.
+        if let Some(ve_raw) = dict.dict_get(b"VE") {
+            let mut memo: HashMap<u32, bool> = HashMap::new();
+            let mut budget: usize = 16_384;
+            if let Some(vis) = self.eval_ve(ve_raw, 0, &mut memo, &mut budget) {
+                return vis;
+            }
+        }
         let policy = dict
             .dict_get(b"P")
             .and_then(|o| o.as_name())
@@ -418,6 +427,91 @@ impl Document {
             b"AllOff" => states.iter().all(|&v| !v),
             b"AnyOff" => states.iter().any(|&v| !v),
             _ => true,
+        }
+    }
+
+    /// Evaluate an ISO 32000-1 §8.11.2.2 Table 97 `/VE` (Visibility Expression) array:
+    /// `[/And ...]`, `[/Or ...]`, `[/Not expr]`, with indirect OCG refs or nested `/VE` arrays.
+    /// Bounded by recursion depth, node budget, and indirect-object memoization against DAG bombs (`ve_ramas`).
+    fn eval_ve(
+        &self,
+        obj: &PdfObj,
+        depth: usize,
+        memo: &mut HashMap<u32, bool>,
+        budget: &mut usize,
+    ) -> Option<bool> {
+        if depth > 64 || *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+
+        if let Some((n, _)) = obj.as_ref() {
+            if let Some(&cached) = memo.get(&n) {
+                return Some(cached);
+            }
+            let Ok(resolved) = self.get_object(n) else {
+                return Some(true);
+            };
+            let res = if resolved.as_array().is_some() {
+                self.eval_ve_array(&resolved, depth, memo, budget)
+            } else {
+                Some(self.is_ocg_visible(n))
+            };
+            if let Some(v) = res {
+                memo.insert(n, v);
+            }
+            return res;
+        }
+        if obj.as_array().is_some() {
+            return self.eval_ve_array(obj, depth, memo, budget);
+        }
+        None
+    }
+
+    fn eval_ve_array(
+        &self,
+        arr_obj: &PdfObj,
+        depth: usize,
+        memo: &mut HashMap<u32, bool>,
+        budget: &mut usize,
+    ) -> Option<bool> {
+        let arr = arr_obj.as_array()?;
+        let op = arr.first()?.as_name()?;
+        match op {
+            b"Not" => {
+                if let Some(arg) = arr.get(1) {
+                    self.eval_ve(arg, depth + 1, memo, budget).map(|v| !v)
+                } else {
+                    Some(true)
+                }
+            }
+            b"And" => {
+                for item in &arr[1..] {
+                    if *budget == 0 {
+                        return Some(true);
+                    }
+                    if let Some(v) = self.eval_ve(item, depth + 1, memo, budget) {
+                        if !v {
+                            return Some(false);
+                        }
+                    }
+                }
+                Some(true)
+            }
+            b"Or" => {
+                for item in &arr[1..] {
+                    if *budget == 0 {
+                        return Some(true);
+                    }
+                    if let Some(v) = self.eval_ve(item, depth + 1, memo, budget) {
+                        if v {
+                            return Some(true);
+                        }
+                    }
+                }
+                Some(false)
+            }
+            _ => None,
         }
     }
 
@@ -1408,7 +1502,7 @@ impl Document {
             return None;
         }
         let raw = self.stream_raw_bytes(st);
-        if raw.len() < 4 * 1024 * 1024 {
+        if raw.len() < 1024 * 1024 {
             return None;
         }
         let kind = self.flate_wrapper_kind(st)?;

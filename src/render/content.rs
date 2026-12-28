@@ -23,7 +23,7 @@ use crate::render::raster::{
     DeferredClipFill, DeferredDashLayer, FillRule,
 };
 use crate::render::state::{ClipMask, GraphicsState, Matrix, MAX_GSTATE_DEPTH};
-use crate::render::{CachedFormSurface, CachedGlyphMask, CompactStamp, RenderCache};
+use crate::render::{CachedFormSurface, CachedGlyphMask, CompactStamp, FxHashMap, RenderCache};
 
 const MAX_FORM_DEPTH: usize = 32;
 const MAX_IMAGE_PIXELS: u64 = 64_000_000; // cap for materialized images (gigapixel uses streaming!)
@@ -90,11 +90,27 @@ pub struct Interpreter<'a> {
     /// Persistent pooled per-worker `(area, delta)` buffers for parallel giant-path strokes
     /// (eliminates repeated 80 MB kernel page-faults + `munmap`s across multi-LOD map layers!).
     pub stroke_pool: Vec<(Vec<f32>, Vec<f32>)>,
-    /// Deferred display-list commands (`Fill`, `Stroke`, `GlyphBlit`) for 10-core parallel
-    /// geometry prep + 64-row L2-cache horizontal band rasterization & compositing!
+    /// Deferred display-list commands (`Fill`, `Stroke`, `GlyphBlit`, `DeferredGlyph`) for 10-core parallel
+    /// cold glyph rasterization + geometry prep + 64-row L2-cache horizontal band compositing!
     fill_batch: Vec<BandCmd>,
+    /// Deduplicated cold glyph rasterization jobs resolved in parallel in Stage 0 of `flush_fill_batch()`.
+    pending_glyphs: Vec<PendingGlyphJob>,
+    pending_glyph_idx: FxHashMap<(u64, u32, i32, i32, u8, u8), usize>,
     /// Active speculative purity/state-dependency tracker during parallel worker execution.
     pub spec: Option<SpecGuard>,
+}
+
+struct PendingGlyphJob {
+    mkey: (u64, u32, i32, i32, u8, u8),
+    font: Arc<PdfFont>,
+    key_id: u32,
+    is_type0: bool,
+    sx: f64,
+    sy: f64,
+    off_x: f64,
+    off_y: f64,
+    flat_tol: f64,
+    faux_bold: Option<(f64, u8, u8, f64)>,
 }
 
 enum BandCmd {
@@ -131,10 +147,20 @@ enum BandCmd {
         opacity: f32,
         clip: Option<Arc<ClipMask>>,
     },
+    DeferredGlyph {
+        job_idx: usize,
+        ix: i32,
+        iy: i32,
+        bbox: [usize; 4],
+        rgb: [f32; 3],
+        opacity: f32,
+        clip: Option<Arc<ClipMask>>,
+    },
 }
 
 struct WaveExecState {
     layer_pool: Vec<(Vec<[f32; 4]>, usize, usize)>,
+    disk_pool: Vec<(Vec<u64>, [usize; 4])>,
     tail_buf: Vec<u8>,
     carry_pure: Vec<Vec<u8>>,
     fonts_warmed: bool,
@@ -144,6 +170,7 @@ impl WaveExecState {
     fn new() -> Self {
         Self {
             layer_pool: Vec::new(),
+            disk_pool: Vec::new(),
             tail_buf: Vec::new(),
             carry_pure: Vec::new(),
             fonts_warmed: false,
@@ -251,6 +278,8 @@ impl<'a> Interpreter<'a> {
             str_scratch: Vec::with_capacity(128),
             stroke_pool: Vec::new(),
             fill_batch: Vec::new(),
+            pending_glyphs: Vec::new(),
+            pending_glyph_idx: FxHashMap::default(),
             spec: None,
         };
         let use_wave_pipeline = crate::pool::num_threads() >= 2 && wpx * hpx <= 4_000_000;
@@ -352,17 +381,21 @@ impl<'a> Interpreter<'a> {
                 }
             }
             if chunks.len() == 1 {
+                interp.preparse_invoked_fonts(&chunks[0], &page.resources);
                 interp.predecode_invoked_images(&chunks[0], &page.resources);
                 interp.execute_stream(&chunks[0], &page.resources)?;
             } else if chunks.len() >= 2 {
+                interp.preparse_invoked_fonts(&chunks[0], &page.resources);
                 interp.execute_stream_chunks(&mut chunks, &page.resources)?;
             }
         } else {
             let mut chunks = doc.read_page_content_chunks(page, 1536 * 1024 * 1024)?;
             if chunks.len() == 1 {
+                interp.preparse_invoked_fonts(&chunks[0], &page.resources);
                 interp.predecode_invoked_images(&chunks[0], &page.resources);
                 interp.execute_stream(&chunks[0], &page.resources)?;
             } else if chunks.len() >= 2 {
+                interp.preparse_invoked_fonts(&chunks[0], &page.resources);
                 interp.execute_stream_chunks(&mut chunks, &page.resources)?;
             }
         }
@@ -395,17 +428,58 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    /// 10-core parallel geometry prep + 64-row L2-cache horizontal band rasterization and
-    /// exact painter's-order compositing for queued fills, strokes, and glyph mask blits.
+    /// 10-core parallel cold glyph rasterization + geometry prep + 64-row L2-cache horizontal band
+    /// rasterization and exact painter's-order compositing for queued fills, strokes, and glyph masks.
     fn flush_fill_batch(&mut self) {
-        if self.fill_batch.is_empty() {
+        if self.fill_batch.is_empty() && self.pending_glyphs.is_empty() {
             return;
         }
         let items = std::mem::take(&mut self.fill_batch);
+        let pjobs = std::mem::take(&mut self.pending_glyphs);
+        self.pending_glyph_idx.clear();
         self.surface.ensure_bg();
         let w = self.surface.width;
         let h = self.surface.height;
         let flat_tol = if w.max(h) > 2000 { 0.32 } else { 0.20 };
+
+        // Stage 0: Resolve all unique cold glyph masks in parallel across all CPU cores (lock-free chunks!)
+        let resolved_masks: Vec<Arc<CachedGlyphMask>> = if pjobs.is_empty() {
+            Vec::new()
+        } else {
+            let nj = pjobs.len();
+            let mut out: Vec<Option<Arc<CachedGlyphMask>>> = vec![None; nj];
+            let pjobs_ref = &pjobs;
+            if nj >= 8 && crate::pool::available_threads() >= 2 {
+                let nt = crate::pool::available_threads().min(nj);
+                let chunk = ((nj + nt - 1) / nt).max(1);
+                crate::pool::parallel_chunks_mut(&mut out, chunk, |bi, sl| {
+                    let base = bi * chunk;
+                    let mut local_subs = Vec::with_capacity(8);
+                    for (j, slot) in sl.iter_mut().enumerate() {
+                        let job = &pjobs_ref[base + j];
+                        *slot = Some(rasterize_pending_glyph(job, &mut local_subs));
+                    }
+                });
+            } else {
+                let mut subs = std::mem::take(&mut self.flat_scratch);
+                for (j, slot) in out.iter_mut().enumerate() {
+                    *slot = Some(rasterize_pending_glyph(&pjobs_ref[j], &mut subs));
+                }
+                self.flat_scratch = subs;
+            }
+            let mut vec = Vec::with_capacity(nj);
+            for (job, opt) in pjobs.into_iter().zip(out.into_iter()) {
+                let mask = opt.unwrap_or_else(|| {
+                    Arc::new(CachedGlyphMask { dx: 0, dy: 0, w: 0, h: 0, cov: Vec::new() })
+                });
+                if self.cache.glyph_masks.len() < 16384 {
+                    self.cache.charge_bytes(mask.cov.len() + 64);
+                    self.cache.glyph_masks.insert(job.mkey, Arc::clone(&mask));
+                }
+                vec.push(mask);
+            }
+            vec
+        };
 
         // Fast single-item / f32-surface fallback (zero thread-pool dispatch overhead!)
         if items.len() == 1 || self.surface.rgb8.is_none() || crate::pool::available_threads() < 2 {
@@ -434,37 +508,19 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                     BandCmd::GlyphBlit { mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, clip } => {
-                        let mr_start = (dy_lo as i64 - gy0) as usize;
-                        let mc_start = (dx_lo as i64 - gx0) as usize;
-                        let vis_w = dx_hi - dx_lo;
-                        let vis_h = dy_hi - dy_lo;
-                        let sr_u8 = (rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                        let sg_u8 = (rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                        let sb_u8 = (rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                        const INV255: f32 = 1.0 / 255.0;
-                        if let Some(ref mut rgb8) = self.surface.rgb8 {
-                            for dr in 0..vis_h {
-                                let py = dy_lo + dr;
-                                let srow = py * w;
-                                let mrow = (mr_start + dr) * mask.w + mc_start;
-                                for dc in 0..vis_w {
-                                    let c8 = mask.cov[mrow + dc];
-                                    if c8 == 0 { continue; }
-                                    let px = dx_lo + dc;
-                                    let mut a_s = (c8 as f32 * INV255 * opacity).clamp(0.0, 1.0);
-                                    if let Some(ref cl) = clip {
-                                        a_s *= cl.alpha_at(px, py);
-                                        if a_s <= 1e-6 { continue; }
-                                    }
-                                    let off = (srow + px) * 3;
-                                    if a_s >= 0.99999 {
-                                        rgb8[off] = sr_u8;
-                                        rgb8[off + 1] = sg_u8;
-                                        rgb8[off + 2] = sb_u8;
-                                    } else {
-                                        blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
-                                    }
-                                }
+                        blit_glyph_mask_serial(&mut self.surface, &mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, clip.as_deref());
+                    }
+                    BandCmd::DeferredGlyph { job_idx, ix, iy, bbox, rgb, opacity, clip } => {
+                        let mask = &resolved_masks[job_idx];
+                        if mask.w > 0 && mask.h > 0 {
+                            let gx0 = (ix as i64).saturating_add(mask.dx as i64);
+                            let gy0 = (iy as i64).saturating_add(mask.dy as i64);
+                            let dy_lo = gy0.max(bbox[1] as i64).min(bbox[3] as i64) as usize;
+                            let dy_hi = gy0.saturating_add(mask.h as i64).max(bbox[1] as i64).min(bbox[3] as i64) as usize;
+                            let dx_lo = gx0.max(bbox[0] as i64).min(bbox[2] as i64) as usize;
+                            let dx_hi = gx0.saturating_add(mask.w as i64).max(bbox[0] as i64).min(bbox[2] as i64) as usize;
+                            if dy_lo < dy_hi && dx_lo < dx_hi {
+                                blit_glyph_mask_serial(&mut self.surface, mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, clip.as_deref());
                             }
                         }
                     }
@@ -509,92 +565,197 @@ impl<'a> Interpreter<'a> {
             },
         }
 
-        // Stage 1: Flatten / stroke geometry & compute tight clamped pixel bboxes in parallel on 10 cores!
+        // Stage 1: Flatten / stroke geometry & compute tight clamped pixel bboxes (lock-free, zero Mutexes!)
         let n = items.len();
-        let prep_slots: Vec<std::sync::Mutex<Option<PrepCmd>>> =
-            (0..n).map(|_| std::sync::Mutex::new(None)).collect();
-        let items_ref = &items;
-        let prep_ref = &prep_slots;
+        let geom_count = items
+            .iter()
+            .filter(|c| matches!(c, BandCmd::Fill { .. } | BandCmd::Stroke { .. }))
+            .count();
 
-        let prep_one = |i: usize| {
-            let cmd = &items_ref[i];
-            let res = match cmd {
-                BandCmd::Fill { path, ctm, rule, rgb, opacity, clip, clip_bbox } => {
-                    if path.ops.len() <= 6 {
-                        if let Some([rx0, ry0, rx1, ry1]) = extract_axis_aligned_rect(path, *ctm) {
-                            let bx0 = (rx0.floor().max(0.0) as usize).max(clip_bbox[0]).min(clip_bbox[2]);
-                            let by0 = (ry0.floor().max(0.0) as usize).max(clip_bbox[1]).min(clip_bbox[3]);
-                            let bx1 = (rx1.ceil().max(0.0) as usize).max(bx0).min(clip_bbox[2]);
-                            let by1 = (ry1.ceil().max(0.0) as usize).max(by0).min(clip_bbox[3]);
-                            if bx0 < bx1 && by0 < by1 {
-                                Some(PrepCmd::Rect {
-                                    rx0, ry0, rx1, ry1,
-                                    rgb: *rgb, opacity: *opacity, clip: clip.clone(),
-                                    bbox: [bx0, by0, bx1, by1],
+        let mut cmds: Vec<PrepCmd> = Vec::with_capacity(n);
+        let mut min_y = h;
+        let mut max_y = 0usize;
+
+        if geom_count < 4 {
+            // Fast zero-Mutex, zero-Arc::clone move path for glyph-dominated batches (`@4000` text!)
+            let mut subs_scratch = std::mem::take(&mut self.flat_scratch);
+            for cmd in items {
+                let res = match cmd {
+                    BandCmd::Fill { path, ctm, rule, rgb, opacity, clip, clip_bbox } => {
+                        if path.ops.len() <= 6 {
+                            if let Some([rx0, ry0, rx1, ry1]) = extract_axis_aligned_rect(&path, ctm) {
+                                let bx0 = (rx0.floor().max(0.0) as usize).max(clip_bbox[0]).min(clip_bbox[2]);
+                                let by0 = (ry0.floor().max(0.0) as usize).max(clip_bbox[1]).min(clip_bbox[3]);
+                                let bx1 = (rx1.ceil().max(0.0) as usize).max(bx0).min(clip_bbox[2]);
+                                let by1 = (ry1.ceil().max(0.0) as usize).max(by0).min(clip_bbox[3]);
+                                if bx0 < bx1 && by0 < by1 {
+                                    Some(PrepCmd::Rect {
+                                        rx0, ry0, rx1, ry1,
+                                        rgb, opacity, clip,
+                                        bbox: [bx0, by0, bx1, by1],
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                flatten_path_into(&path, ctm, flat_tol, &mut subs_scratch);
+                                let subs = std::mem::take(&mut subs_scratch);
+                                subpaths_clamped_bbox(&subs, clip_bbox).map(|bbox| PrepCmd::Poly {
+                                    subs, rule, analytical: false, rgb, opacity, clip, bbox,
+                                })
+                            }
+                        } else {
+                            flatten_path_into(&path, ctm, flat_tol, &mut subs_scratch);
+                            let subs = std::mem::take(&mut subs_scratch);
+                            subpaths_clamped_bbox(&subs, clip_bbox).map(|bbox| PrepCmd::Poly {
+                                subs, rule, analytical: false, rgb, opacity, clip, bbox,
+                            })
+                        }
+                    }
+                    BandCmd::Stroke { path, ctm, lw_px, cap, join, miter, rgb, opacity, clip, clip_bbox } => {
+                        flatten_path_into(&path, ctm, 0.15, &mut subs_scratch);
+                        let polys = stroke_to_polygons(&subs_scratch, lw_px, cap, join, miter);
+                        subpaths_clamped_bbox(&polys, clip_bbox).map(|bbox| PrepCmd::Poly {
+                            subs: polys, rule: FillRule::NonZero, analytical: true,
+                            rgb, opacity, clip, bbox,
+                        })
+                    }
+                    BandCmd::GlyphBlit { mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, clip } => {
+                        Some(PrepCmd::Glyph {
+                            mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, clip,
+                        })
+                    }
+                    BandCmd::DeferredGlyph { job_idx, ix, iy, bbox, rgb, opacity, clip } => {
+                        let mask = &resolved_masks[job_idx];
+                        if mask.w > 0 && mask.h > 0 {
+                            let gx0 = (ix as i64).saturating_add(mask.dx as i64);
+                            let gy0 = (iy as i64).saturating_add(mask.dy as i64);
+                            let dy_lo = gy0.max(bbox[1] as i64).min(bbox[3] as i64) as usize;
+                            let dy_hi = gy0.saturating_add(mask.h as i64).max(bbox[1] as i64).min(bbox[3] as i64) as usize;
+                            let dx_lo = gx0.max(bbox[0] as i64).min(bbox[2] as i64) as usize;
+                            let dx_hi = gx0.saturating_add(mask.w as i64).max(bbox[0] as i64).min(bbox[2] as i64) as usize;
+                            if dy_lo < dy_hi && dx_lo < dx_hi {
+                                Some(PrepCmd::Glyph {
+                                    mask: Arc::clone(mask),
+                                    gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi,
+                                    rgb, opacity, clip,
                                 })
                             } else {
                                 None
                             }
                         } else {
-                            let subs = flatten_path(path, *ctm, flat_tol);
-                            subpaths_clamped_bbox(&subs, *clip_bbox).map(|bbox| PrepCmd::Poly {
-                                subs, rule: *rule, analytical: false,
+                            None
+                        }
+                    }
+                };
+                if let Some(c) = res {
+                    let (cy0, cy1) = match &c {
+                        PrepCmd::Poly { bbox, .. } | PrepCmd::Rect { bbox, .. } => (bbox[1], bbox[3]),
+                        PrepCmd::Glyph { dy_lo, dy_hi, .. } => (*dy_lo, *dy_hi),
+                    };
+                    if cy0 < cy1 {
+                        if cy0 < min_y { min_y = cy0; }
+                        if cy1 > max_y { max_y = cy1; }
+                        cmds.push(c);
+                    }
+                }
+            }
+            self.flat_scratch = subs_scratch;
+        } else {
+            let mut prep_slots: Vec<Option<PrepCmd>> = (0..n).map(|_| None).collect();
+            let items_ref = &items;
+            let resolved_ref = &resolved_masks;
+            let nt = crate::pool::available_threads().min(n);
+            let chunk = ((n + nt - 1) / nt).max(1);
+            crate::pool::parallel_chunks_mut(&mut prep_slots, chunk, |bi, sl| {
+                let base = bi * chunk;
+                for (j, slot) in sl.iter_mut().enumerate() {
+                    let cmd = &items_ref[base + j];
+                    *slot = match cmd {
+                        BandCmd::Fill { path, ctm, rule, rgb, opacity, clip, clip_bbox } => {
+                            if path.ops.len() <= 6 {
+                                if let Some([rx0, ry0, rx1, ry1]) = extract_axis_aligned_rect(path, *ctm) {
+                                    let bx0 = (rx0.floor().max(0.0) as usize).max(clip_bbox[0]).min(clip_bbox[2]);
+                                    let by0 = (ry0.floor().max(0.0) as usize).max(clip_bbox[1]).min(clip_bbox[3]);
+                                    let bx1 = (rx1.ceil().max(0.0) as usize).max(bx0).min(clip_bbox[2]);
+                                    let by1 = (ry1.ceil().max(0.0) as usize).max(by0).min(clip_bbox[3]);
+                                    if bx0 < bx1 && by0 < by1 {
+                                        Some(PrepCmd::Rect {
+                                            rx0, ry0, rx1, ry1,
+                                            rgb: *rgb, opacity: *opacity, clip: clip.clone(),
+                                            bbox: [bx0, by0, bx1, by1],
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    let subs = flatten_path(path, *ctm, flat_tol);
+                                    subpaths_clamped_bbox(&subs, *clip_bbox).map(|bbox| PrepCmd::Poly {
+                                        subs, rule: *rule, analytical: false,
+                                        rgb: *rgb, opacity: *opacity, clip: clip.clone(), bbox,
+                                    })
+                                }
+                            } else {
+                                let subs = flatten_path(path, *ctm, flat_tol);
+                                subpaths_clamped_bbox(&subs, *clip_bbox).map(|bbox| PrepCmd::Poly {
+                                    subs, rule: *rule, analytical: false,
+                                    rgb: *rgb, opacity: *opacity, clip: clip.clone(), bbox,
+                                })
+                            }
+                        }
+                        BandCmd::Stroke { path, ctm, lw_px, cap, join, miter, rgb, opacity, clip, clip_bbox } => {
+                            let subs = flatten_path(path, *ctm, 0.15);
+                            let polys = stroke_to_polygons(&subs, *lw_px, *cap, *join, *miter);
+                            subpaths_clamped_bbox(&polys, *clip_bbox).map(|bbox| PrepCmd::Poly {
+                                subs: polys, rule: FillRule::NonZero, analytical: true,
                                 rgb: *rgb, opacity: *opacity, clip: clip.clone(), bbox,
                             })
                         }
-                    } else {
-                        let subs = flatten_path(path, *ctm, flat_tol);
-                        subpaths_clamped_bbox(&subs, *clip_bbox).map(|bbox| PrepCmd::Poly {
-                            subs, rule: *rule, analytical: false,
-                            rgb: *rgb, opacity: *opacity, clip: clip.clone(), bbox,
-                        })
+                        BandCmd::GlyphBlit { mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, clip } => {
+                            Some(PrepCmd::Glyph {
+                                mask: Arc::clone(mask),
+                                gx0: *gx0, gy0: *gy0,
+                                dx_lo: *dx_lo, dx_hi: *dx_hi,
+                                dy_lo: *dy_lo, dy_hi: *dy_hi,
+                                rgb: *rgb, opacity: *opacity, clip: clip.clone(),
+                            })
+                        }
+                        BandCmd::DeferredGlyph { job_idx, ix, iy, bbox, rgb, opacity, clip } => {
+                            let mask = &resolved_ref[*job_idx];
+                            if mask.w > 0 && mask.h > 0 {
+                                let gx0 = (*ix as i64).saturating_add(mask.dx as i64);
+                                let gy0 = (*iy as i64).saturating_add(mask.dy as i64);
+                                let dy_lo = gy0.max(bbox[1] as i64).min(bbox[3] as i64) as usize;
+                                let dy_hi = gy0.saturating_add(mask.h as i64).max(bbox[1] as i64).min(bbox[3] as i64) as usize;
+                                let dx_lo = gx0.max(bbox[0] as i64).min(bbox[2] as i64) as usize;
+                                let dx_hi = gx0.saturating_add(mask.w as i64).max(bbox[0] as i64).min(bbox[2] as i64) as usize;
+                                if dy_lo < dy_hi && dx_lo < dx_hi {
+                                    Some(PrepCmd::Glyph {
+                                        mask: Arc::clone(mask),
+                                        gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi,
+                                        rgb: *rgb, opacity: *opacity, clip: clip.clone(),
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                }
+            });
+            for slot in prep_slots {
+                if let Some(c) = slot {
+                    let (cy0, cy1) = match &c {
+                        PrepCmd::Poly { bbox, .. } | PrepCmd::Rect { bbox, .. } => (bbox[1], bbox[3]),
+                        PrepCmd::Glyph { dy_lo, dy_hi, .. } => (*dy_lo, *dy_hi),
+                    };
+                    if cy0 < cy1 {
+                        if cy0 < min_y { min_y = cy0; }
+                        if cy1 > max_y { max_y = cy1; }
+                        cmds.push(c);
                     }
-                }
-                BandCmd::Stroke { path, ctm, lw_px, cap, join, miter, rgb, opacity, clip, clip_bbox } => {
-                    let subs = flatten_path(path, *ctm, 0.15);
-                    let polys = stroke_to_polygons(&subs, *lw_px, *cap, *join, *miter);
-                    subpaths_clamped_bbox(&polys, *clip_bbox).map(|bbox| PrepCmd::Poly {
-                        subs: polys, rule: FillRule::NonZero, analytical: true,
-                        rgb: *rgb, opacity: *opacity, clip: clip.clone(), bbox,
-                    })
-                }
-                BandCmd::GlyphBlit { mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, clip } => {
-                    Some(PrepCmd::Glyph {
-                        mask: Arc::clone(mask),
-                        gx0: *gx0, gy0: *gy0,
-                        dx_lo: *dx_lo, dx_hi: *dx_hi,
-                        dy_lo: *dy_lo, dy_hi: *dy_hi,
-                        rgb: *rgb, opacity: *opacity, clip: clip.clone(),
-                    })
-                }
-            };
-            if res.is_some() {
-                *prep_ref[i].lock().unwrap() = res;
-            }
-        };
-
-        let geom_count = items.iter().filter(|c| !matches!(c, BandCmd::GlyphBlit { .. })).count();
-        if geom_count >= 4 {
-            crate::pool::parallel_for(n, prep_one);
-        } else {
-            for i in 0..n {
-                prep_one(i);
-            }
-        }
-
-        let mut cmds: Vec<PrepCmd> = Vec::with_capacity(n);
-        let mut min_y = h;
-        let mut max_y = 0usize;
-        for slot in prep_slots {
-            if let Some(c) = slot.into_inner().unwrap() {
-                let (cy0, cy1) = match &c {
-                    PrepCmd::Poly { bbox, .. } | PrepCmd::Rect { bbox, .. } => (bbox[1], bbox[3]),
-                    PrepCmd::Glyph { dy_lo, dy_hi, .. } => (*dy_lo, *dy_hi),
-                };
-                if cy0 < cy1 {
-                    if cy0 < min_y { min_y = cy0; }
-                    if cy1 > max_y { max_y = cy1; }
-                    cmds.push(c);
                 }
             }
         }
@@ -647,9 +808,23 @@ impl<'a> Interpreter<'a> {
                         let op = *opacity;
                         let bx0 = bbox[0];
                         let bx1 = bbox[2];
-                        let cl_ref = clip.as_deref();
+                        // Exact rect-clip absorption: if `clip` is rectangular, intersect rect bounds
+                        // analytically ONCE so `fill_rgb8_slice` runs at full memory bandwidth!
+                        let (erx0, ery0, erx1, ery1, cl_ref) = match clip.as_deref() {
+                            Some(cl) if cl.is_rect() => {
+                                if let Some(cr) = cl.rect {
+                                    (rx0.max(cr[0]), ry0.max(cr[1]), rx1.min(cr[2]), ry1.min(cr[3]), None)
+                                } else {
+                                    (*rx0, *ry0, *rx1, *ry1, None)
+                                }
+                            }
+                            other => (*rx0, *ry0, *rx1, *ry1, other),
+                        };
+                        if erx0 >= erx1 || ery0 >= ery1 { continue; }
+                        let ix0_full = (erx0.ceil().max(bx0 as f64) as usize).min(bx1);
+                        let ix1_full = (erx1.floor().max(ix0_full as f64) as usize).min(bx1);
                         for py in lo..hi {
-                            let cov_y = ((py as f64 + 1.0).min(*ry1) - (py as f64).max(*ry0)).clamp(0.0, 1.0) as f32;
+                            let cov_y = ((py as f64 + 1.0).min(ery1) - (py as f64).max(ery0)).clamp(0.0, 1.0) as f32;
                             if cov_y <= 1e-6 { continue; }
                             let row_slice = unsafe {
                                 std::slice::from_raw_parts_mut(
@@ -658,37 +833,87 @@ impl<'a> Interpreter<'a> {
                                 )
                             };
                             if cl_ref.is_none() && op >= 0.9999 && cov_y >= 0.9999 {
-                                let ix0 = (rx0.ceil().max(bx0 as f64) as usize).min(bx1);
-                                let ix1 = (rx1.floor().max(ix0 as f64) as usize).min(bx1);
-                                // Left edge pixel
-                                for px in bx0..ix0 {
-                                    let cov_x = ((px as f64 + 1.0).min(*rx1) - (px as f64).max(*rx0)).clamp(0.0, 1.0) as f32;
+                                for px in bx0..ix0_full {
+                                    let cov_x = ((px as f64 + 1.0).min(erx1) - (px as f64).max(erx0)).clamp(0.0, 1.0) as f32;
                                     if cov_x > 1e-6 {
                                         let o = (px - bx0) * 3;
                                         blend_rgb8_pixel(&mut row_slice[o..o + 3], rgb[0], rgb[1], rgb[2], cov_x);
                                     }
                                 }
-                                if ix0 < ix1 {
-                                    let o0 = (ix0 - bx0) * 3;
-                                    let o1 = (ix1 - bx0) * 3;
+                                if ix0_full < ix1_full {
+                                    let o0 = (ix0_full - bx0) * 3;
+                                    let o1 = (ix1_full - bx0) * 3;
                                     crate::render::blend::fill_rgb8_slice(&mut row_slice[o0..o1], sr_u8, sg_u8, sb_u8);
                                 }
-                                for px in ix1..bx1 {
-                                    let cov_x = ((px as f64 + 1.0).min(*rx1) - (px as f64).max(*rx0)).clamp(0.0, 1.0) as f32;
+                                for px in ix1_full..bx1 {
+                                    let cov_x = ((px as f64 + 1.0).min(erx1) - (px as f64).max(erx0)).clamp(0.0, 1.0) as f32;
                                     if cov_x > 1e-6 {
                                         let o = (px - bx0) * 3;
                                         blend_rgb8_pixel(&mut row_slice[o..o + 3], rgb[0], rgb[1], rgb[2], cov_x);
+                                    }
+                                }
+                            } else if let Some(cl) = cl_ref {
+                                // Direct row-sliced bitmap clip (zero per-pixel `alpha_at` branches!)
+                                if py < cl.origin_y || py >= cl.origin_y + cl.mask_h { continue; }
+                                let ly = py - cl.origin_y;
+                                let r_lo = bx0.max(cl.row_x0[ly]).max(cl.origin_x);
+                                let r_hi = bx1.min(cl.row_x1[ly]).min(cl.origin_x + cl.mask_w);
+                                if r_lo >= r_hi { continue; }
+                                let cl_row = &cl.alpha[ly * cl.mask_w + (r_lo - cl.origin_x)..ly * cl.mask_w + (r_hi - cl.origin_x)];
+                                let full_y_op = op >= 0.9999 && cov_y >= 0.9999;
+                                let y_op = cov_y * op;
+                                if full_y_op {
+                                    for (i, &ca) in cl_row.iter().enumerate() {
+                                        if ca <= 1e-6 { continue; }
+                                        let px = r_lo + i;
+                                        let o = (px - bx0) * 3;
+                                        if px >= ix0_full && px < ix1_full {
+                                            if ca >= 0.9999 {
+                                                row_slice[o] = sr_u8;
+                                                row_slice[o + 1] = sg_u8;
+                                                row_slice[o + 2] = sb_u8;
+                                            } else {
+                                                blend_rgb8_pixel(&mut row_slice[o..o + 3], rgb[0], rgb[1], rgb[2], ca);
+                                            }
+                                        } else {
+                                            let cov_x = ((px as f64 + 1.0).min(erx1) - (px as f64).max(erx0)).clamp(0.0, 1.0) as f32;
+                                            let a_s = cov_x * ca;
+                                            if a_s > 1e-6 {
+                                                blend_rgb8_pixel(&mut row_slice[o..o + 3], rgb[0], rgb[1], rgb[2], a_s);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for (i, &ca) in cl_row.iter().enumerate() {
+                                        if ca <= 1e-6 { continue; }
+                                        let px = r_lo + i;
+                                        let cov_x = if px >= ix0_full && px < ix1_full {
+                                            1.0
+                                        } else {
+                                            ((px as f64 + 1.0).min(erx1) - (px as f64).max(erx0)).clamp(0.0, 1.0) as f32
+                                        };
+                                        let a_s = (cov_x * y_op * ca).clamp(0.0, 1.0);
+                                        if a_s <= 1e-6 { continue; }
+                                        let o = (px - bx0) * 3;
+                                        if a_s >= 0.99999 {
+                                            row_slice[o] = sr_u8;
+                                            row_slice[o + 1] = sg_u8;
+                                            row_slice[o + 2] = sb_u8;
+                                        } else {
+                                            blend_rgb8_pixel(&mut row_slice[o..o + 3], rgb[0], rgb[1], rgb[2], a_s);
+                                        }
                                     }
                                 }
                             } else {
+                                let y_op = cov_y * op;
                                 for px in bx0..bx1 {
-                                    let cov_x = ((px as f64 + 1.0).min(*rx1) - (px as f64).max(*rx0)).clamp(0.0, 1.0) as f32;
+                                    let cov_x = if px >= ix0_full && px < ix1_full {
+                                        1.0
+                                    } else {
+                                        ((px as f64 + 1.0).min(erx1) - (px as f64).max(erx0)).clamp(0.0, 1.0) as f32
+                                    };
                                     if cov_x <= 1e-6 { continue; }
-                                    let mut a_s = (cov_x * cov_y * op).clamp(0.0, 1.0);
-                                    if let Some(cl) = cl_ref {
-                                        a_s *= cl.alpha_at(px, py);
-                                        if a_s <= 1e-6 { continue; }
-                                    }
+                                    let a_s = (cov_x * y_op).clamp(0.0, 1.0);
                                     let o = (px - bx0) * 3;
                                     if a_s >= 0.99999 {
                                         row_slice[o] = sr_u8;
@@ -728,6 +953,30 @@ impl<'a> Interpreter<'a> {
                                 )
                             };
                             if let Some(cl) = cl_ref {
+                                if !cl.is_rect() {
+                                    if y < cl.origin_y || y >= cl.origin_y + cl.mask_h { continue; }
+                                    let ly = y - cl.origin_y;
+                                    let r_lo = mask.x0.max(cl.row_x0[ly]).max(cl.origin_x);
+                                    let r_hi = mask.x1.min(cl.row_x1[ly]).min(cl.origin_x + cl.mask_w);
+                                    if r_lo >= r_hi { continue; }
+                                    let cl_row = &cl.alpha[ly * cl.mask_w + (r_lo - cl.origin_x)..ly * cl.mask_w + (r_hi - cl.origin_x)];
+                                    let d0 = r_lo - mask.x0;
+                                    let c_sub = &cov_row[d0..d0 + (r_hi - r_lo)];
+                                    for (i, (&c, &ca)) in c_sub.iter().zip(cl_row.iter()).enumerate() {
+                                        if c <= 1e-6 || ca <= 1e-6 { continue; }
+                                        let a_s = (c * op * ca).clamp(0.0, 1.0);
+                                        if a_s <= 1e-6 { continue; }
+                                        let o = (d0 + i) * 3;
+                                        if a_s >= 0.99999 {
+                                            dst_row[o] = sr_u8;
+                                            dst_row[o + 1] = sg_u8;
+                                            dst_row[o + 2] = sb_u8;
+                                        } else {
+                                            blend_rgb8_pixel(&mut dst_row[o..o + 3], rgb[0], rgb[1], rgb[2], a_s);
+                                        }
+                                    }
+                                    continue;
+                                }
                                 for (dx, &c) in cov_row.iter().enumerate() {
                                     if c <= 1e-6 { continue; }
                                     let a_s = (c * op * cl.alpha_at(mask.x0 + dx, y)).clamp(0.0, 1.0);
@@ -769,31 +1018,59 @@ impl<'a> Interpreter<'a> {
                         let op = *opacity;
                         let cl_ref = clip.as_deref();
                         if cl_ref.is_none() && op >= 0.999 {
-                            let sr32 = sr_u8 as u32;
-                            let sg32 = sg_u8 as u32;
-                            let sb32 = sb_u8 as u32;
-                            for py in lo..hi {
-                                let mrow = ((py as i64 - *gy0) as usize) * mask.w + mc_start;
-                                let cov_row = &mask.cov[mrow..mrow + vis_w];
-                                let dst_row = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (dst_ptr as *mut u8).add((py * w + *dx_lo) * 3),
-                                        vis_w * 3,
-                                    )
-                                };
-                                for (dc, &c8) in cov_row.iter().enumerate() {
-                                    if c8 == 0 { continue; }
-                                    let o = dc * 3;
-                                    if c8 == 255 {
-                                        dst_row[o] = sr_u8;
-                                        dst_row[o + 1] = sg_u8;
-                                        dst_row[o + 2] = sb_u8;
-                                    } else {
-                                        let a = c8 as u32;
-                                        let inv = 255u32 - a;
-                                        dst_row[o] = ((sr32 * a + dst_row[o] as u32 * inv + 127) / 255) as u8;
-                                        dst_row[o + 1] = ((sg32 * a + dst_row[o + 1] as u32 * inv + 127) / 255) as u8;
-                                        dst_row[o + 2] = ((sb32 * a + dst_row[o + 2] as u32 * inv + 127) / 255) as u8;
+                            if (sr_u8 | sg_u8 | sb_u8) == 0 {
+                                // Fast branch for solid black text (~90% of all PDF body glyphs)
+                                for py in lo..hi {
+                                    let mrow = ((py as i64 - *gy0) as usize) * mask.w + mc_start;
+                                    let cov_row = &mask.cov[mrow..mrow + vis_w];
+                                    let dst_row = unsafe {
+                                        std::slice::from_raw_parts_mut(
+                                            (dst_ptr as *mut u8).add((py * w + *dx_lo) * 3),
+                                            vis_w * 3,
+                                        )
+                                    };
+                                    for (dc, &c8) in cov_row.iter().enumerate() {
+                                        if c8 == 0 { continue; }
+                                        let o = dc * 3;
+                                        if c8 == 255 {
+                                            dst_row[o] = 0;
+                                            dst_row[o + 1] = 0;
+                                            dst_row[o + 2] = 0;
+                                        } else {
+                                            let inv = (255u32 - c8 as u32) * 257;
+                                            dst_row[o] = ((dst_row[o] as u32 * inv + 32768) >> 16) as u8;
+                                            dst_row[o + 1] = ((dst_row[o + 1] as u32 * inv + 32768) >> 16) as u8;
+                                            dst_row[o + 2] = ((dst_row[o + 2] as u32 * inv + 32768) >> 16) as u8;
+                                        }
+                                    }
+                                }
+                            } else {
+                                let sr32 = sr_u8 as u32;
+                                let sg32 = sg_u8 as u32;
+                                let sb32 = sb_u8 as u32;
+                                for py in lo..hi {
+                                    let mrow = ((py as i64 - *gy0) as usize) * mask.w + mc_start;
+                                    let cov_row = &mask.cov[mrow..mrow + vis_w];
+                                    let dst_row = unsafe {
+                                        std::slice::from_raw_parts_mut(
+                                            (dst_ptr as *mut u8).add((py * w + *dx_lo) * 3),
+                                            vis_w * 3,
+                                        )
+                                    };
+                                    for (dc, &c8) in cov_row.iter().enumerate() {
+                                        if c8 == 0 { continue; }
+                                        let o = dc * 3;
+                                        if c8 == 255 {
+                                            dst_row[o] = sr_u8;
+                                            dst_row[o + 1] = sg_u8;
+                                            dst_row[o + 2] = sb_u8;
+                                        } else {
+                                            let a = c8 as u32;
+                                            let inv = 255u32 - a;
+                                            dst_row[o] = ((sr32 * a + dst_row[o] as u32 * inv + 127) / 255) as u8;
+                                            dst_row[o + 1] = ((sg32 * a + dst_row[o + 1] as u32 * inv + 127) / 255) as u8;
+                                            dst_row[o + 2] = ((sb32 * a + dst_row[o + 2] as u32 * inv + 127) / 255) as u8;
+                                        }
                                     }
                                 }
                             }
@@ -830,10 +1107,12 @@ impl<'a> Interpreter<'a> {
             }
         };
 
-        if n_bands >= 2 {
+        if n_bands >= 2 && (cmds.len() >= 24 || geom_count >= 2 || w * h >= 2_000_000) {
             crate::pool::parallel_for(n_bands, exec_band);
         } else {
-            exec_band(0);
+            for bi in 0..n_bands {
+                exec_band(bi);
+            }
         }
     }
 
@@ -1079,6 +1358,44 @@ impl<'a> Interpreter<'a> {
                     let p_after_name = skip_ws_comments(data, p);
                     if p_after_name < len {
                         let nb = data[p_after_name];
+                        // Zero-alloc inline `/DeviceRGB cs`/`CS`, `/DeviceGray cs`/`CS`, `/DeviceCMYK cs`/`CS`
+                        if p_after_name + 2 <= len
+                            && ((nb == b'c' && data[p_after_name + 1] == b's')
+                                || (nb == b'C' && data[p_after_name + 1] == b'S'))
+                            && (p_after_name + 2 == len
+                                || is_whitespace(data[p_after_name + 2])
+                                || is_delimiter(data[p_after_name + 2]))
+                        {
+                            let is_fill = nb == b'c';
+                            let dev_cs = match name_slice {
+                                b"DeviceRGB" => Some((ColorSpace::DeviceRGB, &[0.0, 0.0, 0.0][..])),
+                                b"DeviceGray" => Some((ColorSpace::DeviceGray, &[0.0][..])),
+                                b"DeviceCMYK" => Some((ColorSpace::DeviceCMYK, &[0.0, 0.0, 0.0, 1.0][..])),
+                                _ => None,
+                            };
+                            if let Some((cs, init_sl)) = dev_cs {
+                                if let Some(ref mut sp) = self.spec {
+                                    if self.stack.is_empty() {
+                                        sp.written |= if is_fill { 1 | 8 } else { 2 | 16 };
+                                    }
+                                }
+                                if !self.in_type3_d1 {
+                                    if is_fill {
+                                        self.state.fill_cs = cs;
+                                        self.state.fill_color.clear();
+                                        self.state.fill_color.extend_from_slice(init_sl);
+                                        self.state.fill_pattern = None;
+                                    } else {
+                                        self.state.stroke_cs = cs;
+                                        self.state.stroke_color.clear();
+                                        self.state.stroke_color.extend_from_slice(init_sl);
+                                        self.state.stroke_pattern = None;
+                                    }
+                                }
+                                pos = p_after_name + 2;
+                                continue;
+                            }
+                        }
                         if nb.is_ascii_digit() || nb == b'.' || nb == b'+' || nb == b'-' {
                             let (sz, p_after_sz, ok) = fast_parse_number(data, p_after_name);
                             if ok {
@@ -1356,7 +1673,12 @@ impl<'a> Interpreter<'a> {
                 break;
             }
         }
-        self.flush_pending_clip_fill();
+        // When running inside a speculative parallel worker (`self.spec.is_some()`), preserve an active
+        // pure 8×8 subpixel disk-union `dash_layer` so `execute_wave_chunks` can merge it losslessly
+        // via bitwise-OR across chunks and waves (eliminating cross-chunk `SrcOver` seams!).
+        if self.spec.is_none() || !self.dash_layer.active || !self.dash_layer.is_disk_mask {
+            self.flush_pending_clip_fill();
+        }
         Ok(())
     }
 
@@ -1540,13 +1862,13 @@ impl<'a> Interpreter<'a> {
             let raw_ref = &raw_segs;
             crate::pool::parallel_for(raw_segs.len(), |ri| {
                 let s = raw_ref[ri];
-                if s.len() <= 5_000_000 {
+                if s.len() <= 2_200_000 {
                     return;
                 }
                 if s[..128].iter().all(|&b| is_pure_path_byte(b)) {
                     return;
                 }
-                let pieces = (s.len() / 3_200_000).max(2);
+                let pieces = (s.len() / 1_500_000).max(2);
                 let step = s.len() / pieces;
                 let mut v = Vec::new();
                 let mut last = 0usize;
@@ -1780,9 +2102,28 @@ impl<'a> Interpreter<'a> {
                 continue;
             }
 
-            self.flush_pending_clip_fill();
+            if !self.fill_batch.is_empty() {
+                self.flush_fill_batch();
+            }
+            if self.deferred_clip.is_active() {
+                self.surface.ensure_bg();
+                flush_clip_pending_fill(
+                    &mut self.deferred_clip,
+                    self.state.clip.as_deref(),
+                    &mut self.surface,
+                );
+            }
+            if self.dash_layer.active && !self.dash_layer.is_disk_mask {
+                self.surface.ensure_bg();
+                self.dash_layer
+                    .flush(&mut self.surface, self.state.clip.as_deref());
+            }
             while layer_pool.len() < run_len {
-                layer_pool.push((Vec::new(), 0, 0));
+                layer_pool.push((Vec::new(), h, 0));
+            }
+            let disk_pool = &mut wave_st.disk_pool;
+            while disk_pool.len() < run_len {
+                disk_pool.push((Vec::new(), [usize::MAX, usize::MAX, 0, 0]));
             }
 
             // Predict entry states in ~1 µs per segment by scanning ONLY the last 2 KB of each segment!
@@ -1802,6 +2143,11 @@ impl<'a> Interpreter<'a> {
                 buf: Vec<[f32; 4]>,
                 dirty_y0: usize,
                 dirty_y1: usize,
+                disk_bits: Vec<u64>,
+                disk_bbox: [usize; 4],
+                /// `Some((rgb, bbox))` when this chunk wrote ONLY to its 8×8 subpixel union bitmask
+                /// (`sub.surface` untouched), allowing exact lossless cross-chunk `|=` merging!
+                pure_disk: Option<([f32; 3], [usize; 4])>,
                 valid_pure: bool,
                 read_before_write: u8,
                 written: u8,
@@ -1809,6 +2155,9 @@ impl<'a> Interpreter<'a> {
             }
             let active_in: Vec<std::sync::Mutex<(Vec<[f32; 4]>, usize, usize)>> = (0..run_len)
                 .map(|k| std::sync::Mutex::new(std::mem::take(&mut layer_pool[k])))
+                .collect();
+            let active_disk_in: Vec<std::sync::Mutex<(Vec<u64>, [usize; 4])>> = (0..run_len)
+                .map(|k| std::sync::Mutex::new(std::mem::take(&mut disk_pool[k])))
                 .collect();
             let active_out: Vec<std::sync::Mutex<Option<WorkerOut>>> =
                 (0..run_len).map(|_| std::sync::Mutex::new(None)).collect();
@@ -1830,10 +2179,21 @@ impl<'a> Interpreter<'a> {
                         buf[y0 * w..y1 * w].fill([0.0, 0.0, 0.0, 0.0]);
                     }
                 }
+                let (mut d_bits, d_prev_bb) =
+                    std::mem::take(&mut *active_disk_in[k].lock().unwrap());
+                if d_bits.len() == total_px && d_prev_bb[1] < d_prev_bb[3] {
+                    let y0 = d_prev_bb[1].min(h);
+                    let y1 = d_prev_bb[3].min(h);
+                    if y0 < y1 {
+                        d_bits[y0 * w..y1 * w].fill(0u64);
+                    }
+                }
                 let mut local_cache = RenderCache {
                     fonts: shared_fonts.clone(),
                     ..RenderCache::default()
                 };
+                let mut dash_layer = DeferredDashLayer::new();
+                dash_layer.disk_bits = d_bits;
                 let mut sub = Interpreter {
                     doc: doc_ref,
                     cache: &mut local_cache,
@@ -1869,17 +2229,29 @@ impl<'a> Interpreter<'a> {
                     bx_depth: 0,
                     deferred_clip: DeferredClipFill::new(),
                     clip_scratch: ClipScratch::new(),
-                    dash_layer: DeferredDashLayer::new(),
+                    dash_layer,
                     in_type3_d1: false,
                     active_font: None,
                     flat_scratch: Vec::with_capacity(8),
                     str_scratch: Vec::with_capacity(128),
                     stroke_pool: Vec::new(),
                     fill_batch: Vec::new(),
+                    pending_glyphs: Vec::new(),
+                    pending_glyph_idx: FxHashMap::default(),
                     spec: Some(SpecGuard::default()),
                 };
                 let ok_exec = sub.execute_stream_serial(run_segs[k], resources).is_ok();
-                sub.flush_pending_clip_fill();
+                if !sub.fill_batch.is_empty() {
+                    sub.flush_fill_batch();
+                }
+                if sub.deferred_clip.is_active() {
+                    sub.surface.ensure_bg();
+                    flush_clip_pending_fill(
+                        &mut sub.deferred_clip,
+                        sub.state.clip.as_deref(),
+                        &mut sub.surface,
+                    );
+                }
                 let sp = sub.spec.unwrap_or_default();
                 let valid_pure = ok_exec
                     && !sp.aborted
@@ -1887,10 +2259,34 @@ impl<'a> Interpreter<'a> {
                     && sub.stack.is_empty()
                     && sub.path.is_empty()
                     && sub.pending_clip.is_none();
+                let is_pure_disk = valid_pure
+                    && sub.dash_layer.active
+                    && sub.dash_layer.is_disk_mask
+                    && sub.surface.dirty_y0 >= sub.surface.dirty_y1
+                    && sub.dash_layer.bbox[0] < sub.dash_layer.bbox[2]
+                    && sub.dash_layer.bbox[1] < sub.dash_layer.bbox[3];
+                let pure_disk = if is_pure_disk {
+                    Some((sub.dash_layer.rgb, sub.dash_layer.bbox))
+                } else {
+                    if sub.dash_layer.active {
+                        sub.surface.ensure_bg();
+                        sub.dash_layer
+                            .flush(&mut sub.surface, sub.state.clip.as_deref());
+                    }
+                    None
+                };
+                let disk_bbox = if is_pure_disk {
+                    sub.dash_layer.bbox
+                } else {
+                    [usize::MAX, usize::MAX, 0, 0]
+                };
                 *active_out[k].lock().unwrap() = Some(WorkerOut {
                     buf: sub.surface.pixels,
                     dirty_y0: sub.surface.dirty_y0,
                     dirty_y1: sub.surface.dirty_y1,
+                    disk_bits: sub.dash_layer.disk_bits,
+                    disk_bbox,
+                    pure_disk,
                     valid_pure,
                     read_before_write: sp.read_before_write,
                     written: sp.written,
@@ -1954,109 +2350,213 @@ impl<'a> Interpreter<'a> {
                 valid_len += 1;
             }
 
-            // Always return ALL buffers + dirty bounds to `layer_pool` (even aborted ones, so they get cleared!)
+            // Always return ALL buffers + dirty bounds to `layer_pool` & `disk_pool`
+            let mut pure_disks: Vec<Option<([f32; 3], [usize; 4])>> = Vec::with_capacity(run_len);
             for (k, wo) in outs.drain(..).enumerate() {
                 layer_pool[k] = (wo.buf, wo.dirty_y0, wo.dirty_y1);
+                disk_pool[k] = (wo.disk_bits, wo.disk_bbox);
+                pure_disks.push(wo.pure_disk);
             }
 
             if valid_len > 0 {
-                // Dirty-band parallel premultiplied compositing: each row ONLY visits layers touching it!
-                self.surface.ensure_bg();
-                let layers_slice = &layer_pool[..valid_len];
-                let mut min_y = h;
-                let mut max_y = 0usize;
-                for &(_, dy0, dy1) in layers_slice {
-                    if dy0 < dy1 {
-                        if dy0 < min_y { min_y = dy0; }
-                        if dy1 > max_y { max_y = dy1; }
-                    }
-                }
-                let max_y = max_y.min(h);
-                if min_y < max_y {
-                    let span_h = max_y - min_y;
-                    let rows_per = (span_h + n_threads - 1) / n_threads;
-                    let n_bands = (span_h + rows_per - 1) / rows_per;
-                    if let Some(ref mut rgb8) = self.surface.rgb8 {
-                        let dst_ptr = rgb8.as_mut_ptr() as usize;
-                        crate::pool::parallel_for(n_bands, |tid| {
-                            let r0 = min_y + tid * rows_per;
-                            let r1 = (r0 + rows_per).min(max_y);
-                            for &(ref layer, dy0, dy1) in layers_slice {
-                                let lo = r0.max(dy0);
-                                let hi = r1.min(dy1);
-                                if lo >= hi {
+                // Commit `0..valid_len` in exact painter's order, merging contiguous pure-disk runs
+                // via lossless parallel 8×8 (`u64`) bitwise-OR into `self.dash_layer` (eliminating
+                // cross-chunk `SrcOver` seams & `(1 - a)^N` edge bloat across 591 MB streams like `helipuerto`!)
+                let mut pos = 0usize;
+                while pos < valid_len {
+                    if let Some((d_rgb, _)) = pure_disks[pos] {
+                        let mut end_d = pos + 1;
+                        while end_d < valid_len {
+                            if let Some((nr, _)) = pure_disks[end_d] {
+                                if (nr[0] - d_rgb[0]).abs() < 1e-5
+                                    && (nr[1] - d_rgb[1]).abs() < 1e-5
+                                    && (nr[2] - d_rgb[2]).abs() < 1e-5
+                                {
+                                    end_d += 1;
                                     continue;
                                 }
-                                let p0 = lo * w;
-                                let p1 = hi * w;
-                                let src = &layer[p0..p1];
-                                let dst = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (dst_ptr as *mut u8).add(p0 * 3),
-                                        (p1 - p0) * 3,
-                                    )
-                                };
-                                for (i, &s) in src.iter().enumerate() {
-                                    let a_s = s[3];
-                                    if a_s <= 0.0 {
+                            }
+                            break;
+                        }
+                        let same_self = self.dash_layer.active
+                            && self.dash_layer.is_disk_mask
+                            && (self.dash_layer.rgb[0] - d_rgb[0]).abs() < 1e-5
+                            && (self.dash_layer.rgb[1] - d_rgb[1]).abs() < 1e-5
+                            && (self.dash_layer.rgb[2] - d_rgb[2]).abs() < 1e-5;
+                        if !same_self {
+                            if self.dash_layer.active {
+                                self.surface.ensure_bg();
+                                self.dash_layer
+                                    .flush(&mut self.surface, self.state.clip.as_deref());
+                            }
+                            if self.dash_layer.disk_bits.len() != total_px {
+                                self.dash_layer.disk_bits.resize(total_px, 0u64);
+                            }
+                            self.dash_layer.active = true;
+                            self.dash_layer.is_disk_mask = true;
+                            self.dash_layer.rgb = d_rgb;
+                            self.dash_layer.bbox = [usize::MAX, usize::MAX, 0, 0];
+                        }
+                        let mut ux0 = usize::MAX;
+                        let mut uy0 = usize::MAX;
+                        let mut ux1 = 0usize;
+                        let mut uy1 = 0usize;
+                        for k in pos..end_d {
+                            if let Some((_, bb)) = pure_disks[k] {
+                                if bb[0] < ux0 { ux0 = bb[0]; }
+                                if bb[1] < uy0 { uy0 = bb[1]; }
+                                if bb[2] > ux1 { ux1 = bb[2]; }
+                                if bb[3] > uy1 { uy1 = bb[3]; }
+                            }
+                        }
+                        if ux0 < ux1 && uy0 < uy1 {
+                            if ux0 < self.dash_layer.bbox[0] { self.dash_layer.bbox[0] = ux0; }
+                            if uy0 < self.dash_layer.bbox[1] { self.dash_layer.bbox[1] = uy0; }
+                            if ux1 > self.dash_layer.bbox[2] { self.dash_layer.bbox[2] = ux1; }
+                            if uy1 > self.dash_layer.bbox[3] { self.dash_layer.bbox[3] = uy1; }
+                            let span_h = uy1 - uy0;
+                            let rows_per = (span_h + n_threads - 1) / n_threads;
+                            let n_bands = (span_h + rows_per - 1) / rows_per;
+                            let dst_ptr = self.dash_layer.disk_bits.as_mut_ptr() as usize;
+                            let d_slice = &disk_pool[pos..end_d];
+                            crate::pool::parallel_for(n_bands, |tid| {
+                                let r0 = uy0 + tid * rows_per;
+                                let r1 = (r0 + rows_per).min(uy1);
+                                for (src_bits, bb) in d_slice {
+                                    let lo = r0.max(bb[1]);
+                                    let hi = r1.min(bb[3]);
+                                    if lo >= hi {
                                         continue;
                                     }
-                                    let o = i * 3;
-                                    if a_s >= 0.99999 {
-                                        dst[o] = (s[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                                        dst[o + 1] = (s[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                                        dst[o + 2] = (s[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                                    } else {
-                                        let inv = 1.0 - a_s;
-                                        dst[o] = (dst[o] as f32 * inv + s[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                                        dst[o + 1] = (dst[o + 1] as f32 * inv + s[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                                        dst[o + 2] = (dst[o + 2] as f32 * inv + s[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                                    let cx0 = bb[0];
+                                    let cx1 = bb[2];
+                                    for y in lo..hi {
+                                        let row = y * w;
+                                        let dst = unsafe {
+                                            std::slice::from_raw_parts_mut(
+                                                (dst_ptr as *mut u64).add(row + cx0),
+                                                cx1 - cx0,
+                                            )
+                                        };
+                                        let src = &src_bits[row + cx0..row + cx1];
+                                        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                                            *d |= s;
+                                        }
                                     }
                                 }
-                            }
-                        });
-                    } else {
-                        let dst_ptr = self.surface.pixels.as_mut_ptr() as usize;
-                        self.surface.mark_dirty_rows(min_y, max_y);
-                        crate::pool::parallel_for(n_bands, |tid| {
-                            let r0 = min_y + tid * rows_per;
-                            let r1 = (r0 + rows_per).min(max_y);
-                            for &(ref layer, dy0, dy1) in layers_slice {
-                                let lo = r0.max(dy0);
-                                let hi = r1.min(dy1);
-                                if lo >= hi {
-                                    continue;
-                                }
-                                let p0 = lo * w;
-                                let p1 = hi * w;
-                                let src = &layer[p0..p1];
-                                let dst = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (dst_ptr as *mut [f32; 4]).add(p0),
-                                        p1 - p0,
-                                    )
-                                };
-                                for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                                    let a_s = s[3];
-                                    if a_s <= 0.0 {
-                                        continue;
-                                    }
-                                    if a_s >= 0.99999 {
-                                        *d = s;
-                                    } else {
-                                        let a_b = d[3];
-                                        let a_r = a_b + a_s - a_b * a_s;
-                                        let inv = 1.0 / a_r;
-                                        let kb = a_b * (1.0 - a_s);
-                                        d[0] = (kb * d[0] + s[0]) * inv;
-                                        d[1] = (kb * d[1] + s[1]) * inv;
-                                        d[2] = (kb * d[2] + s[2]) * inv;
-                                        d[3] = a_r;
-                                    }
-                                }
-                            }
-                        });
+                            });
+                        }
+                        pos = end_d;
+                        continue;
                     }
+                    let mut end_s = pos + 1;
+                    while end_s < valid_len && pure_disks[end_s].is_none() {
+                        end_s += 1;
+                    }
+                    if self.dash_layer.active {
+                        self.surface.ensure_bg();
+                        self.dash_layer
+                            .flush(&mut self.surface, self.state.clip.as_deref());
+                    }
+                    // Dirty-band parallel premultiplied compositing: each row ONLY visits layers touching it!
+                    self.surface.ensure_bg();
+                    let layers_slice = &layer_pool[pos..end_s];
+                    let mut min_y = h;
+                    let mut max_y = 0usize;
+                    for &(_, dy0, dy1) in layers_slice {
+                        if dy0 < dy1 {
+                            if dy0 < min_y { min_y = dy0; }
+                            if dy1 > max_y { max_y = dy1; }
+                        }
+                    }
+                    let max_y = max_y.min(h);
+                    if min_y < max_y {
+                        let span_h = max_y - min_y;
+                        let rows_per = (span_h + n_threads - 1) / n_threads;
+                        let n_bands = (span_h + rows_per - 1) / rows_per;
+                        if let Some(ref mut rgb8) = self.surface.rgb8 {
+                            let dst_ptr = rgb8.as_mut_ptr() as usize;
+                            crate::pool::parallel_for(n_bands, |tid| {
+                                let r0 = min_y + tid * rows_per;
+                                let r1 = (r0 + rows_per).min(max_y);
+                                for &(ref layer, dy0, dy1) in layers_slice {
+                                    let lo = r0.max(dy0);
+                                    let hi = r1.min(dy1);
+                                    if lo >= hi {
+                                        continue;
+                                    }
+                                    let p0 = lo * w;
+                                    let p1 = hi * w;
+                                    let src = &layer[p0..p1];
+                                    let dst = unsafe {
+                                        std::slice::from_raw_parts_mut(
+                                            (dst_ptr as *mut u8).add(p0 * 3),
+                                            (p1 - p0) * 3,
+                                        )
+                                    };
+                                    for (i, &s) in src.iter().enumerate() {
+                                        let a_s = s[3];
+                                        if a_s <= 0.0 {
+                                            continue;
+                                        }
+                                        let o = i * 3;
+                                        if a_s >= 0.99999 {
+                                            dst[o] = (s[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                            dst[o + 1] = (s[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                            dst[o + 2] = (s[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                        } else {
+                                            let inv = 1.0 - a_s;
+                                            dst[o] = (dst[o] as f32 * inv + s[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                                            dst[o + 1] = (dst[o + 1] as f32 * inv + s[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                                            dst[o + 2] = (dst[o + 2] as f32 * inv + s[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                                        }
+                                    }
+                                }
+                            });
+                        } else {
+                            let dst_ptr = self.surface.pixels.as_mut_ptr() as usize;
+                            self.surface.mark_dirty_rows(min_y, max_y);
+                            crate::pool::parallel_for(n_bands, |tid| {
+                                let r0 = min_y + tid * rows_per;
+                                let r1 = (r0 + rows_per).min(max_y);
+                                for &(ref layer, dy0, dy1) in layers_slice {
+                                    let lo = r0.max(dy0);
+                                    let hi = r1.min(dy1);
+                                    if lo >= hi {
+                                        continue;
+                                    }
+                                    let p0 = lo * w;
+                                    let p1 = hi * w;
+                                    let src = &layer[p0..p1];
+                                    let dst = unsafe {
+                                        std::slice::from_raw_parts_mut(
+                                            (dst_ptr as *mut [f32; 4]).add(p0),
+                                            p1 - p0,
+                                        )
+                                    };
+                                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                                        let a_s = s[3];
+                                        if a_s <= 0.0 {
+                                            continue;
+                                        }
+                                        if a_s >= 0.99999 {
+                                            *d = s;
+                                        } else {
+                                            let a_b = d[3];
+                                            let a_r = a_b + a_s - a_b * a_s;
+                                            let inv = 1.0 / a_r;
+                                            let kb = a_b * (1.0 - a_s);
+                                            d[0] = (kb * d[0] + s[0]) * inv;
+                                            d[1] = (kb * d[1] + s[1]) * inv;
+                                            d[2] = (kb * d[2] + s[2]) * inv;
+                                            d[3] = a_r;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    pos = end_s;
                 }
                 self.state = cur_state;
                 idx += valid_len;
@@ -2100,6 +2600,9 @@ impl<'a> Interpreter<'a> {
             if v.capacity() >= 256 * 1024 {
                 recycle_bin.push(v);
             }
+        }
+        if is_final {
+            self.flush_pending_clip_fill();
         }
         self.active_font = None;
         Ok(())
@@ -2693,6 +3196,8 @@ impl<'a> Interpreter<'a> {
                     str_scratch: Vec::with_capacity(128),
                     stroke_pool: Vec::new(),
                     fill_batch: Vec::new(),
+                    pending_glyphs: Vec::new(),
+                    pending_glyph_idx: FxHashMap::default(),
                     spec: None,
                 };
                 let seg = &data[cuts_ref[idx + k]..cuts_ref[idx + k + 1]];
@@ -3914,7 +4419,7 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn render_glyph_run(&mut self, font: &PdfFont, bytes: &[u8], resources: &PdfObj) {
+    fn render_glyph_run(&mut self, font: &Arc<PdfFont>, bytes: &[u8], resources: &PdfObj) {
         let fs = self.state.text.font_size;
         let hs = self.state.text.h_scale / 100.0;
         let rise = self.state.text.rise;
@@ -4268,11 +4773,14 @@ impl<'a> Interpreter<'a> {
                         && (cg.bbox[3] - cg.bbox[1]).abs() * gmat.0[3].abs() <= 496.0
                     {
                         // Adaptive subpixel-quantized analytical glyph alpha mask cache up to 180 px:
-                        // - `< 72 px`: full 4×4 subpixel grid (crisp small & medium display text, eliminates ±0.5px
-                        //   vertical drift on embedded headings/labels like `infinito`!)
-                        // - `>= 72 px`: 2×2 subpixel grid (still preserves vertical subpixel accuracy, never 1-step!)
-                        let (sx_steps, sy_steps, flat_tol) = if scale_px < 72.0 {
+                        // - `< 28 px`: full 4×4 subpixel grid (crisp `@1000` body text & `infinito` labels)
+                        // - `28..72 px`: 2×4 subpixel grid (cuts cold `@4000` glyph misses in HALF while
+                        //   keeping exact 1/4 px vertical baseline alignment across horizontal text lines!)
+                        // - `>= 72 px`: 2×2 subpixel grid (still preserves vertical subpixel accuracy)
+                        let (sx_steps, sy_steps, flat_tol) = if scale_px < 46.0 {
                             (4.0f64, 4.0f64, 0.06)
+                        } else if scale_px < 72.0 {
+                            (2.0f64, 4.0f64, 0.08)
                         } else {
                             (2.0f64, 2.0f64, 0.10)
                         };
@@ -4299,147 +4807,244 @@ impl<'a> Interpreter<'a> {
                             (i, s)
                         };
                         let mkey = (font_uid, key_id, sx_q, sy_q, sub_x, sub_y);
+                        let can_batch = interp.surface.rgb8.is_some()
+                            && interp.surface.isolated
+                            && !interp.surface.knockout
+                            && interp.spec.is_none();
+                        let surf_px = interp.surface.width.saturating_mul(interp.surface.height);
 
-                        let gmask = if let Some(cached) = interp.cache.glyph_masks.get(&mkey) {
-                            Arc::clone(cached)
+                        if let Some(cached) = interp.cache.glyph_masks.get(&mkey).cloned() {
+                            let gmask = cached;
+                            if gmask.w > 0 && gmask.h > 0 {
+                                let gx0 = (ix as i64).saturating_add(gmask.dx as i64);
+                                let gy0 = (iy as i64).saturating_add(gmask.dy as i64);
+                                let sw = interp.surface.width;
+                                let premul = interp.surface.premul;
+                                let dy_lo = gy0.max(bbox[1] as i64).min(bbox[3] as i64) as usize;
+                                let dy_hi = gy0
+                                    .saturating_add(gmask.h as i64)
+                                    .max(bbox[1] as i64)
+                                    .min(bbox[3] as i64) as usize;
+                                let dx_lo = gx0.max(bbox[0] as i64).min(bbox[2] as i64) as usize;
+                                let dx_hi = gx0
+                                    .saturating_add(gmask.w as i64)
+                                    .max(bbox[0] as i64)
+                                    .min(bbox[2] as i64) as usize;
+                                if dy_lo < dy_hi && dx_lo < dx_hi {
+                                    if can_batch && (!interp.fill_batch.is_empty() || surf_px >= 2_000_000) {
+                                        interp.fill_batch.push(BandCmd::GlyphBlit {
+                                            mask: gmask,
+                                            gx0,
+                                            gy0,
+                                            dx_lo,
+                                            dx_hi,
+                                            dy_lo,
+                                            dy_hi,
+                                            rgb,
+                                            opacity,
+                                            clip: interp.state.clip.clone(),
+                                        });
+                                        if interp.fill_batch.len() >= 4096 {
+                                            interp.flush_fill_batch();
+                                        }
+                                    } else {
+                                        if !interp.fill_batch.is_empty() {
+                                            interp.flush_fill_batch();
+                                        }
+                                        let clip_ref = interp.state.clip.as_deref();
+                                        let mr_start = (dy_lo as i64 - gy0) as usize;
+                                        let mc_start = (dx_lo as i64 - gx0) as usize;
+                                        let vis_w = dx_hi - dx_lo;
+                                        let vis_h = dy_hi - dy_lo;
+                                        let sr_u8 = (rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                        let sg_u8 = (rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                        let sb_u8 = (rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                        const INV255: f32 = 1.0 / 255.0;
+                                        if let Some(ref mut rgb8) = interp.surface.rgb8 {
+                                            if clip_ref.is_none() && opacity >= 0.999 {
+                                                let sr32 = sr_u8 as u32;
+                                                let sg32 = sg_u8 as u32;
+                                                let sb32 = sb_u8 as u32;
+                                                for dr in 0..vis_h {
+                                                    let py = dy_lo + dr;
+                                                    let srow = py * sw + dx_lo;
+                                                    let mrow = (mr_start + dr) * gmask.w + mc_start;
+                                                    let cov_row = &gmask.cov[mrow..mrow + vis_w];
+                                                    for (dc, &c8) in cov_row.iter().enumerate() {
+                                                        if c8 == 0 {
+                                                            continue;
+                                                        }
+                                                        let off = (srow + dc) * 3;
+                                                        if c8 == 255 {
+                                                            rgb8[off] = sr_u8;
+                                                            rgb8[off + 1] = sg_u8;
+                                                            rgb8[off + 2] = sb_u8;
+                                                        } else {
+                                                            let a = c8 as u32;
+                                                            let inv = 255u32 - a;
+                                                            rgb8[off] = ((sr32 * a + rgb8[off] as u32 * inv + 127) / 255) as u8;
+                                                            rgb8[off + 1] = ((sg32 * a + rgb8[off + 1] as u32 * inv + 127) / 255) as u8;
+                                                            rgb8[off + 2] = ((sb32 * a + rgb8[off + 2] as u32 * inv + 127) / 255) as u8;
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                for dr in 0..vis_h {
+                                                    let py = dy_lo + dr;
+                                                    let srow = py * sw;
+                                                    let mrow = (mr_start + dr) * gmask.w + mc_start;
+                                                    for dc in 0..vis_w {
+                                                        let c8 = gmask.cov[mrow + dc];
+                                                        if c8 == 0 {
+                                                            continue;
+                                                        }
+                                                        let mut c = c8 as f32 * INV255;
+                                                        let px = dx_lo + dc;
+                                                        if let Some(cl) = clip_ref {
+                                                            c *= cl.alpha_at(px, py);
+                                                            if c <= 1e-6 {
+                                                                continue;
+                                                            }
+                                                        }
+                                                        let a_s = (c * opacity).clamp(0.0, 1.0);
+                                                        if a_s <= 0.0 {
+                                                            continue;
+                                                        }
+                                                        let off = (srow + px) * 3;
+                                                        if a_s >= 0.99999 {
+                                                            rgb8[off] = sr_u8;
+                                                            rgb8[off + 1] = sg_u8;
+                                                            rgb8[off + 2] = sb_u8;
+                                                        } else {
+                                                            blend_rgb8_pixel(
+                                                                &mut rgb8[off..off + 3],
+                                                                rgb[0],
+                                                                rgb[1],
+                                                                rgb[2],
+                                                                a_s,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            interp.surface.mark_dirty_rows(dy_lo, dy_hi);
+                                            for dr in 0..vis_h {
+                                                let py = dy_lo + dr;
+                                                let srow = py * sw;
+                                                let mrow = (mr_start + dr) * gmask.w + mc_start;
+                                                for dc in 0..vis_w {
+                                                    let c8 = gmask.cov[mrow + dc];
+                                                    if c8 == 0 {
+                                                        continue;
+                                                    }
+                                                    let mut c = c8 as f32 * INV255;
+                                                    let px = dx_lo + dc;
+                                                    if let Some(cl) = clip_ref {
+                                                        c *= cl.alpha_at(px, py);
+                                                        if c <= 1e-6 {
+                                                            continue;
+                                                        }
+                                                    }
+                                                    let a_s = (c * opacity).clamp(0.0, 1.0);
+                                                    if a_s <= 0.0 {
+                                                        continue;
+                                                    }
+                                                    blend_f32_pixel(
+                                                        &mut interp.surface.pixels[srow + px],
+                                                        rgb,
+                                                        a_s,
+                                                        premul,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if can_batch && (surf_px >= 1_800_000 || !interp.fill_batch.is_empty()) {
+                            // Cold glyph miss on RGB8 page: defer rasterization to Stage 0 of `flush_fill_batch()`
+                            // so all unique cold glyphs rasterize in parallel across all 10 CPU cores!
+                            let job_idx = if let Some(&existing) = interp.pending_glyph_idx.get(&mkey) {
+                                existing
+                            } else {
+                                let idx = interp.pending_glyphs.len();
+                                let off_x = (sub_x as f64 + 0.5) / sx_steps;
+                                let off_y = (sub_y as f64 + 0.5) / sy_steps;
+                                interp.pending_glyphs.push(PendingGlyphJob {
+                                    mkey,
+                                    font: Arc::clone(&font),
+                                    key_id,
+                                    is_type0: font.is_type0,
+                                    sx: gmat.0[0],
+                                    sy: gmat.0[3],
+                                    off_x,
+                                    off_y,
+                                    flat_tol,
+                                    faux_bold: if fast_solid_fill_stroke {
+                                        Some((faux_bold_lw_px, stroke_cap, stroke_join, stroke_miter))
+                                    } else {
+                                        None
+                                    },
+                                });
+                                interp.pending_glyph_idx.insert(mkey, idx);
+                                idx
+                            };
+                            interp.fill_batch.push(BandCmd::DeferredGlyph {
+                                job_idx,
+                                ix,
+                                iy,
+                                bbox,
+                                rgb,
+                                opacity,
+                                clip: interp.state.clip.clone(),
+                            });
+                            if interp.fill_batch.len() >= 4096 || interp.pending_glyphs.len() >= 512 {
+                                interp.flush_fill_batch();
+                            }
                         } else {
-                            // Dynamically compute tight raster box from `cg.bbox` using i64 saturating
-                            // arithmetic (immune to i32 wrap-around on extreme FontBBox / translations!).
                             let off_x = (sub_x as f64 + 0.5) / sx_steps;
                             let off_y = (sub_y as f64 + 0.5) / sy_steps;
-                            let x_a = cg.bbox[0] * gmat.0[0] + off_x;
-                            let x_b = cg.bbox[2] * gmat.0[0] + off_x;
-                            let y_a = cg.bbox[1] * gmat.0[3] + off_y;
-                            let y_b = cg.bbox[3] * gmat.0[3] + off_y;
-                            let pad = if fast_solid_fill_stroke {
-                                (faux_bold_lw_px * 2.0).ceil().clamp(2.0, 24.0) as i64
-                            } else {
-                                2i64
-                            };
-                            let min_gx = (x_a.min(x_b).floor().clamp(-1e9, 1e9) as i64) - pad;
-                            let max_gx = (x_a.max(x_b).ceil().clamp(-1e9, 1e9) as i64) + pad;
-                            let min_gy = (y_a.min(y_b).floor().clamp(-1e9, 1e9) as i64) - pad;
-                            let max_gy = (y_a.max(y_b).ceil().clamp(-1e9, 1e9) as i64) + pad;
-                            let rw = max_gx.saturating_sub(min_gx).clamp(1, 512) as usize;
-                            let rh = max_gy.saturating_sub(min_gy).clamp(1, 512) as usize;
-                            let local_mat = Matrix([
-                                gmat.0[0],
-                                0.0,
-                                0.0,
-                                gmat.0[3],
-                                off_x - min_gx as f64,
-                                off_y - min_gy as f64,
-                            ]);
                             let mut subs = std::mem::take(&mut interp.flat_scratch);
-                            flatten_path_into(&cg.path, local_mat, flat_tol, &mut subs);
-                            let entry = if fast_solid_fill_stroke {
-                                let m_fill = rasterize_subpaths(&subs, rw, rh, [0, 0, rw, rh], FillRule::NonZero);
-                                let sp_polys = stroke_to_polygons(&subs, faux_bold_lw_px, stroke_cap, stroke_join, stroke_miter);
-                                let m_stroke = rasterize_subpaths_analytical(&sp_polys, rw, rh, [0, 0, rw, rh], FillRule::NonZero);
-                                match (m_fill, m_stroke) {
-                                    (Some(mf), Some(ms)) => {
-                                        let ux0 = mf.x0.min(ms.x0);
-                                        let uy0 = mf.y0.min(ms.y0);
-                                        let ux1 = mf.x1.max(ms.x1);
-                                        let uy1 = mf.y1.max(ms.y1);
-                                        let uw = ux1 - ux0;
-                                        let uh = uy1 - uy0;
-                                        let mut cov_f = vec![0.0f32; uw * uh];
-                                        for r in mf.y0..mf.y1 {
-                                            let dst_r = (r - uy0) * uw;
-                                            let src_r = (r - mf.y0) * (mf.x1 - mf.x0);
-                                            for c in mf.x0..mf.x1 {
-                                                cov_f[dst_r + (c - ux0)] = mf.cov[src_r + (c - mf.x0)].clamp(0.0, 1.0);
-                                            }
-                                        }
-                                        for r in ms.y0..ms.y1 {
-                                            let dst_r = (r - uy0) * uw;
-                                            let src_r = (r - ms.y0) * (ms.x1 - ms.x0);
-                                            for c in ms.x0..ms.x1 {
-                                                let sa = ms.cov[src_r + (c - ms.x0)].clamp(0.0, 1.0);
-                                                let d = &mut cov_f[dst_r + (c - ux0)];
-                                                *d = (*d + sa - *d * sa).clamp(0.0, 1.0);
-                                            }
-                                        }
-                                        let cov_u8: Vec<u8> = cov_f.iter().map(|&c| (c * 255.0 + 0.5) as u8).collect();
-                                        Arc::new(CachedGlyphMask {
-                                            dx: (ux0 as i64 + min_gx).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                                            dy: (uy0 as i64 + min_gy).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                                            w: uw,
-                                            h: uh,
-                                            cov: cov_u8,
-                                        })
-                                    }
-                                    (Some(cm), None) | (None, Some(cm)) => {
-                                        let cov_u8: Vec<u8> = cm.cov.iter().map(|&c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect();
-                                        Arc::new(CachedGlyphMask {
-                                            dx: (cm.x0 as i64 + min_gx).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                                            dy: (cm.y0 as i64 + min_gy).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                                            w: cm.x1 - cm.x0,
-                                            h: cm.y1 - cm.y0,
-                                            cov: cov_u8,
-                                        })
-                                    }
-                                    (None, None) => Arc::new(CachedGlyphMask { dx: 0, dy: 0, w: 0, h: 0, cov: Vec::new() }),
-                                }
-                            } else if let Some(cm) =
-                                rasterize_subpaths(&subs, rw, rh, [0, 0, rw, rh], FillRule::NonZero)
-                            {
-                                let cov_u8: Vec<u8> = cm
-                                    .cov
-                                    .iter()
-                                    .map(|&c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
-                                    .collect();
-                                Arc::new(CachedGlyphMask {
-                                    dx: (cm.x0 as i64 + min_gx).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                                    dy: (cm.y0 as i64 + min_gy).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                                    w: cm.x1 - cm.x0,
-                                    h: cm.y1 - cm.y0,
-                                    cov: cov_u8,
-                                })
-                            } else {
-                                Arc::new(CachedGlyphMask {
-                                    dx: 0,
-                                    dy: 0,
-                                    w: 0,
-                                    h: 0,
-                                    cov: Vec::new(),
-                                })
-                            };
+                            let gmask = rasterize_glyph_mask(
+                                cg,
+                                gmat.0[0],
+                                gmat.0[3],
+                                off_x,
+                                off_y,
+                                flat_tol,
+                                if fast_solid_fill_stroke {
+                                    Some((faux_bold_lw_px, stroke_cap, stroke_join, stroke_miter))
+                                } else {
+                                    None
+                                },
+                                &mut subs,
+                            );
                             interp.flat_scratch = subs;
                             if interp.cache.glyph_masks.len() < 16384 {
-                                interp.cache.charge_bytes(entry.cov.len() + 64);
-                                interp.cache.glyph_masks.insert(mkey, Arc::clone(&entry));
+                                interp.cache.charge_bytes(gmask.cov.len() + 64);
+                                interp.cache.glyph_masks.insert(mkey, Arc::clone(&gmask));
                             }
-                            entry
-                        };
-
-                        if gmask.w > 0 && gmask.h > 0 {
-                            let gx0 = (ix as i64).saturating_add(gmask.dx as i64);
-                            let gy0 = (iy as i64).saturating_add(gmask.dy as i64);
-                            let sw = interp.surface.width;
-                            let premul = interp.surface.premul;
-                            let dy_lo = gy0.max(bbox[1] as i64).min(bbox[3] as i64) as usize;
-                            let dy_hi = gy0
-                                .saturating_add(gmask.h as i64)
-                                .max(bbox[1] as i64)
-                                .min(bbox[3] as i64) as usize;
-                            let dx_lo = gx0.max(bbox[0] as i64).min(bbox[2] as i64) as usize;
-                            let dx_hi = gx0
-                                .saturating_add(gmask.w as i64)
-                                .max(bbox[0] as i64)
-                                .min(bbox[2] as i64) as usize;
-                            if dy_lo < dy_hi && dx_lo < dx_hi {
-                                // Queue into unified 10-core 64-row L2-band display list when active on high-res RGB8!
-                                if interp.surface.rgb8.is_some()
-                                    && interp.surface.isolated
-                                    && !interp.surface.knockout
-                                    && interp.spec.is_none()
-                                    && (!interp.fill_batch.is_empty()
-                                        || interp.surface.width * interp.surface.height >= 2_000_000)
-                                {
-                                    interp.fill_batch.push(BandCmd::GlyphBlit {
-                                        mask: gmask,
+                            if gmask.w > 0 && gmask.h > 0 {
+                                let gx0 = (ix as i64).saturating_add(gmask.dx as i64);
+                                let gy0 = (iy as i64).saturating_add(gmask.dy as i64);
+                                let dy_lo = gy0.max(bbox[1] as i64).min(bbox[3] as i64) as usize;
+                                let dy_hi = gy0
+                                    .saturating_add(gmask.h as i64)
+                                    .max(bbox[1] as i64)
+                                    .min(bbox[3] as i64) as usize;
+                                let dx_lo = gx0.max(bbox[0] as i64).min(bbox[2] as i64) as usize;
+                                let dx_hi = gx0
+                                    .saturating_add(gmask.w as i64)
+                                    .max(bbox[0] as i64)
+                                    .min(bbox[2] as i64) as usize;
+                                if dy_lo < dy_hi && dx_lo < dx_hi {
+                                    if !interp.fill_batch.is_empty() {
+                                        interp.flush_fill_batch();
+                                    }
+                                    blit_glyph_mask_serial(
+                                        &mut interp.surface,
+                                        &gmask,
                                         gx0,
                                         gy0,
                                         dx_lo,
@@ -4448,123 +5053,8 @@ impl<'a> Interpreter<'a> {
                                         dy_hi,
                                         rgb,
                                         opacity,
-                                        clip: interp.state.clip.clone(),
-                                    });
-                                    if interp.fill_batch.len() >= 2048 {
-                                        interp.flush_fill_batch();
-                                    }
-                                } else {
-                                if !interp.fill_batch.is_empty() {
-                                    interp.flush_fill_batch();
-                                }
-                                let clip_ref = interp.state.clip.as_deref();
-                                let mr_start = (dy_lo as i64 - gy0) as usize;
-                                let mc_start = (dx_lo as i64 - gx0) as usize;
-                                let vis_w = dx_hi - dx_lo;
-                                let vis_h = dy_hi - dy_lo;
-                                let sr_u8 = (rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                                let sg_u8 = (rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                                let sb_u8 = (rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                                const INV255: f32 = 1.0 / 255.0;
-                                if let Some(ref mut rgb8) = interp.surface.rgb8 {
-                                    if clip_ref.is_none() && opacity >= 0.999 {
-                                        let sr32 = sr_u8 as u32;
-                                        let sg32 = sg_u8 as u32;
-                                        let sb32 = sb_u8 as u32;
-                                        for dr in 0..vis_h {
-                                            let py = dy_lo + dr;
-                                            let srow = py * sw + dx_lo;
-                                            let mrow = (mr_start + dr) * gmask.w + mc_start;
-                                            let cov_row = &gmask.cov[mrow..mrow + vis_w];
-                                            for (dc, &c8) in cov_row.iter().enumerate() {
-                                                if c8 == 0 {
-                                                    continue;
-                                                }
-                                                let off = (srow + dc) * 3;
-                                                if c8 == 255 {
-                                                    rgb8[off] = sr_u8;
-                                                    rgb8[off + 1] = sg_u8;
-                                                    rgb8[off + 2] = sb_u8;
-                                                } else {
-                                                    let a = c8 as u32;
-                                                    let inv = 255u32 - a;
-                                                    rgb8[off] = ((sr32 * a + rgb8[off] as u32 * inv + 127) / 255) as u8;
-                                                    rgb8[off + 1] = ((sg32 * a + rgb8[off + 1] as u32 * inv + 127) / 255) as u8;
-                                                    rgb8[off + 2] = ((sb32 * a + rgb8[off + 2] as u32 * inv + 127) / 255) as u8;
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        for dr in 0..vis_h {
-                                            let py = dy_lo + dr;
-                                            let srow = py * sw;
-                                            let mrow = (mr_start + dr) * gmask.w + mc_start;
-                                            for dc in 0..vis_w {
-                                                let c8 = gmask.cov[mrow + dc];
-                                                if c8 == 0 {
-                                                    continue;
-                                                }
-                                                let mut c = c8 as f32 * INV255;
-                                                let px = dx_lo + dc;
-                                                if let Some(cl) = clip_ref {
-                                                    c *= cl.alpha_at(px, py);
-                                                    if c <= 1e-6 {
-                                                        continue;
-                                                    }
-                                                }
-                                                let a_s = (c * opacity).clamp(0.0, 1.0);
-                                                if a_s <= 0.0 {
-                                                    continue;
-                                                }
-                                                let off = (srow + px) * 3;
-                                                if a_s >= 0.99999 {
-                                                    rgb8[off] = sr_u8;
-                                                    rgb8[off + 1] = sg_u8;
-                                                    rgb8[off + 2] = sb_u8;
-                                                } else {
-                                                    blend_rgb8_pixel(
-                                                        &mut rgb8[off..off + 3],
-                                                        rgb[0],
-                                                        rgb[1],
-                                                        rgb[2],
-                                                        a_s,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    interp.surface.mark_dirty_rows(dy_lo, dy_hi);
-                                    for dr in 0..vis_h {
-                                        let py = dy_lo + dr;
-                                        let srow = py * sw;
-                                        let mrow = (mr_start + dr) * gmask.w + mc_start;
-                                        for dc in 0..vis_w {
-                                            let c8 = gmask.cov[mrow + dc];
-                                            if c8 == 0 {
-                                                continue;
-                                            }
-                                            let mut c = c8 as f32 * INV255;
-                                            let px = dx_lo + dc;
-                                            if let Some(cl) = clip_ref {
-                                                c *= cl.alpha_at(px, py);
-                                                if c <= 1e-6 {
-                                                    continue;
-                                                }
-                                            }
-                                            let a_s = (c * opacity).clamp(0.0, 1.0);
-                                            if a_s <= 0.0 {
-                                                continue;
-                                            }
-                                            blend_f32_pixel(
-                                                &mut interp.surface.pixels[srow + px],
-                                                rgb,
-                                                a_s,
-                                                premul,
-                                            );
-                                        }
-                                    }
-                                }
+                                        interp.state.clip.as_deref(),
+                                    );
                                 }
                             }
                         }
@@ -5232,7 +5722,12 @@ impl<'a> Interpreter<'a> {
         if let Some((n, _)) = obj.as_ref() {
             cache_key = Some(n);
         } else if let Some(name) = obj.as_name() {
-            if !matches!(name, b"DeviceGray" | b"G" | b"DeviceRGB" | b"RGB" | b"DeviceCMYK" | b"CMYK" | b"Pattern") {
+            match name {
+                b"DeviceGray" => return Ok(ColorSpace::DeviceGray),
+                b"DeviceRGB" => return Ok(ColorSpace::DeviceRGB),
+                b"DeviceCMYK" => return Ok(ColorSpace::DeviceCMYK),
+                b"Pattern" => return Ok(ColorSpace::Pattern(None)),
+                _ => {
                 if let Some(cs_dict_raw) = resources.dict_get(b"ColorSpace") {
                     if let Ok(cs_dict) = self.doc.resolve_arc(cs_dict_raw) {
                         if let Some(entry) = cs_dict.dict_get(name) {
@@ -5249,6 +5744,7 @@ impl<'a> Interpreter<'a> {
                             }
                         }
                     }
+                }
                 }
             }
         } else if matches!(obj, PdfObj::Array(_)) {
@@ -5315,7 +5811,55 @@ impl<'a> Interpreter<'a> {
             && self.state.blend_mode == BlendMode::Normal
             && self.state.soft_mask.is_none()
             && self.surface.isolated
-            && !self.surface.knockout;
+            && !self.surface.knockout
+            && self.surface.group_shape.is_none();
+
+        // Subpixel union batching for tiny opaque Normal-blend axis-aligned rectangles (`re f` / 4-pt rect `f`):
+        // When an 8×8 subpixel union layer is already active with the same color OR the rect is subpixel-sized
+        // (`<= 0.75×0.75 px`), union its exact 8×8 subpixel bitmask into `dash_layer` instead of flushing
+        // and SrcOver-blending (eliminates both `(1 - a)^N` edge bloat and interior SrcOver seams when
+        // micro-disks and micro-squares are interleaved, e.g. CAD hatch / `helipuerto`!).
+        if fast_solid
+            && self.state.fill_alpha >= 0.9999
+            && self.pending_clip.is_none()
+            && self.path.ops.len() <= 6
+            && self.surface.width.saturating_mul(self.surface.height) <= 4_000_000
+        {
+            if let Some([rx0, ry0, rx1, ry1]) = extract_axis_aligned_rect(&self.path, self.state.ctm) {
+                let rw = rx1 - rx0;
+                let rh = ry1 - ry0;
+                let rgb = self.state.fill_rgb();
+                let same_active = self.dash_layer.active
+                    && self.dash_layer.is_disk_mask
+                    && (self.dash_layer.rgb[0] - rgb[0]).abs() < 1e-5
+                    && (self.dash_layer.rgb[1] - rgb[1]).abs() < 1e-5
+                    && (self.dash_layer.rgb[2] - rgb[2]).abs() < 1e-5;
+                if (same_active && rw <= 4.0 && rh <= 4.0) || (rw <= 0.75 && rh <= 0.75) {
+                    if !self.fill_batch.is_empty() {
+                        self.flush_fill_batch();
+                    }
+                    if self.deferred_clip.is_active() {
+                        self.surface.ensure_bg();
+                        flush_clip_pending_fill(
+                            &mut self.deferred_clip,
+                            self.state.clip.as_deref(),
+                            &mut self.surface,
+                        );
+                    }
+                    self.dash_layer.stamp_rect_union(
+                        rx0,
+                        ry0,
+                        rx1,
+                        ry1,
+                        rgb,
+                        bbox,
+                        &mut self.surface,
+                        self.state.clip.as_deref(),
+                    );
+                    return;
+                }
+            }
+        }
 
         // Defer solid fills (clipped OR unclipped!) on high-res RGB8 surfaces (`>= 250k px`)
         // into our 10-core 64-row L2-cache banded display list!
@@ -5530,52 +6074,105 @@ impl<'a> Interpreter<'a> {
             self.flush_fill_batch();
         }
 
-        // Direct zero-length & ultra-short round-cap disk stamper (ISO 32000 §8.5.3.2; crushes `helipuerto` 22.5M points!):
+        // Direct zero-length & ultra-short round-cap disk stamper (ISO 32000 §8.5.3.2):
+        // Handles BOTH single-disk (`ops.len() == 2`) AND multi-disk zero-length `S` paths,
+        // and uses an exact 8×8 (`u64`) subpixel bitmask union layer (`dash_layer`) for consecutive
+        // opaque Normal-blend same-color disks so overlapping disk fields (`helipuerto`) never suffer
+        // `(1 - a)^N` edge bloat!
         if !has_anisotropy
             && self.state.line_cap == 1
             && self.state.dash_array.is_empty()
             && self.state.stroke_pattern.is_none()
-            && self.path.ops.len() == 2
+            && self.path.ops.len() >= 2
+            && (self.path.ops.len() & 1) == 0
         {
             let r = if self.state.line_width == 0.0 {
                 0.5 * self.hairline_scale
             } else {
                 (0.5 * self.state.line_width * scale).max(1e-6)
             };
-            let disk_center = match (self.path.ops[0], self.path.ops[1]) {
-                (PathOp::MoveTo(x0, y0), PathOp::LineTo(x1, y1)) => {
-                    let (cx0, cy0) = self.state.ctm.transform(x0, y0);
-                    let (cx1, cy1) = self.state.ctm.transform(x1, y1);
-                    let dx = cx1 - cx0;
-                    let dy = cy1 - cy0;
-                    let tol = 0.08 * r;
-                    if dx * dx + dy * dy <= tol * tol {
-                        Some((0.5 * (cx0 + cx1), 0.5 * (cy0 + cy1)))
-                    } else {
-                        None
+            let tol = 0.08 * r;
+            let tol2 = tol * tol;
+            let mut all_disks = true;
+            for pair in self.path.ops.chunks_exact(2) {
+                match (pair[0], pair[1]) {
+                    (PathOp::MoveTo(x0, y0), PathOp::LineTo(x1, y1)) => {
+                        let (cx0, cy0) = self.state.ctm.transform(x0, y0);
+                        let (cx1, cy1) = self.state.ctm.transform(x1, y1);
+                        let dx = cx1 - cx0;
+                        let dy = cy1 - cy0;
+                        if dx * dx + dy * dy > tol2 {
+                            all_disks = false;
+                            break;
+                        }
+                    }
+                    (PathOp::MoveTo(_, _), PathOp::Close) => {}
+                    _ => {
+                        all_disks = false;
+                        break;
                     }
                 }
-                (PathOp::MoveTo(x0, y0), PathOp::Close) => Some(self.state.ctm.transform(x0, y0)),
-                _ => None,
-            };
-            if let Some((cx, cy)) = disk_center {
-                if self.dash_layer.active {
-                    self.dash_layer
-                        .flush(&mut self.surface, self.state.clip.as_deref());
+            }
+            if all_disks {
+                let use_union = self.state.stroke_alpha >= 0.9999
+                    && self.state.blend_mode == BlendMode::Normal
+                    && self.state.soft_mask.is_none()
+                    && self.surface.isolated
+                    && !self.surface.knockout
+                    && self.surface.width.saturating_mul(self.surface.height) <= 4_000_000;
+                let rgb = self.state.stroke_rgb();
+                if use_union {
+                    for pair in self.path.ops.chunks_exact(2) {
+                        let (cx, cy) = match (pair[0], pair[1]) {
+                            (PathOp::MoveTo(x0, y0), PathOp::LineTo(x1, y1)) => {
+                                let (cx0, cy0) = self.state.ctm.transform(x0, y0);
+                                let (cx1, cy1) = self.state.ctm.transform(x1, y1);
+                                (0.5 * (cx0 + cx1), 0.5 * (cy0 + cy1))
+                            }
+                            (PathOp::MoveTo(x0, y0), PathOp::Close) => {
+                                self.state.ctm.transform(x0, y0)
+                            }
+                            _ => continue,
+                        };
+                        self.dash_layer.stamp_disk_union(
+                            cx,
+                            cy,
+                            r,
+                            rgb,
+                            bbox,
+                            &mut self.surface,
+                            self.state.clip.as_deref(),
+                        );
+                    }
+                    return;
+                } else if self.path.ops.len() == 2 {
+                    let (cx, cy) = match (self.path.ops[0], self.path.ops[1]) {
+                        (PathOp::MoveTo(x0, y0), PathOp::LineTo(x1, y1)) => {
+                            let (cx0, cy0) = self.state.ctm.transform(x0, y0);
+                            let (cx1, cy1) = self.state.ctm.transform(x1, y1);
+                            (0.5 * (cx0 + cx1), 0.5 * (cy0 + cy1))
+                        }
+                        (PathOp::MoveTo(x0, y0), PathOp::Close) => self.state.ctm.transform(x0, y0),
+                        _ => unreachable!(),
+                    };
+                    if self.dash_layer.active {
+                        self.dash_layer
+                            .flush(&mut self.surface, self.state.clip.as_deref());
+                    }
+                    stamp_disk_direct(
+                        &mut self.surface,
+                        cx,
+                        cy,
+                        r,
+                        rgb,
+                        self.state.stroke_alpha,
+                        self.state.blend_mode,
+                        bbox,
+                        self.state.clip.as_deref(),
+                        self.state.soft_mask.as_deref(),
+                    );
+                    return;
                 }
-                stamp_disk_direct(
-                    &mut self.surface,
-                    cx,
-                    cy,
-                    r,
-                    self.state.stroke_rgb(),
-                    self.state.stroke_alpha,
-                    self.state.blend_mode,
-                    bbox,
-                    self.state.clip.as_deref(),
-                    self.state.soft_mask.as_deref(),
-                );
-                return;
             }
         }
 
@@ -6793,10 +7390,11 @@ impl<'a> Interpreter<'a> {
             return;
         }
 
-        // Resolution-aware Isolated Form XObject cache (`fractal` 48.8M rosettes, `infinito` 3125 rosettes!).
-        // Only caches Forms invoked >= 2 times (one-shot Forms paint directly at exact 1× resolution
-        // without paying 3.5× oversampling + mipmap pyramid overhead!).
-        // Keys include a hash of the inherited graphics state (ISO 32000 §8.10 & §11.4.2).
+        // Resolution-aware Isolated Form XObject cache ONLY for true multi-level recursive Form DAGs
+        // (`Form -> Form -> Form`, e.g. `fractal` 48.8M rosettes, `infinito` 3125 rosettes!).
+        // Flat or 1-level isolated transparency groups (e.g. InDesign page/chart groups `3949072`,
+        // `3949713`, `7132852`) MUST stay on the exact 1× tightly-cropped direct group path below
+        // instead of exploding to 3.7× (2048–4096px) + mipmap pyramids!
         if let Some(ref gdict) = group_info {
             let isolated = gdict.dict_get(b"I").and_then(|o| o.as_bool()).unwrap_or(false);
             let knockout = gdict.dict_get(b"K").and_then(|o| o.as_bool()).unwrap_or(false);
@@ -6806,41 +7404,26 @@ impl<'a> Interpreter<'a> {
                 && self.state.fill_pattern.is_none()
                 && self.state.stroke_pattern.is_none()
             {
-                let seen_before = self.cache.seen_isolated_forms.contains(&st.obj_num);
-                if !seen_before {
-                    self.cache.seen_isolated_forms.insert(st.obj_num);
-                }
-                // Also supersample & cache isolated Forms that compose nested `/Subtype /Form` DAGs
-                // (so top-level & first-visit branches get identical supersampled mipmap AA, while
-                // flat one-shot Forms containing only `/Image`s stay on the zero-overhead 1× path!).
-                let has_nested_xobjects = if seen_before {
-                    true
+                let is_recursive_dag = if let Some(&cached_dag) = self.cache.form_dag_kind.get(&st.obj_num) {
+                    cached_dag
                 } else {
-                    dict_get(&st.dict, b"Resources")
-                        .and_then(|r| self.doc.resolve(r).ok())
-                        .and_then(|r| {
-                            r.dict_get(b"XObject")
-                                .and_then(|x| self.doc.resolve(x).ok())
-                        })
-                        .and_then(|x| {
-                            x.as_dict().map(|d| {
-                                d.iter().take(16).any(|(_, v)| {
-                                    self.doc
-                                        .resolve(v)
-                                        .ok()
-                                        .and_then(|o| o.as_stream().cloned())
-                                        .and_then(|s| {
-                                            dict_get(&s.dict, b"Subtype")
-                                                .and_then(|st| st.as_name())
-                                                .map(|n| n == b"Form")
-                                        })
-                                        .unwrap_or(false)
-                                })
-                            })
-                        })
-                        .unwrap_or(false)
+                    let dag = is_form_multilevel_dag(self.doc, st);
+                    self.cache.form_dag_kind.insert(st.obj_num, dag);
+                    dag
                 };
-                if seen_before || has_nested_xobjects {
+                // Inside an active recursive DAG (`form_depth >= 1`), leaf isolated Forms invoked >= 2×
+                // (e.g. level 1 of `fractal`/`infinito`) also enter the mipmap cache!
+                let nested_leaf_repeat = if !is_recursive_dag && self.form_depth >= 1 {
+                    let seen = self.cache.seen_isolated_forms.contains(&st.obj_num);
+                    if !seen {
+                        self.cache.seen_isolated_forms.insert(st.obj_num);
+                    }
+                    seen
+                } else {
+                    false
+                };
+                let has_nested_xobjects = is_recursive_dag;
+                if is_recursive_dag || nested_leaf_repeat {
                 if let Some(bb) = read_form_bbox(self.doc, st) {
                     let form_mat = read_form_matrix(self.doc, st);
                     let total_ctm = self.state.ctm.concat(form_mat);
@@ -7131,31 +7714,33 @@ impl<'a> Interpreter<'a> {
             let group_mode = saved_state.blend_mode;
             let group_smask = saved_state.soft_mask.clone();
 
-            // ISO 32000-1 §11.4.4–§11.4.5 Exact Transparency Group Pass-Through Elision:
-            // When `group_opacity == 1.0`, `group_mode == Normal`, `group_smask == None`, `!knockout`,
-            // and `!parent.knockout`:
-            // - A non-isolated group (`!isolated`) is ALGEBRAICALLY IDENTICAL to painting directly onto
-            //   the parent canvas (C_g re-composited over C_0 with Normal & q_g=1 equals C_n!).
-            // - An isolated group (`isolated`) whose body uses only Normal blend (checked via its
-            //   Resources) is ALGEBRAICALLY IDENTICAL by associativity of Porter-Duff SrcOver!
-            // Eliminates 200–667 MB `f32` group allocations on 4000px InDesign/Distiller/Skia pages!
-            let can_elide_group = !knockout
-                && !self.surface.knockout
+            // ISO 32000-1 §11.4.4–§11.4.6 Exact Transparency Group Pass-Through Elision:
+            // When `group_opacity == 1.0`, `group_mode == Normal`, `group_smask == None`, and `!parent.knockout`:
+            // - A non-isolated non-knockout group is ALGEBRAICALLY IDENTICAL to direct painting.
+            // - An isolated non-knockout group with Normal-only interior is ALGEBRAICALLY IDENTICAL (SrcOver associativity).
+            // - A non-isolated knockout group (`K=true, I=false`) whose interior is 100% opaque Normal
+            //   (no XObjects/Patterns/Shadings, all ExtGStates have `ca=CA=1, BM=Normal, SMask=None`, e.g.
+            //   Acrobat/Nature Watermark `5612807`) has zero translucent overlap to knock out -> exact direct painting!
+            let can_elide_group = !self.surface.knockout
                 && group_opacity >= 0.9999
                 && group_mode == BlendMode::Normal
                 && group_smask.is_none()
-                && (!isolated || {
-                    let mut visited = std::collections::HashSet::new();
-                    let mut budget = 64usize;
-                    form_resources_normal_blend_only(
-                        self.doc,
-                        st,
-                        parent_res,
-                        0,
-                        &mut visited,
-                        &mut budget,
-                    )
-                });
+                && if !knockout {
+                    !isolated || {
+                        let mut visited = std::collections::HashSet::new();
+                        let mut budget = 64usize;
+                        form_resources_normal_blend_only(
+                            self.doc,
+                            st,
+                            parent_res,
+                            0,
+                            &mut visited,
+                            &mut budget,
+                        )
+                    }
+                } else {
+                    !isolated && form_resources_opaque_normal_leaf(self.doc, st, parent_res)
+                };
 
             if can_elide_group {
                 self.state.fill_alpha = 1.0;
@@ -7416,6 +8001,10 @@ impl<'a> Interpreter<'a> {
             } else {
                 let mut chunks = self.doc.decode_stream_chunks(st, form_max)?;
                 if chunks.len() == 1 {
+                    if self.form_depth <= 2 {
+                        self.preparse_invoked_fonts(&chunks[0], form_res);
+                        self.predecode_invoked_images(&chunks[0], form_res);
+                    }
                     self.execute_stream(&chunks[0], form_res)
                 } else if chunks.len() >= 2 {
                     self.execute_stream_chunks(&mut chunks, form_res)
@@ -7426,6 +8015,10 @@ impl<'a> Interpreter<'a> {
         } else {
             let mut chunks = self.doc.decode_stream_chunks(st, form_max)?;
             if chunks.len() == 1 {
+                if self.form_depth <= 2 {
+                    self.preparse_invoked_fonts(&chunks[0], form_res);
+                    self.predecode_invoked_images(&chunks[0], form_res);
+                }
                 self.execute_stream(&chunks[0], form_res)
             } else if chunks.len() >= 2 {
                 self.execute_stream_chunks(&mut chunks, form_res)
@@ -7501,7 +8094,8 @@ impl<'a> Interpreter<'a> {
                 return;
             }
         }
-        let has_color_key_mask = dict_get(&st.dict, b"Mask").is_some();
+        let has_color_key_mask =
+            dict_get(&st.dict, b"Mask").is_some() && dict_get(&st.dict, b"SMask").is_none();
         let screen_w = (p1.0 - p0.0).hypot(p1.1 - p0.1);
         let screen_h = (p3.0 - p0.0).hypot(p3.1 - p0.1);
         // Direct `/JPXDecode` fast path: supports omitted `/ColorSpace`/`/BitsPerComponent` (ISO 32000 §7.4.9)
@@ -7516,9 +8110,8 @@ impl<'a> Interpreter<'a> {
             })
             .unwrap_or(false);
         if is_direct_jpx {
-            let payload = self.doc.stream_decrypted_bytes(st);
             let pdf_cs = dict_get(&st.dict, b"ColorSpace")
-                .and_then(|cso| ColorSpace::from_obj(self.doc, cso, Some(resources)).ok());
+                .and_then(|cso| self.resolve_colorspace_cached(cso, resources).ok());
             let pdf_ncomp = pdf_cs.as_ref().map(|c| c.num_components());
             let pdf_bpc = dict_get(&st.dict, b"BitsPerComponent")
                 .and_then(|o| self.doc.resolve(o).ok())
@@ -7536,6 +8129,30 @@ impl<'a> Interpreter<'a> {
                         .clamp(128, self.surface.width.max(self.surface.height).max(1024)),
                 )
             };
+            // Resolution-bucketed JPX cache key (12× speedup on repeated/warm JPX pages like `1811795|21`!)
+            let jpx_key: u8 = match hint {
+                None => 0,
+                Some(hv) => 0x80 | ((hv / 128).clamp(0, 127) as u8),
+            };
+            if st.obj_num != 0 {
+                if let Some(hit) = self.cache.decoded_images.get(&(st.obj_num, jpx_key)).cloned() {
+                    let mut synth_dict = st.dict.clone();
+                    if let Some(cs_name) = hit.cs_name {
+                        if pdf_cs.is_none() {
+                            synth_dict.push((b"ColorSpace".to_vec(), PdfObj::Name(cs_name.to_vec())));
+                        }
+                    }
+                    if let Some(bpc) = hit.bpc {
+                        if pdf_bpc != Some(bpc) {
+                            synth_dict.retain(|(k, _)| k != b"BitsPerComponent" && k != b"BPC");
+                            synth_dict.push((b"BitsPerComponent".to_vec(), PdfObj::Int(bpc as i64)));
+                        }
+                    }
+                    self.blit_image(&synth_dict, &hit.data, hit.width, hit.height, resources);
+                    return;
+                }
+            }
+            let payload = self.doc.stream_decrypted_bytes(st);
             let Ok(jpx_img) = crate::filter::jpx::decode_jpx_image(
                 &payload,
                 hint,
@@ -7545,13 +8162,17 @@ impl<'a> Interpreter<'a> {
             ) else {
                 return;
             };
-            let mut synth_dict = st.dict.clone();
-            if pdf_cs.is_none() {
-                let cs_name: &[u8] = match jpx_img.ncomp {
+            let cs_name_opt: Option<&'static [u8]> = if pdf_cs.is_none() {
+                Some(match jpx_img.ncomp {
                     1 => b"DeviceGray",
                     4 => b"DeviceCMYK",
                     _ => b"DeviceRGB",
-                };
+                })
+            } else {
+                None
+            };
+            let mut synth_dict = st.dict.clone();
+            if let Some(cs_name) = cs_name_opt {
                 synth_dict.push((b"ColorSpace".to_vec(), PdfObj::Name(cs_name.to_vec())));
             }
             // `A2-ALTO-03`: always reflect the actual output `jpx_img.bpc` (e.g. 12-bit JPX normalized
@@ -7561,6 +8182,23 @@ impl<'a> Interpreter<'a> {
                 synth_dict.push((b"BitsPerComponent".to_vec(), PdfObj::Int(jpx_img.bpc as i64)));
             }
             self.blit_image(&synth_dict, &jpx_img.data, jpx_img.width, jpx_img.height, resources);
+            if st.obj_num != 0
+                && jpx_img.data.len() <= 24 * 1024 * 1024
+                && self.cache.decoded_images.len() < 128
+            {
+                let len = jpx_img.data.len();
+                self.cache.charge_bytes(len + 64);
+                self.cache.decoded_images.insert(
+                    (st.obj_num, jpx_key),
+                    crate::render::CachedDecodedImage {
+                        data: Arc::from(jpx_img.data),
+                        width: jpx_img.width,
+                        height: jpx_img.height,
+                        bpc: Some(jpx_img.bpc),
+                        cs_name: cs_name_opt,
+                    },
+                );
+            }
             return;
         }
 
@@ -7913,7 +8551,7 @@ impl<'a> Interpreter<'a> {
             1usize
         } else {
             dict_get(&st.dict, b"ColorSpace")
-                .and_then(|cso| ColorSpace::from_obj(self.doc, cso, Some(resources)).ok())
+                .and_then(|cso| self.resolve_colorspace_cached(cso, resources).ok())
                 .map(|c| c.num_components())
                 .unwrap_or(4)
                 .clamp(1, 32)
@@ -7988,8 +8626,9 @@ impl<'a> Interpreter<'a> {
         };
         self.blit_image(&st.dict, &decoded, w as usize, h as usize, resources);
         if st.obj_num != 0
-            && decoded.len() <= 16 * 1024 * 1024
-            && self.cache.decoded_images.len() < 64
+            && decoded.len() <= 24 * 1024 * 1024
+            && self.cache.decoded_images.len() < 128
+            && !self.cache.decoded_images.contains_key(&(st.obj_num, 0))
         {
             let len = decoded.len();
             self.cache.charge_bytes(len + 64);
@@ -8011,10 +8650,122 @@ impl<'a> Interpreter<'a> {
     /// `/Image` XObjects (`data_len >= 4 KB`, `<= 12 MP`) are actually invoked on this page and
     /// not yet cached, decodes them in parallel across all CPU cores into `self.cache.decoded_images`!
     /// Never touches unused XObjects, Forms, or Fonts, and adds ~0 µs overhead on 0/1-image pages.
+    /// Parallel cold font pre-parser: scans `stream` (~5 µs) for invoked `/FontName <size> Tf`
+    /// operators and parses all uncached indirect fonts concurrently across all 10 CPU cores!
+    fn preparse_invoked_fonts(&mut self, stream: &[u8], resources: &PdfObj) {
+        if crate::pool::available_threads() < 2 || stream.is_empty() {
+            return;
+        }
+        let Some(fdict_raw) = resources.dict_get(b"Font") else {
+            return;
+        };
+        let Ok(fdict) = self.doc.resolve_arc(fdict_raw) else {
+            return;
+        };
+        let Some(entries) = fdict.as_dict() else {
+            return;
+        };
+        if entries.len() < 2 {
+            return;
+        }
+        let scan = &stream[..stream.len().min(512 * 1024)];
+        let n = scan.len();
+        let mut invoked: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+        let mut i = 0usize;
+        while i + 2 <= n {
+            if scan[i] == b'T'
+                && scan[i + 1] == b'f'
+                && (i == 0 || matches!(scan[i - 1], b' ' | b'\t' | b'\r' | b'\n'))
+                && (i + 2 >= n
+                    || matches!(
+                        scan[i + 2],
+                        b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'[' | b'(' | b'<' | b'%'
+                    ))
+            {
+                // Walk backwards over whitespace -> font size number -> whitespace -> `/Name`
+                let mut p = i;
+                while p > 0 && matches!(scan[p - 1], b' ' | b'\t' | b'\r' | b'\n') {
+                    p -= 1;
+                }
+                let num_end = p;
+                while p > 0
+                    && (scan[p - 1].is_ascii_digit()
+                        || matches!(scan[p - 1], b'.' | b'+' | b'-'))
+                {
+                    p -= 1;
+                }
+                if p < num_end {
+                    while p > 0 && matches!(scan[p - 1], b' ' | b'\t' | b'\r' | b'\n') {
+                        p -= 1;
+                    }
+                    let e = p;
+                    while p > 0
+                        && !matches!(
+                            scan[p - 1],
+                            b' ' | b'\t'
+                                | b'\r'
+                                | b'\n'
+                                | b'/'
+                                | b'['
+                                | b']'
+                                | b'('
+                                | b')'
+                                | b'<'
+                                | b'>'
+                                | b'%'
+                        )
+                    {
+                        p -= 1;
+                    }
+                    if p > 0 && scan[p - 1] == b'/' && p < e {
+                        invoked.insert(&scan[p..e]);
+                    }
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        if invoked.len() < 2 {
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut jobs: Vec<(u32, PdfObj)> = Vec::new();
+        for (name, val) in entries {
+            if !invoked.contains(name.as_slice()) {
+                continue;
+            }
+            if let Some((obj_num, _)) = val.as_ref() {
+                if !self.cache.fonts.contains_key(&obj_num) && seen.insert(obj_num) {
+                    jobs.push((obj_num, val.clone()));
+                    if jobs.len() >= 64 {
+                        break;
+                    }
+                }
+            }
+        }
+        if jobs.len() < 2 {
+            return;
+        }
+        let doc_ref = self.doc;
+        let jobs_ref = &jobs;
+        let mut parsed: Vec<Option<Arc<PdfFont>>> = vec![None; jobs.len()];
+        crate::pool::parallel_chunks_mut(&mut parsed, 1, |idx, sl| {
+            if let Ok(f) = PdfFont::from_obj(doc_ref, &jobs_ref[idx].1) {
+                sl[0] = Some(Arc::new(f));
+            }
+        });
+        for ((obj_num, _), opt) in jobs.into_iter().zip(parsed.into_iter()) {
+            if let Some(f) = opt {
+                self.cache.fonts.insert(obj_num, f);
+            }
+        }
+    }
+
     fn predecode_invoked_images(&mut self, stream: &[u8], resources: &PdfObj) {
         if stream.len() > 256 * 1024
             || crate::pool::available_threads() < 2
-            || self.cache.decoded_images.len() >= 56
+            || self.cache.decoded_images.len() >= 112
         {
             return;
         }
@@ -8120,23 +8871,33 @@ impl<'a> Interpreter<'a> {
                 None
             } else {
                 dict_get(&st.dict, b"ColorSpace")
-                    .and_then(|cso| ColorSpace::from_obj(self.doc, cso, Some(resources)).ok())
+                    .and_then(|cso| self.resolve_colorspace_cached(cso, resources).ok())
             };
             if matches!(pdf_cs, Some(ColorSpace::Indexed { hival: 0, .. })) {
                 continue;
             }
-            let filter_name = dict_get(&st.dict, b"Filter")
+            let (is_jpx, is_dct_any) = dict_get(&st.dict, b"Filter")
                 .and_then(|o| self.doc.resolve(o).ok())
-                .and_then(|o| match o {
-                    PdfObj::Name(n) => Some(n),
-                    PdfObj::Array(a) if a.len() == 1 => a[0].as_name().map(|s| s.to_vec()),
-                    _ => None,
-                });
-            let is_jpx = matches!(filter_name.as_deref(), Some(b"JPXDecode"));
-            let is_dct = matches!(filter_name.as_deref(), Some(b"DCTDecode" | b"DCT"));
-            // Never bypass 1/4× DCT downscaling on low-res `@1000` pages (`3309453`, `3949713`)
+                .map(|o| match o {
+                    PdfObj::Name(n) => (
+                        n == b"JPXDecode",
+                        n == b"DCTDecode" || n == b"DCT",
+                    ),
+                    PdfObj::Array(a) if a.len() == 1 => (
+                        a[0].as_name() == Some(b"JPXDecode"),
+                        matches!(a[0].as_name(), Some(b"DCTDecode" | b"DCT")),
+                    ),
+                    PdfObj::Array(a) if a.len() == 2 => (
+                        false,
+                        matches!(a[0].as_name(), Some(b"FlateDecode" | b"Fl"))
+                            && matches!(a[1].as_name(), Some(b"DCTDecode" | b"DCT")),
+                    ),
+                    _ => (false, false),
+                })
+                .unwrap_or((false, false));
+            // Never bypass 1/2×..1/4× DCT downscaling on low-res `@1000` pages (`3309453`, `3949713`)
             // or JPX wavelet downscaling on large JPX images (`5436315`)!
-            if is_dct && page_max_side <= 1500 && w.max(h) > 512 {
+            if is_dct_any && page_max_side <= 1500 && w.max(h) > 512 {
                 continue;
             }
             if is_jpx {
@@ -8255,7 +9016,7 @@ impl<'a> Interpreter<'a> {
 
         for slot in results {
             if let Some((obj_num, img)) = slot.into_inner().unwrap() {
-                if self.cache.decoded_images.len() < 64 {
+                if self.cache.decoded_images.len() < 128 {
                     let len = img.data.len();
                     self.cache.charge_bytes(len + 64);
                     self.cache.decoded_images.insert((obj_num, 0), img);
@@ -9896,7 +10657,8 @@ impl<'a> Interpreter<'a> {
         let cs = if is_mask {
             ColorSpace::DeviceGray
         } else if let Some(cs_obj) = dict_get(dict, b"ColorSpace").or_else(|| dict_get(dict, b"CS")) {
-            ColorSpace::from_obj(self.doc, cs_obj, Some(resources)).unwrap_or(ColorSpace::DeviceRGB)
+            self.resolve_colorspace_cached(cs_obj, resources)
+                .unwrap_or(ColorSpace::DeviceRGB)
         } else {
             ColorSpace::DeviceRGB
         };
@@ -10164,8 +10926,13 @@ impl<'a> Interpreter<'a> {
                 }
             });
 
-        // Optional /Mask: either color-key array `[min0 max0 ...]` OR explicit stencil mask Image stream (ISO 32000 §8.9.6.3)
-        let mask_resolved = dict_get(dict, b"Mask").and_then(|o| self.doc.resolve(o).ok());
+        // Optional /Mask: either color-key array `[min0 max0 ...]` OR explicit stencil mask Image stream (ISO 32000 §8.9.6.3).
+        // ISO 32000-1 §11.6.5.3: if `/SMask` is present on the image, any `/Mask` entry MUST be ignored!
+        let mask_resolved = if img_smask.is_none() {
+            dict_get(dict, b"Mask").and_then(|o| self.doc.resolve(o).ok())
+        } else {
+            None
+        };
         let color_key_mask: Option<Vec<(u32, u32)>> = mask_resolved
             .as_ref()
             .and_then(|o| o.as_array().map(|a| a.to_vec()))
@@ -10603,18 +11370,25 @@ impl<'a> Interpreter<'a> {
             Vec::new()
         };
 
-        let can_parallel = dst_w.saturating_mul(dst_h) >= 48_000
-            && dst_h >= 16
-            && mask_pat_name.is_none()
-            && !self.surface.knockout
-            && crate::pool::available_threads() >= 2;
+        // Unified fast banded path for ALL image sizes (non-knockout, non-pattern-mask):
+        // Uses 10-core parallelism when `dst_w * dst_h >= 16_384 && dst_h >= 16`, or runs
+        // a single zero-overhead band directly for smaller images — giving EVERY small image
+        // (`3309453`, `0760840`, `3949072`) the full integer RGB8/LUT/CMYK/1-bit/8-bit box filters!
+        let use_fast_banded = mask_pat_name.is_none() && !self.surface.knockout;
 
-        if can_parallel {
+        if use_fast_banded {
             self.surface.ensure_bg();
             if !self.surface.isolated || mode != BlendMode::Normal {
                 self.surface.promote_to_f32();
             }
-            let n_threads = crate::pool::available_threads().min(dst_h);
+            let do_parallel = dst_w.saturating_mul(dst_h) >= 16_384
+                && dst_h >= 16
+                && crate::pool::available_threads() >= 2;
+            let n_threads = if do_parallel {
+                crate::pool::available_threads().min(dst_h)
+            } else {
+                1
+            };
             let rows_per = (dst_h + n_threads - 1) / n_threads;
             let n_bands = (dst_h + rows_per - 1) / rows_per;
             let clip_opt = clip_ref.as_deref();
@@ -10770,7 +11544,7 @@ impl<'a> Interpreter<'a> {
             let sm_ix_lut_ref = &sm_ix_lut;
             let lut_u8_ref = lut_u8.as_ref();
 
-            crate::pool::parallel_for(n_bands, |tid| {
+            let run_band = |tid: usize| {
                 let ry0 = y0 + tid * rows_per;
                 let ry1 = (ry0 + rows_per).min(y1);
 
@@ -11024,20 +11798,14 @@ impl<'a> Interpreter<'a> {
                     let fast_box_rgb8 = fast_rgb8_src
                         && ck_opt.is_none()
                         && em_opt.is_none()
-                        && ism_opt.is_none()
                         && img_matte.is_none()
-                        && eff_w == iw
-                        && eff_h == ih
                         && data.len() >= ih * row_bytes;
                     let fast_box_lut8 = !is_mask
                         && bpc == 8
                         && lut_ref.is_some()
                         && ck_opt.is_none()
                         && em_opt.is_none()
-                        && ism_opt.is_none()
                         && img_matte.is_none()
-                        && eff_w == iw
-                        && eff_h == ih
                         && data.len() >= ih * row_bytes;
                     let fast_box_1bit = !is_mask
                         && bpc == 1
@@ -11182,7 +11950,9 @@ impl<'a> Interpreter<'a> {
                             continue;
                         }
 
-                        // Pure integer `u32` 8-bit Indexed/Gray LUT box-filter (`3309453`: 10× faster!)
+                        // Pure integer `u32` 8-bit Indexed/Gray/Separation LUT box-filter (BOTH with and without `/SMask`!):
+                        // Always maps index -> RGB via `tbl` BEFORE averaging so discrete `/Indexed` palettes
+                        // (`0205580|1`) never blend palette indices into wrong colors!
                         if fast_box_lut8 {
                             let tbl = box_lut_u8.as_ref().unwrap();
                             for dx in 0..dst_w {
@@ -11203,49 +11973,90 @@ impl<'a> Interpreter<'a> {
                                 if clip_a <= 0.0 {
                                     continue;
                                 }
-                                let (mut r_u, mut g_u, mut b_u, mut cnt_u) = (0u32, 0u32, 0u32, 0u32);
-                                let mut ey = iy0;
-                                while ey < iy1 {
-                                    let roff = ey * row_bytes;
-                                    let mut ex = ix0;
-                                    while ex < ix1 {
-                                        let c = tbl[data[roff + ex] as usize];
-                                        r_u += c[0] as u32;
-                                        g_u += c[1] as u32;
-                                        b_u += c[2] as u32;
-                                        cnt_u += 1;
-                                        ex += step_x;
-                                    }
-                                    ey += step_y;
-                                }
-                                if cnt_u > 0 {
-                                    let half = cnt_u >> 1;
-                                    let r8 = ((r_u + half) / cnt_u) as u8;
-                                    let g8 = ((g_u + half) / cnt_u) as u8;
-                                    let b8 = ((b_u + half) / cnt_u) as u8;
-                                    let cov = (frac_x * frac_y * clip_a).clamp(0.0, 1.0);
-                                    if is_rgb8_surf && sm_opt.is_none() && cov >= 0.9999 && fill_alpha >= 0.9999 {
-                                        unsafe {
-                                            let p = (surf_ptr as *mut u8).add((srow + px) * 3);
-                                            *p = r8;
-                                            *p.add(1) = g8;
-                                            *p.add(2) = b8;
+                                if let Some((sw, sh, ref sa)) = ism_opt {
+                                    let (mut r_u, mut g_u, mut b_u, mut a_u, mut cnt_u) =
+                                        (0u32, 0u32, 0u32, 0u32, 0u32);
+                                    let mut ey = iy0;
+                                    while ey < iy1 {
+                                        let iy = ((ey * ih) / eff_h).min(ih - 1);
+                                        let roff = iy * row_bytes;
+                                        let sy = ((ey * *sh) / eff_h).min(sh - 1);
+                                        let sm_row = &sa[sy * *sw..(sy + 1) * *sw];
+                                        let mut ex = ix0;
+                                        while ex < ix1 {
+                                            let sx = ((ex * *sw) / eff_w).min(sw - 1);
+                                            let a8 = sm_row[sx] as u32;
+                                            if a8 > 0 {
+                                                let ix = ((ex * iw) / eff_w).min(iw - 1);
+                                                let c = tbl[data[roff + ix] as usize];
+                                                r_u += c[0] as u32 * a8;
+                                                g_u += c[1] as u32 * a8;
+                                                b_u += c[2] as u32 * a8;
+                                                a_u += a8;
+                                            }
+                                            cnt_u += 1;
+                                            ex += step_x;
                                         }
-                                    } else {
-                                        const INV255: f32 = 1.0 / 255.0;
-                                        write_px(
-                                            srow + px,
-                                            [r8 as f32 * INV255, g8 as f32 * INV255, b8 as f32 * INV255],
-                                            cov,
-                                            fill_alpha,
-                                        );
+                                        ey += step_y;
+                                    }
+                                    if cnt_u > 0 && a_u > 0 {
+                                        let inv_a = 1.0 / (a_u as f32 * 255.0);
+                                        let rgb = [
+                                            (r_u as f32 * inv_a).clamp(0.0, 1.0),
+                                            (g_u as f32 * inv_a).clamp(0.0, 1.0),
+                                            (b_u as f32 * inv_a).clamp(0.0, 1.0),
+                                        ];
+                                        let sm_f = (a_u as f32 / (cnt_u as f32 * 255.0)).clamp(0.0, 1.0);
+                                        let cov = (frac_x * frac_y * sm_f * clip_a).clamp(0.0, 1.0);
+                                        if cov > 1e-6 {
+                                            write_px(srow + px, rgb, cov, fill_alpha);
+                                        }
+                                    }
+                                } else {
+                                    let (mut r_u, mut g_u, mut b_u, mut cnt_u) = (0u32, 0u32, 0u32, 0u32);
+                                    let mut ey = iy0;
+                                    while ey < iy1 {
+                                        let roff = ey * row_bytes;
+                                        let mut ex = ix0;
+                                        while ex < ix1 {
+                                            let c = tbl[data[roff + ex] as usize];
+                                            r_u += c[0] as u32;
+                                            g_u += c[1] as u32;
+                                            b_u += c[2] as u32;
+                                            cnt_u += 1;
+                                            ex += step_x;
+                                        }
+                                        ey += step_y;
+                                    }
+                                    if cnt_u > 0 {
+                                        let half = cnt_u >> 1;
+                                        let r8 = ((r_u + half) / cnt_u) as u8;
+                                        let g8 = ((g_u + half) / cnt_u) as u8;
+                                        let b8 = ((b_u + half) / cnt_u) as u8;
+                                        let cov = (frac_x * frac_y * clip_a).clamp(0.0, 1.0);
+                                        if is_rgb8_surf && sm_opt.is_none() && cov >= 0.9999 && fill_alpha >= 0.9999 {
+                                            unsafe {
+                                                let p = (surf_ptr as *mut u8).add((srow + px) * 3);
+                                                *p = r8;
+                                                *p.add(1) = g8;
+                                                *p.add(2) = b8;
+                                            }
+                                        } else {
+                                            const INV255: f32 = 1.0 / 255.0;
+                                            write_px(
+                                                srow + px,
+                                                [r8 as f32 * INV255, g8 as f32 * INV255, b8 as f32 * INV255],
+                                                cov,
+                                                fill_alpha,
+                                            );
+                                        }
                                     }
                                 }
                             }
                             continue;
                         }
 
-                        // Pure integer `u32` RGB8 box-filter fast path (zero float per source sample!)
+                        // Pure integer `u32` RGB8 box-filter fast path (BOTH with and without `/SMask`!):
                         if fast_box_rgb8 {
                             for dx in 0..dst_w {
                                 let px = x0 + dx;
@@ -11265,42 +12076,83 @@ impl<'a> Interpreter<'a> {
                                 if clip_a <= 0.0 {
                                     continue;
                                 }
-                                let (mut r_u, mut g_u, mut b_u, mut cnt_u) = (0u32, 0u32, 0u32, 0u32);
-                                let mut ey = iy0;
-                                while ey < iy1 {
-                                    let roff = ey * row_bytes;
-                                    let mut ex = ix0;
-                                    while ex < ix1 {
-                                        let off = roff + ex * 3;
-                                        r_u += data[off] as u32;
-                                        g_u += data[off + 1] as u32;
-                                        b_u += data[off + 2] as u32;
-                                        cnt_u += 1;
-                                        ex += step_x;
-                                    }
-                                    ey += step_y;
-                                }
-                                if cnt_u > 0 {
-                                    let half = cnt_u >> 1;
-                                    let r8 = ((r_u + half) / cnt_u) as u8;
-                                    let g8 = ((g_u + half) / cnt_u) as u8;
-                                    let b8 = ((b_u + half) / cnt_u) as u8;
-                                    let cov = (frac_x * frac_y * clip_a).clamp(0.0, 1.0);
-                                    if is_rgb8_surf && sm_opt.is_none() && cov >= 0.9999 && fill_alpha >= 0.9999 {
-                                        unsafe {
-                                            let p = (surf_ptr as *mut u8).add((srow + px) * 3);
-                                            *p = r8;
-                                            *p.add(1) = g8;
-                                            *p.add(2) = b8;
+                                if let Some((sw, sh, ref sa)) = ism_opt {
+                                    let (mut r_u, mut g_u, mut b_u, mut a_u, mut cnt_u) =
+                                        (0u32, 0u32, 0u32, 0u32, 0u32);
+                                    let mut ey = iy0;
+                                    while ey < iy1 {
+                                        let iy = ((ey * ih) / eff_h).min(ih - 1);
+                                        let roff = iy * row_bytes;
+                                        let sy = ((ey * *sh) / eff_h).min(sh - 1);
+                                        let sm_row = &sa[sy * *sw..(sy + 1) * *sw];
+                                        let mut ex = ix0;
+                                        while ex < ix1 {
+                                            let sx = ((ex * *sw) / eff_w).min(sw - 1);
+                                            let a8 = sm_row[sx] as u32;
+                                            if a8 > 0 {
+                                                let ix = ((ex * iw) / eff_w).min(iw - 1);
+                                                let off = roff + ix * 3;
+                                                r_u += data[off] as u32 * a8;
+                                                g_u += data[off + 1] as u32 * a8;
+                                                b_u += data[off + 2] as u32 * a8;
+                                                a_u += a8;
+                                            }
+                                            cnt_u += 1;
+                                            ex += step_x;
                                         }
-                                    } else {
-                                        const INV255: f32 = 1.0 / 255.0;
-                                        write_px(
-                                            srow + px,
-                                            [r8 as f32 * INV255, g8 as f32 * INV255, b8 as f32 * INV255],
-                                            cov,
-                                            fill_alpha,
-                                        );
+                                        ey += step_y;
+                                    }
+                                    if cnt_u > 0 && a_u > 0 {
+                                        let inv_a = 1.0 / (a_u as f32 * 255.0);
+                                        let rgb = [
+                                            (r_u as f32 * inv_a).clamp(0.0, 1.0),
+                                            (g_u as f32 * inv_a).clamp(0.0, 1.0),
+                                            (b_u as f32 * inv_a).clamp(0.0, 1.0),
+                                        ];
+                                        let sm_f = (a_u as f32 / (cnt_u as f32 * 255.0)).clamp(0.0, 1.0);
+                                        let cov = (frac_x * frac_y * sm_f * clip_a).clamp(0.0, 1.0);
+                                        if cov > 1e-6 {
+                                            write_px(srow + px, rgb, cov, fill_alpha);
+                                        }
+                                    }
+                                } else {
+                                    let (mut r_u, mut g_u, mut b_u, mut cnt_u) = (0u32, 0u32, 0u32, 0u32);
+                                    let mut ey = iy0;
+                                    while ey < iy1 {
+                                        let roff = ey * row_bytes;
+                                        let mut ex = ix0;
+                                        while ex < ix1 {
+                                            let off = roff + ex * 3;
+                                            r_u += data[off] as u32;
+                                            g_u += data[off + 1] as u32;
+                                            b_u += data[off + 2] as u32;
+                                            cnt_u += 1;
+                                            ex += step_x;
+                                        }
+                                        ey += step_y;
+                                    }
+                                    if cnt_u > 0 {
+                                        let half = cnt_u >> 1;
+                                        let r8 = ((r_u + half) / cnt_u) as u8;
+                                        let g8 = ((g_u + half) / cnt_u) as u8;
+                                        let b8 = ((b_u + half) / cnt_u) as u8;
+                                        let cov = (frac_x * frac_y * clip_a).clamp(0.0, 1.0);
+                                        if is_rgb8_surf && sm_opt.is_none() && cov >= 0.9999 && fill_alpha >= 0.9999 {
+                                            unsafe {
+                                                let p = (surf_ptr as *mut u8).add((srow + px) * 3);
+                                                *p = r8;
+                                                *p.add(1) = g8;
+                                                *p.add(2) = b8;
+                                            }
+                                        } else {
+                                            const INV255: f32 = 1.0 / 255.0;
+                                            write_px(
+                                                srow + px,
+                                                [r8 as f32 * INV255, g8 as f32 * INV255, b8 as f32 * INV255],
+                                                cov,
+                                                fill_alpha,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -11382,6 +12234,7 @@ impl<'a> Interpreter<'a> {
                             //   pixels never bleed color, while STILL calling `cs.to_rgb()` ONLY ONCE per output pixel!
                             if !is_mask
                                 && bpc == 8
+                                && lut_ref.is_none()
                                 && ncomp >= 1
                                 && ncomp <= 4
                                 && ck_opt.is_none()
@@ -11651,7 +12504,12 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 }
-            });
+            };
+            if n_bands >= 2 {
+                crate::pool::parallel_for(n_bands, run_band);
+            } else {
+                run_band(0);
+            }
             return;
         }
 
@@ -12546,6 +13404,84 @@ fn res_may_use_non_normal_blend(
     false
 }
 
+/// Conservative check that a leaf non-isolated knockout Transparency Group (`K=true, I=false`)
+/// contains ONLY 100% opaque Normal-blend primitives (no XObjects, no Patterns, no Shadings, and
+/// every `/ExtGState` has `ca=CA=1`, `BM=Normal`, `SMask=None`), making direct painting onto the
+/// parent canvas algebraically exact with zero 445 MB group-surface allocation (ISO 32000-1 §11.4.6).
+fn form_resources_opaque_normal_leaf(doc: &Document, st: &PdfStream, parent_res: &PdfObj) -> bool {
+    let res_owned;
+    let res: &PdfObj = match dict_get(&st.dict, b"Resources") {
+        Some(r) => match doc.resolve_arc(r) {
+            Ok(o) => {
+                res_owned = o;
+                &res_owned
+            }
+            Err(_) => return false,
+        },
+        None => parent_res,
+    };
+    for key in [b"XObject".as_slice(), b"Pattern".as_slice(), b"Shading".as_slice()] {
+        if let Some(raw) = res.dict_get(key) {
+            if let Ok(obj) = doc.resolve_arc(raw) {
+                if obj.as_dict().map_or(true, |d| !d.is_empty()) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+    }
+    if let Some(gs_raw) = res.dict_get(b"ExtGState") {
+        let Ok(gs_dict) = doc.resolve_arc(gs_raw) else {
+            return false;
+        };
+        if let Some(entries) = gs_dict.as_dict() {
+            for (_, v) in entries {
+                let Ok(g) = doc.resolve_arc(v) else {
+                    return false;
+                };
+                if let Some(ca) = g.dict_get(b"ca").and_then(|o| doc.resolve_f64(o)) {
+                    if ca < 0.9999 {
+                        return false;
+                    }
+                }
+                if let Some(ca) = g.dict_get(b"CA").and_then(|o| doc.resolve_f64(o)) {
+                    if ca < 0.9999 {
+                        return false;
+                    }
+                }
+                if let Some(bm_raw) = g.dict_get(b"BM") {
+                    let Ok(bm_obj) = doc.resolve_arc(bm_raw) else {
+                        return false;
+                    };
+                    let is_normal = match &*bm_obj {
+                        PdfObj::Name(n) => n == b"Normal" || n == b"Compatible",
+                        PdfObj::Array(arr) => arr
+                            .iter()
+                            .filter_map(|it| doc.resolve_arc(it).ok())
+                            .filter_map(|it| it.as_name().and_then(BlendMode::from_name_opt))
+                            .next()
+                            .map_or(true, |m| m == BlendMode::Normal),
+                        _ => true,
+                    };
+                    if !is_normal {
+                        return false;
+                    }
+                }
+                if let Some(sm_raw) = g.dict_get(b"SMask") {
+                    let Ok(sm_obj) = doc.resolve_arc(sm_raw) else {
+                        return false;
+                    };
+                    if !sm_obj.is_null() && sm_obj.as_name() != Some(b"None") {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Conservative check that an isolated Transparency Group Form XObject only uses `BlendMode::Normal`
 /// (and no nested non-isolated/knockout groups), making Porter-Duff `SrcOver` associativity exact
 /// so the group surface can be elided with zero allocation (ISO 32000-1 §11.4.4–§11.4.5).
@@ -12662,6 +13598,55 @@ fn form_resources_normal_blend_only(
         }
     }
     true
+}
+
+/// Structural check for true multi-level recursive Form XObject DAGs (`Form -> Form -> Form`,
+/// e.g. `fractal`, `infinito`, or self-referencing/multi-child Form hierarchies).
+/// Flat or 1-level isolated transparency groups return `false` so they render at exact 1× device
+/// resolution instead of paying 3.7× (2048–4096px) mipmap pyramid overhead!
+fn is_form_multilevel_dag(doc: &Document, st: &crate::pdf::object::PdfStream) -> bool {
+    let Some(xo_dict) = dict_get(&st.dict, b"Resources")
+        .and_then(|r| doc.resolve(r).ok())
+        .and_then(|r| r.dict_get(b"XObject").and_then(|x| doc.resolve(x).ok()))
+    else {
+        return false;
+    };
+    let Some(entries) = xo_dict.as_dict() else {
+        return false;
+    };
+    for (_, v) in entries.iter().take(16) {
+        let Ok(obj) = doc.resolve(v) else { continue };
+        let Some(child) = obj.as_stream() else { continue };
+        if dict_get(&child.dict, b"Subtype").and_then(|o| o.as_name()) != Some(b"Form") {
+            continue;
+        }
+        if child.obj_num != 0 && child.obj_num == st.obj_num {
+            return true;
+        }
+        // Does `child` ITSELF declare nested `/Subtype /Form` XObjects (depth >= 2)?
+        if let Some(sub_xo) = dict_get(&child.dict, b"Resources")
+            .and_then(|r| doc.resolve(r).ok())
+            .and_then(|r| r.dict_get(b"XObject").and_then(|x| doc.resolve(x).ok()))
+        {
+            if let Some(sub_entries) = sub_xo.as_dict() {
+                let has_grandchild_form = sub_entries.iter().take(16).any(|(_, sv)| {
+                    doc.resolve(sv)
+                        .ok()
+                        .and_then(|o| o.as_stream().cloned())
+                        .and_then(|gs| {
+                            dict_get(&gs.dict, b"Subtype")
+                                .and_then(|n| n.as_name())
+                                .map(|n| n == b"Form")
+                        })
+                        .unwrap_or(false)
+                });
+                if has_grandchild_form {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Resolve the `/DecodeParms` dictionary belonging specifically to the `/FlateDecode` filter
@@ -16259,5 +17244,273 @@ fn subpaths_clamped_bbox(subs: &[Subpath], clip_bbox: [usize; 4]) -> Option<[usi
         Some([x0, y0, x1, y1])
     } else {
         None
+    }
+}
+
+fn rasterize_glyph_mask(
+    cg: &crate::font::CachedGlyph,
+    sx: f64,
+    sy: f64,
+    off_x: f64,
+    off_y: f64,
+    flat_tol: f64,
+    faux_bold: Option<(f64, u8, u8, f64)>,
+    subs: &mut Vec<Subpath>,
+) -> Arc<CachedGlyphMask> {
+    let x_a = cg.bbox[0] * sx + off_x;
+    let x_b = cg.bbox[2] * sx + off_x;
+    let y_a = cg.bbox[1] * sy + off_y;
+    let y_b = cg.bbox[3] * sy + off_y;
+    let pad = if let Some((lw_px, _, _, _)) = faux_bold {
+        (lw_px * 2.0).ceil().clamp(2.0, 24.0) as i64
+    } else {
+        2i64
+    };
+    let min_gx = (x_a.min(x_b).floor().clamp(-1e9, 1e9) as i64) - pad;
+    let max_gx = (x_a.max(x_b).ceil().clamp(-1e9, 1e9) as i64) + pad;
+    let min_gy = (y_a.min(y_b).floor().clamp(-1e9, 1e9) as i64) - pad;
+    let max_gy = (y_a.max(y_b).ceil().clamp(-1e9, 1e9) as i64) + pad;
+    let rw = max_gx.saturating_sub(min_gx).clamp(1, 512) as usize;
+    let rh = max_gy.saturating_sub(min_gy).clamp(1, 512) as usize;
+    let local_mat = Matrix([
+        sx,
+        0.0,
+        0.0,
+        sy,
+        off_x - min_gx as f64,
+        off_y - min_gy as f64,
+    ]);
+    flatten_path_into(&cg.path, local_mat, flat_tol, subs);
+    if let Some((lw_px, cap, join, miter)) = faux_bold {
+        let m_fill = rasterize_subpaths(subs, rw, rh, [0, 0, rw, rh], FillRule::NonZero);
+        let sp_polys = stroke_to_polygons(subs, lw_px, cap, join, miter);
+        let m_stroke =
+            rasterize_subpaths_analytical(&sp_polys, rw, rh, [0, 0, rw, rh], FillRule::NonZero);
+        match (m_fill, m_stroke) {
+            (Some(mf), Some(ms)) => {
+                let ux0 = mf.x0.min(ms.x0);
+                let uy0 = mf.y0.min(ms.y0);
+                let ux1 = mf.x1.max(ms.x1);
+                let uy1 = mf.y1.max(ms.y1);
+                let uw = ux1 - ux0;
+                let uh = uy1 - uy0;
+                let mut cov_f = vec![0.0f32; uw * uh];
+                for r in mf.y0..mf.y1 {
+                    let dst_r = (r - uy0) * uw;
+                    let src_r = (r - mf.y0) * (mf.x1 - mf.x0);
+                    for c in mf.x0..mf.x1 {
+                        cov_f[dst_r + (c - ux0)] = mf.cov[src_r + (c - mf.x0)].clamp(0.0, 1.0);
+                    }
+                }
+                for r in ms.y0..ms.y1 {
+                    let dst_r = (r - uy0) * uw;
+                    let src_r = (r - ms.y0) * (ms.x1 - ms.x0);
+                    for c in ms.x0..ms.x1 {
+                        let sa = ms.cov[src_r + (c - ms.x0)].clamp(0.0, 1.0);
+                        let d = &mut cov_f[dst_r + (c - ux0)];
+                        *d = (*d + sa - *d * sa).clamp(0.0, 1.0);
+                    }
+                }
+                let cov_u8: Vec<u8> = cov_f.iter().map(|&c| (c * 255.0 + 0.5) as u8).collect();
+                Arc::new(CachedGlyphMask {
+                    dx: (ux0 as i64 + min_gx).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                    dy: (uy0 as i64 + min_gy).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                    w: uw,
+                    h: uh,
+                    cov: cov_u8,
+                })
+            }
+            (Some(cm), None) | (None, Some(cm)) => {
+                let cov_u8: Vec<u8> = cm
+                    .cov
+                    .iter()
+                    .map(|&c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+                    .collect();
+                Arc::new(CachedGlyphMask {
+                    dx: (cm.x0 as i64 + min_gx).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                    dy: (cm.y0 as i64 + min_gy).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                    w: cm.x1 - cm.x0,
+                    h: cm.y1 - cm.y0,
+                    cov: cov_u8,
+                })
+            }
+            (None, None) => Arc::new(CachedGlyphMask {
+                dx: 0,
+                dy: 0,
+                w: 0,
+                h: 0,
+                cov: Vec::new(),
+            }),
+        }
+    } else if let Some(cm) = rasterize_subpaths(subs, rw, rh, [0, 0, rw, rh], FillRule::NonZero) {
+        let cov_u8: Vec<u8> = cm
+            .cov
+            .iter()
+            .map(|&c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+            .collect();
+        Arc::new(CachedGlyphMask {
+            dx: (cm.x0 as i64 + min_gx).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            dy: (cm.y0 as i64 + min_gy).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            w: cm.x1 - cm.x0,
+            h: cm.y1 - cm.y0,
+            cov: cov_u8,
+        })
+    } else {
+        Arc::new(CachedGlyphMask {
+            dx: 0,
+            dy: 0,
+            w: 0,
+            h: 0,
+            cov: Vec::new(),
+        })
+    }
+}
+
+fn rasterize_pending_glyph(
+    job: &PendingGlyphJob,
+    subs: &mut Vec<Subpath>,
+) -> Arc<CachedGlyphMask> {
+    if job.is_type0 {
+        if let Some(cg) = job.font.get_cid_fast(job.key_id) {
+            rasterize_glyph_mask(
+                cg,
+                job.sx,
+                job.sy,
+                job.off_x,
+                job.off_y,
+                job.flat_tol,
+                job.faux_bold,
+                subs,
+            )
+        } else {
+            let cg = job.font.get_cid_cached(job.key_id);
+            rasterize_glyph_mask(
+                &cg,
+                job.sx,
+                job.sy,
+                job.off_x,
+                job.off_y,
+                job.flat_tol,
+                job.faux_bold,
+                subs,
+            )
+        }
+    } else {
+        let cg = job.font.get_simple_cached(job.key_id as u8);
+        rasterize_glyph_mask(
+            cg,
+            job.sx,
+            job.sy,
+            job.off_x,
+            job.off_y,
+            job.flat_tol,
+            job.faux_bold,
+            subs,
+        )
+    }
+}
+
+fn blit_glyph_mask_serial(
+    surface: &mut Surface,
+    mask: &CachedGlyphMask,
+    gx0: i64,
+    gy0: i64,
+    dx_lo: usize,
+    dx_hi: usize,
+    dy_lo: usize,
+    dy_hi: usize,
+    rgb: [f32; 3],
+    opacity: f32,
+    clip: Option<&ClipMask>,
+) {
+    let w = surface.width;
+    let mr_start = (dy_lo as i64 - gy0) as usize;
+    let mc_start = (dx_lo as i64 - gx0) as usize;
+    let vis_w = dx_hi - dx_lo;
+    let vis_h = dy_hi - dy_lo;
+    let sr_u8 = (rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let sg_u8 = (rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let sb_u8 = (rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    const INV255: f32 = 1.0 / 255.0;
+    if let Some(ref mut rgb8) = surface.rgb8 {
+        if clip.is_none() && opacity >= 0.999 {
+            let sr32 = sr_u8 as u32;
+            let sg32 = sg_u8 as u32;
+            let sb32 = sb_u8 as u32;
+            for dr in 0..vis_h {
+                let py = dy_lo + dr;
+                let srow = py * w + dx_lo;
+                let mrow = (mr_start + dr) * mask.w + mc_start;
+                let cov_row = &mask.cov[mrow..mrow + vis_w];
+                for (dc, &c8) in cov_row.iter().enumerate() {
+                    if c8 == 0 {
+                        continue;
+                    }
+                    let off = (srow + dc) * 3;
+                    if c8 == 255 {
+                        rgb8[off] = sr_u8;
+                        rgb8[off + 1] = sg_u8;
+                        rgb8[off + 2] = sb_u8;
+                    } else {
+                        let a = c8 as u32;
+                        let inv = 255u32 - a;
+                        rgb8[off] = ((sr32 * a + rgb8[off] as u32 * inv + 127) / 255) as u8;
+                        rgb8[off + 1] = ((sg32 * a + rgb8[off + 1] as u32 * inv + 127) / 255) as u8;
+                        rgb8[off + 2] = ((sb32 * a + rgb8[off + 2] as u32 * inv + 127) / 255) as u8;
+                    }
+                }
+            }
+        } else {
+            for dr in 0..vis_h {
+                let py = dy_lo + dr;
+                let srow = py * w;
+                let mrow = (mr_start + dr) * mask.w + mc_start;
+                for dc in 0..vis_w {
+                    let c8 = mask.cov[mrow + dc];
+                    if c8 == 0 {
+                        continue;
+                    }
+                    let px = dx_lo + dc;
+                    let mut a_s = (c8 as f32 * INV255 * opacity).clamp(0.0, 1.0);
+                    if let Some(cl) = clip {
+                        a_s *= cl.alpha_at(px, py);
+                        if a_s <= 1e-6 {
+                            continue;
+                        }
+                    }
+                    let off = (srow + px) * 3;
+                    if a_s >= 0.99999 {
+                        rgb8[off] = sr_u8;
+                        rgb8[off + 1] = sg_u8;
+                        rgb8[off + 2] = sb_u8;
+                    } else {
+                        blend_rgb8_pixel(&mut rgb8[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
+                    }
+                }
+            }
+        }
+    } else {
+        let premul = surface.premul;
+        surface.mark_dirty_rows(dy_lo, dy_hi);
+        for dr in 0..vis_h {
+            let py = dy_lo + dr;
+            let srow = py * w;
+            let mrow = (mr_start + dr) * mask.w + mc_start;
+            for dc in 0..vis_w {
+                let c8 = mask.cov[mrow + dc];
+                if c8 == 0 {
+                    continue;
+                }
+                let px = dx_lo + dc;
+                let mut a_s = (c8 as f32 * INV255 * opacity).clamp(0.0, 1.0);
+                if let Some(cl) = clip {
+                    a_s *= cl.alpha_at(px, py);
+                    if a_s <= 1e-6 {
+                        continue;
+                    }
+                }
+                blend_f32_pixel(&mut surface.pixels[srow + px], rgb, a_s, premul);
+            }
+        }
     }
 }
