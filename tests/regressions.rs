@@ -1520,3 +1520,39 @@ fn regression_batched_fills_keep_painters_order_across_clips_and_direct_paints()
     assert_eq!(at(50.0, 95.0), [0, 255, 0], "green last, under its own clip");
     assert_eq!(at(50.0, 85.0), [0, 0, 255], "green clipped away below y = 90");
 }
+
+#[test]
+fn regression_rotated_image_interpolates_each_texture_axis_on_its_own() {
+    // A 64x2 image (black row over white row) turned 30 degrees, 8 pt wide and 40 pt tall: minified
+    // 8x along its width and magnified 20x along its height. Texels magnified 4x or more are flat
+    // blocks, so each half stays solid right up to the row boundary; interpolating the rows because
+    // the *other* axis is minified smears the boundary over half the image.
+    let mut data = vec![0u8; 64];
+    data.extend_from_slice(&[255u8; 64]);
+    let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+    let ctm = Matrix([8.0 * c, 8.0 * s, -40.0 * s, 40.0 * c, 60.0, 30.0]);
+    let content = format!(
+        "0.5 g 0 0 100 100 re f q {:.6} {:.6} {:.6} {:.6} 60 30 cm /Im1 Do Q",
+        ctm.0[0], ctm.0[1], ctm.0[2], ctm.0[3]
+    );
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", content.as_bytes()),
+        stream_obj(
+            "/Type /XObject /Subtype /Image /Width 64 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8",
+            &data,
+        ),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    let at = |u: f64, v: f64| {
+        let (x, y) = ctm.transform(u, v);
+        px_rgb(&pix, x.round() as usize, (100.0 - y).round() as usize)[0]
+    };
+    // Image row 0 is the top of the unit square (v near 1); the boundary between rows is v = 0.5.
+    let (black, white) = (at(0.5, 0.60), at(0.5, 0.40));
+    assert!(black <= 10, "upper (black) row is smeared near the row boundary: {black}");
+    assert!(white >= 245, "lower (white) row is smeared near the row boundary: {white}");
+    assert!(at(0.5, 0.9) <= 5 && at(0.5, 0.1) >= 250);
+}
