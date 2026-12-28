@@ -58,6 +58,7 @@ pub fn paint_shading(
     shading_obj: &PdfObj,
     resources: &PdfObj,
     ctm: Matrix,
+    page_inv: Option<&crate::render::state::PageDeviceInv>,
     surface: &mut Surface,
     path_mask: Option<&CoverageMask>,
     clip: Option<&ClipMask>,
@@ -224,7 +225,7 @@ pub fn paint_shading(
 
     match stype {
         1 => paint_type1(
-            doc, &sh, &cs, ctm, sh_bbox, bg_rgb, surface, path_mask, clip, [x0, y0, x1, y1],
+            doc, &sh, &cs, ctm, page_inv, sh_bbox, bg_rgb, surface, path_mask, clip, [x0, y0, x1, y1],
             opacity, mode, smask,
         ),
         2 => paint_type2(
@@ -284,6 +285,7 @@ fn paint_type1(
     sh: &PdfObj,
     cs: &ColorSpace,
     ctm: Matrix,
+    page_inv: Option<&crate::render::state::PageDeviceInv>,
     sh_bbox: Option<[f64; 4]>,
     bg_rgb: Option<[f32; 3]>,
     surface: &mut Surface,
@@ -342,7 +344,7 @@ fn paint_type1(
             if let Some(compiled) =
                 crate::function::ps4_compiler::compile_ps4(ops, &sh_domain, range)
             {
-                let inv_map = crate::render::state::TwoStepInv::from_pair(ctm, sh_mat, total_mat)
+                let inv_map = crate::render::state::TwoStepInv::from_pair_on_page(page_inv, ctm, sh_mat, total_mat)
                     .unwrap_or_else(|| {
                         crate::render::state::TwoStepInv::from_pair(
                             Matrix::IDENTITY,

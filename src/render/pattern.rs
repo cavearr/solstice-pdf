@@ -98,6 +98,7 @@ pub fn paint_pattern(
                 sh_raw,
                 resources,
                 full_pat_ctm,
+                None,
                 &mut interp.surface,
                 Some(mask),
                 clip.as_deref(),

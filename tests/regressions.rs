@@ -1307,3 +1307,109 @@ fn regression_cmap_200k_codespace_ranges_fast_decode() {
     assert_eq!(out[0], (0x24, 0x24));
     assert!(ms < 500.0, "CMap 50k codespace ranges decode took {ms:.1} ms (O(N*M) regression!)");
 }
+
+#[test]
+fn regression_page_pixel_centres_map_back_correctly_rounded() {
+    // A 1000 pt page drawn at 1008 px (or 992 px) has a scale that `f64` cannot represent, so
+    // dividing a pixel centre by it lands one ulp away from the page coordinate. Iterated chaotic
+    // Type 4 shadings (10 000 unrolled Mandelbrot-like steps per pixel) amplify that ulp into a
+    // different colour: the device -> page step must be the correctly rounded `X * pt / px`.
+    use solstice_pdf::render::state::PageDeviceInv;
+    for side_px in [1008.0f64, 992.0] {
+        let s = side_px / 1000.0;
+        let ctm = Matrix([s, 0.0, 0.0, -s, 0.0, 1000.0 * s]);
+        let page = PageDeviceInv::new([0.0, 0.0, 1000.0, 1000.0], 0, 1000.0, side_px, ctm);
+        for i in 0..side_px as usize {
+            let c = i as f64 + 0.5;
+            let (x, y) = page.apply(c, c);
+            assert_eq!(x.to_bits(), (c * 1000.0 / side_px).to_bits(), "x of pixel {i} @ {side_px}");
+            assert_eq!(y.to_bits(), (1000.0 - c * 1000.0 / side_px).to_bits(), "y of pixel {i} @ {side_px}");
+        }
+        // Quarter-turn shading /Matrix: the second stage multiplies by the pivoted inverse.
+        let (k, e, f) = (354.8238299684f64, 506.9900294504f64, 387.804704964f64);
+        let sh = Matrix([0.0, -k, k, 0.0, e, f]);
+        let inv = TwoStepInv::from_pair_on_page(Some(&page), ctm, sh, ctm.concat(sh)).expect("invertible");
+        let (qx, qy) = inv.apply(235.5, 80.5);
+        let (px, py) = (235.5 * 1000.0 / side_px, 1000.0 - 80.5 * 1000.0 / side_px);
+        assert_eq!(qx.to_bits(), ((1.0 / -k) * (py - f)).to_bits());
+        assert_eq!(qy.to_bits(), ((1.0 / k) * (px - e)).to_bits());
+        // Seen from a cropped group surface the page transform only differs by whole pixels.
+        let mut shifted = ctm;
+        shifted.0[4] -= 17.0;
+        shifted.0[5] -= 40.0;
+        let reb = page.rebased_on(shifted).expect("integer translation keeps the exact mapping");
+        let (x, y) = reb.apply(235.5 - 17.0, 80.5 - 40.0);
+        assert_eq!((x.to_bits(), y.to_bits()), (px.to_bits(), py.to_bits()));
+        let mut scaled = ctm;
+        scaled.0[0] *= 2.0;
+        assert!(page.rebased_on(scaled).is_none(), "a different linear part is not page space");
+    }
+    // Every /Rotate inverts its own root transform.
+    for (rot, ctm) in [
+        (90, Matrix([0.0, 1.25, 1.25, 0.0, -10.0 * 1.25, -20.0 * 1.25])),
+        (180, Matrix([-1.25, 0.0, 0.0, 1.25, 620.0 * 1.25, -10.0 * 1.25])),
+        (270, Matrix([0.0, -1.25, -1.25, 0.0, 810.0 * 1.25, 620.0 * 1.25])),
+    ] {
+        let page = PageDeviceInv::new([20.0, 10.0, 620.0, 810.0], rot, 800.0, 1000.0, ctm);
+        let (x, y) = page.apply(123.5, 456.5);
+        let (dx, dy) = ctm.transform(x, y);
+        assert!((dx - 123.5).abs() < 1e-9 && (dy - 456.5).abs() < 1e-9, "rotate {rot}: ({dx}, {dy})");
+    }
+}
+
+#[test]
+fn regression_rotated_image_is_interpolated_with_antialiased_outline() {
+    // A rotated image is a textured parallelogram: its outline needs area coverage (no staircase)
+    // and, when magnified a few times, bilinear reconstruction between texel centres (no blocks).
+    let page = |content: String, image: Vec<u8>| {
+        build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            stream_obj("", content.as_bytes()),
+            image,
+        ])
+    };
+
+    // 1. Solid black 8x8 image as a 40 pt square turned 45 degrees: exact area, soft outline.
+    let k = 40.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let black = stream_obj(
+        "/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        &[0u8; 64],
+    );
+    let pix = render_mem_pdf(page(format!("q {k:.6} {k:.6} {:.6} {k:.6} 50 {:.6} cm /Im1 Do Q", -k, 50.0 - k), black), 100);
+    let (mut ink, mut partial) = (0.0f64, 0usize);
+    for y in 0..100 {
+        for x in 0..100 {
+            let v = px_rgb(&pix, x, y)[0];
+            ink += (255 - v) as f64 / 255.0;
+            if v > 20 && v < 235 {
+                partial += 1;
+            }
+        }
+    }
+    assert!((ink - 1600.0).abs() < 12.0, "rotated image area is {ink:.1} px, expected 1600");
+    assert!(partial > 60, "rotated image outline is not antialiased ({partial} soft pixels)");
+
+    // 2. An 8x1 ramp magnified 3x and turned 30 degrees: values follow the ramp, not 32-level steps.
+    let ramp: Vec<u8> = (0..8u8).map(|i| i * 32).collect();
+    let img = stream_obj(
+        "/Type /XObject /Subtype /Image /Width 8 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        &ramp,
+    );
+    let (c, s) = (30f64.to_radians().cos() * 24.0, 30f64.to_radians().sin() * 24.0);
+    let ctm = Matrix([c, s, -s, c, 45.0, 30.0]);
+    let pix = render_mem_pdf(page(format!("q {c:.6} {s:.6} {:.6} {c:.6} 45 30 cm /Im1 Do Q", -s), img), 100);
+    let dev = Matrix([1.0, 0.0, 0.0, -1.0, 0.0, 100.0]).concat(ctm);
+    let inv = dev.invert().expect("invertible");
+    let mut worst = 0.0f64;
+    for t in 2..=14 {
+        let (fx, fy) = dev.transform(t as f64 / 16.0, 0.5);
+        let (x, y) = (fx.floor() as usize, fy.floor() as usize);
+        let (u, _) = inv.transform(x as f64 + 0.5, y as f64 + 0.5);
+        let st = (u * 8.0 - 0.5).clamp(0.0, 7.0);
+        let expected = 32.0 * st;
+        worst = worst.max((px_rgb(&pix, x, y)[0] as f64 - expected).abs());
+    }
+    assert!(worst <= 3.0, "magnified rotated image is blocky: worst ramp error {worst:.1} levels");
+}

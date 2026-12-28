@@ -6,6 +6,7 @@ pub mod content;
 pub mod path;
 pub mod pattern;
 pub mod raster;
+pub mod resample;
 pub mod shading;
 pub mod state;
 

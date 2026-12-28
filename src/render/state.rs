@@ -151,24 +151,185 @@ impl StableAffineInv {
     }
 }
 
+/// Exact inverse of the root page transform: device pixels back to default user space (points).
+///
+/// The page scale is the rational `px_side / pt_side` (longest side in pixels over longest side in
+/// points). Dividing by its rounded `f64` value costs up to one extra ulp per coordinate; evaluating
+/// `X * pt_side / px_side` instead yields the correctly rounded page coordinate whenever
+/// `X * pt_side` is exact (every pixel centre of every page with integral point sizes), which is
+/// what a per-pixel procedural shading needs to stay reproducible down to the last bit.
+#[derive(Debug, Clone, Copy)]
+pub struct PageDeviceInv {
+    /// CropBox `[x0, y0, x1, y1]` exactly as used to build the root CTM.
+    pub cb: [f64; 4],
+    /// Normalized `/Rotate` (0, 90, 180 or 270).
+    pub rotate: i32,
+    pub pt_side: f64,
+    pub px_side: f64,
+    /// Root page CTM (user space → device pixels) that this mapping inverts.
+    pub ctm: Matrix,
+    /// Integer device offset of the current surface inside the page raster (cropped groups).
+    pub off_x: f64,
+    pub off_y: f64,
+}
+
+impl PageDeviceInv {
+    pub fn new(cb: [f64; 4], rotate: i32, pt_side: f64, px_side: f64, ctm: Matrix) -> Self {
+        Self {
+            cb,
+            rotate,
+            pt_side,
+            px_side,
+            ctm,
+            off_x: 0.0,
+            off_y: 0.0,
+        }
+    }
+
+    /// This mapping rebased onto `ctm`, if `ctm` is the root page CTM up to an exact whole-pixel
+    /// translation (i.e. current user space *is* default page space, possibly seen from a cropped
+    /// group surface). `None` for any other transform.
+    pub fn rebased_on(&self, ctm: Matrix) -> Option<Self> {
+        let r = self.ctm.0;
+        let c = ctm.0;
+        if !(r[0] == c[0] && r[1] == c[1] && r[2] == c[2] && r[3] == c[3]) {
+            return None;
+        }
+        let ox = r[4] - c[4];
+        let oy = r[5] - c[5];
+        if !(ox.is_finite() && oy.is_finite()) || ox != ox.round() || oy != oy.round() {
+            return None;
+        }
+        // The offset must be exactly recoverable (no rounding crept into the translation).
+        if c[4] + ox != r[4] || c[5] + oy != r[5] || ox.abs() > 1e9 || oy.abs() > 1e9 {
+            return None;
+        }
+        let mut out = *self;
+        out.off_x = ox;
+        out.off_y = oy;
+        Some(out)
+    }
+
+    /// Device `(x, y)` (pixels of the current surface) → default user space, one division per axis.
+    #[inline(always)]
+    pub fn apply(&self, x: f64, y: f64) -> (f64, f64) {
+        let u = (x + self.off_x) * self.pt_side / self.px_side;
+        let v = (y + self.off_y) * self.pt_side / self.px_side;
+        match self.rotate {
+            90 => (self.cb[0] + v, self.cb[1] + u),
+            180 => (self.cb[2] - u, self.cb[1] + v),
+            270 => (self.cb[2] - v, self.cb[3] - u),
+            _ => (self.cb[0] + u, self.cb[3] - v),
+        }
+    }
+}
+
+/// Inverse of the linear part of an affine map obtained by Gaussian elimination with partial
+/// pivoting (the textbook `A·X = I` solve), applied as `q = A⁻¹·(p − t)`.
+#[derive(Debug, Clone, Copy)]
+pub struct PivotedAffineInv {
+    i00: f64,
+    i01: f64,
+    i10: f64,
+    i11: f64,
+    tx: f64,
+    ty: f64,
+}
+
+impl PivotedAffineInv {
+    pub fn of(m: Matrix) -> Option<Self> {
+        let [a, b, c, d, tx, ty] = m.0;
+        if !(a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite()) {
+            return None;
+        }
+        // Rows of `A`: `[a, c]` and `[b, d]`. Partial pivoting on the first column.
+        let swap = b.abs() > a.abs();
+        let (p11, p12, p21, p22) = if swap { (b, d, a, c) } else { (a, c, b, d) };
+        if p11.abs() < 1e-30 {
+            return None;
+        }
+        let l = p21 * (1.0 / p11);
+        let u22 = p22 - l * p12;
+        if u22.abs() < 1e-30 || !u22.is_finite() {
+            return None;
+        }
+        // Solve `L·U·x = P·e_k` for both unit vectors.
+        let solve = |b1: f64, b2: f64| -> (f64, f64) {
+            let y2 = b2 - l * b1;
+            let x2 = y2 / u22;
+            let x1 = (b1 - p12 * x2) / p11;
+            (x1, x2)
+        };
+        let (c0, c1) = if swap {
+            (solve(0.0, 1.0), solve(1.0, 0.0))
+        } else {
+            (solve(1.0, 0.0), solve(0.0, 1.0))
+        };
+        let out = Self {
+            i00: c0.0,
+            i10: c0.1,
+            i01: c1.0,
+            i11: c1.1,
+            tx,
+            ty,
+        };
+        if out.i00.is_finite() && out.i01.is_finite() && out.i10.is_finite() && out.i11.is_finite() {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub fn apply(&self, x: f64, y: f64) -> (f64, f64) {
+        let dx = x - self.tx;
+        let dy = y - self.ty;
+        (self.i00 * dx + self.i01 * dy, self.i10 * dx + self.i11 * dy)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FirstInv {
+    Page(PageDeviceInv),
+    Affine(StableAffineInv),
+}
+
 /// Two-stage backward-stable inverse mapping device pixel coordinates `(px, py)` through
 /// user/page space (`ctm⁻¹`) into shading domain space (`sh_mat⁻¹`) without fusing translations.
 #[derive(Debug, Clone, Copy)]
 pub struct TwoStepInv {
-    first: StableAffineInv,
-    second: Option<StableAffineInv>,
+    first: FirstInv,
+    second: Option<PivotedAffineInv>,
 }
 
 impl TwoStepInv {
     pub fn from_pair(ctm: Matrix, sh_mat: Matrix, total_mat: Matrix) -> Option<Self> {
-        if let (Some(c_inv), Some(s_inv)) = (StableAffineInv::of(ctm), StableAffineInv::of(sh_mat)) {
+        Self::from_pair_on_page(None, ctm, sh_mat, total_mat)
+    }
+
+    /// As `from_pair`, but when `page` says that `ctm` is the root page transform the first stage
+    /// uses the exact rational page mapping instead of a floating-point inverse of `ctm`.
+    pub fn from_pair_on_page(
+        page: Option<&PageDeviceInv>,
+        ctm: Matrix,
+        sh_mat: Matrix,
+        total_mat: Matrix,
+    ) -> Option<Self> {
+        let second = PivotedAffineInv::of(sh_mat);
+        if let (Some(pg), Some(s_inv)) = (page.and_then(|p| p.rebased_on(ctm)), second) {
+            return Some(Self {
+                first: FirstInv::Page(pg),
+                second: Some(s_inv),
+            });
+        }
+        if let (Some(c_inv), Some(s_inv)) = (StableAffineInv::of(ctm), second) {
             Some(Self {
-                first: c_inv,
+                first: FirstInv::Affine(c_inv),
                 second: Some(s_inv),
             })
         } else {
             StableAffineInv::of(total_mat).map(|t_inv| Self {
-                first: t_inv,
+                first: FirstInv::Affine(t_inv),
                 second: None,
             })
         }
@@ -176,7 +337,10 @@ impl TwoStepInv {
 
     #[inline(always)]
     pub fn apply(&self, x: f64, y: f64) -> (f64, f64) {
-        let (ux, uy) = self.first.apply(x, y);
+        let (ux, uy) = match self.first {
+            FirstInv::Page(p) => p.apply(x, y),
+            FirstInv::Affine(a) => a.apply(x, y),
+        };
         match self.second {
             Some(s) => s.apply(ux, uy),
             None => (ux, uy),

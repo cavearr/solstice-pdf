@@ -55,6 +55,8 @@ pub struct Interpreter<'a> {
     pub cache: &'a mut RenderCache,
     pub surface: Surface,
     pub base_ctm: Matrix,
+    /// Exact device → default user space mapping of the page being rendered (`None` off-page).
+    pub page_inv: Option<crate::render::state::PageDeviceInv>,
     pub state: GraphicsState,
     pub stack: Vec<GraphicsState>,
     pub path: Path,
@@ -255,6 +257,13 @@ impl<'a> Interpreter<'a> {
             cache,
             surface,
             base_ctm,
+            page_inv: Some(crate::render::state::PageDeviceInv::new(
+                cb,
+                page.rotate as i32,
+                wpt.max(hpt),
+                max_side as f64,
+                base_ctm,
+            )),
             state: GraphicsState::new(base_ctm),
             stack: Vec::with_capacity(32),
             path: Path::new(),
@@ -2135,6 +2144,7 @@ impl<'a> Interpreter<'a> {
             }
 
             let base_ctm = self.base_ctm;
+            let page_inv = self.page_inv;
             let doc_ref = self.doc;
             let shared_fonts = self.cache.fonts.clone();
             let states_ref = &pred_states;
@@ -2213,6 +2223,7 @@ impl<'a> Interpreter<'a> {
                         dirty_y1: 0,
                     },
                     base_ctm,
+                    page_inv,
                     state: states_ref[k].clone(),
                     stack: Vec::with_capacity(8),
                     path: Path::new(),
@@ -3134,6 +3145,7 @@ impl<'a> Interpreter<'a> {
             }
 
             let base_ctm = self.base_ctm;
+            let page_inv = self.page_inv;
             let doc_ref = self.doc;
             let shared_fonts = self.cache.fonts.clone();
             let states_ref = &states;
@@ -3173,6 +3185,7 @@ impl<'a> Interpreter<'a> {
                         dirty_y1: h,
                     },
                     base_ctm,
+                    page_inv,
                     state: states_ref[k].clone(),
                     stack: Vec::with_capacity(8),
                     path: Path::new(),
@@ -5660,11 +5673,13 @@ impl<'a> Interpreter<'a> {
         let mode = self.state.blend_mode;
         let clip = self.state.clip.clone();
         let smask = self.state.soft_mask.clone();
+        let page_inv = self.page_inv;
         let _ = crate::render::shading::paint_shading(
             self.doc,
             entry_raw,
             resources,
             ctm,
+            page_inv.as_ref(),
             &mut self.surface,
             None,
             clip.as_deref(),
@@ -11225,6 +11240,76 @@ impl<'a> Interpreter<'a> {
         };
         if !is_mask && cs.is_none_colorant() {
             return;
+        }
+        // Rotated / sheared images: a textured parallelogram with exact edge coverage and smooth
+        // reconstruction (bilinear when magnified, footprint-averaged when minified).
+        if !is_mask
+            && !is_axis_aligned
+            && !is_rot90
+            && color_key_mask.is_none()
+            && explicit_mask.is_none()
+            && img_matte.is_none()
+            && iw.saturating_mul(ih) <= 16_000_000
+            && data.len() >= ih * row_bytes
+            && (fast_rgb8_src || (lut_1ch.is_some() && bpc == 8))
+            && img_smask.as_ref().map_or(true, |(sw, sh, sa)| sa.len() >= sw * sh)
+        {
+            let interpolate = dict_get(dict, b"Interpolate")
+                .or_else(|| dict_get(dict, b"I"))
+                .and_then(|o| self.doc.resolve(o).ok())
+                .and_then(|o| o.as_bool())
+                .unwrap_or(false);
+            let texels = match (&lut_1ch, fast_rgb8_src) {
+                (_, true) => crate::render::resample::TexelSource::Rgb8 { data, row_bytes },
+                (Some(lut), false) => crate::render::resample::TexelSource::Lut8 { data, row_bytes, lut },
+                (None, false) => unreachable!(),
+            };
+            let img = crate::render::resample::SmoothImage {
+                texels,
+                width: iw,
+                height: ih,
+                alpha: img_smask.as_ref().map(|(sw, sh, sa)| (*sw, *sh, sa.as_slice())),
+                interpolate,
+            };
+            if let Some(grid) = crate::render::resample::resample_affine(
+                &img,
+                self.state.ctm,
+                [x0, y0, x1, y1],
+                self.surface.width,
+                self.surface.height,
+            ) {
+                self.surface.ensure_bg();
+                let clip_opt = clip_ref.as_deref();
+                let sm_opt = smask_ref.as_deref();
+                for dy in 0..dst_h {
+                    let py = y0 + dy;
+                    let srow = py * w_surf;
+                    let grow = dy * dst_w;
+                    for dx in 0..dst_w {
+                        let g = grid[grow + dx];
+                        if g[3] <= 0.0 {
+                            continue;
+                        }
+                        let px = x0 + dx;
+                        let mut shape = g[3];
+                        if let Some(cl) = clip_opt {
+                            shape *= cl.alpha_at(px, py);
+                            if shape <= 0.0 {
+                                continue;
+                            }
+                        }
+                        self.surface.composite_pixel(
+                            srow + px,
+                            [g[0], g[1], g[2]],
+                            shape,
+                            fill_alpha * g[4],
+                            mode,
+                            sm_opt,
+                        );
+                    }
+                }
+                return;
+            }
         }
         // `A2-MEDIO-09`: exact 2×2 integer bilinear resampling for gentle axis-aligned downscales
         // (`1.0 < scale <= 1.5`) so scanned text & photos don't suffer nearest-neighbor aliasing!
