@@ -1642,7 +1642,7 @@ impl CompiledPs4 {
     /// Output layout: stride `n_out + 1` floats per pixel (`[ch0, ..., ch_{n_out-1}, valid_alpha]`).
     pub fn eval_grid_cpu_n(
         &self,
-        inv_mat: Matrix,
+        inv_map: crate::render::state::TwoStepInv,
         x0: usize,
         y0: usize,
         bw: usize,
@@ -1666,7 +1666,7 @@ impl CompiledPs4 {
                 let py = (y0 + row_start + dy_i) as f64 + 0.5;
                 for dx_i in 0..bw {
                     let px = (x0 + dx_i) as f64 + 0.5;
-                    let (dx, dy) = inv_mat.transform(px, py);
+                    let (dx, dy) = inv_map.apply(px, py);
                     if dx < self.domain[0].0
                         || dx > self.domain[0].1
                         || dy < self.domain[1].0
@@ -1705,7 +1705,7 @@ impl CompiledPs4 {
     /// bit-exact Brent cycle detection.
     pub fn eval_grid_cpu(
         &self,
-        inv_mat: Matrix,
+        inv_map: crate::render::state::TwoStepInv,
         x0: usize,
         y0: usize,
         bw: usize,
@@ -1749,7 +1749,7 @@ impl CompiledPs4 {
                         let mut init_mask = 0u64;
                         for l in 0..lanes {
                             let px = (x0 + dx_i + l) as f64 + 0.5;
-                            let (dx, dy) = inv_mat.transform(px, py);
+                            let (dx, dy) = inv_map.apply(px, py);
                             if dx >= dom_x0 && dx <= dom_x1 && dy >= dom_y0 && dy <= dom_y1 {
                                 regs[0][l] = dx;
                                 regs[1][l] = dy;
@@ -1809,7 +1809,7 @@ impl CompiledPs4 {
                         let py = (y0 + row_start + dy_i) as f64 + 0.5;
                         for dx_i in 0..bw {
                             let px = (x0 + dx_i) as f64 + 0.5;
-                            let (dx, dy) = inv_mat.transform(px, py);
+                            let (dx, dy) = inv_map.apply(px, py);
                             if dx < self.domain[0].0
                                 || dx > self.domain[0].1
                                 || dy < self.domain[1].0

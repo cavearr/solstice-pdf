@@ -4327,10 +4327,10 @@ impl<'a> Interpreter<'a> {
                     let sub_y = ((glyph_ctm.0[5] - iy as f64) * 4.0).floor().clamp(0.0, 3.0) as u8;
                     let t3_mask_key = (
                         t3_st.obj_num,
-                        (glyph_ctm.0[0] * 100.0).round() as i32,
-                        (glyph_ctm.0[1] * 100.0).round() as i32,
-                        (glyph_ctm.0[2] * 100.0).round() as i32,
-                        (glyph_ctm.0[3] * 100.0).round() as i32,
+                        (glyph_ctm.0[0] * 100_000.0).round() as i64,
+                        (glyph_ctm.0[1] * 100_000.0).round() as i64,
+                        (glyph_ctm.0[2] * 100_000.0).round() as i64,
+                        (glyph_ctm.0[3] * 100_000.0).round() as i64,
                         sub_x,
                         sub_y,
                     );
@@ -6403,7 +6403,16 @@ impl<'a> Interpreter<'a> {
                     let edge_h = (corners[3].0 - corners[0].0).hypot(corners[3].1 - corners[0].1);
                     let screen_w = edge_w * self.screen_scale;
                     let screen_h = edge_h * self.screen_scale;
-                    let max_screen = if has_nested_xobjects { 950.0 } else { 750.0 };
+                    let is_rotated_or_inset = (corners[1].1 - corners[0].1).abs() > 1e-3
+                        || screen_w < (self.surface.width as f64 * 0.98)
+                        || screen_h < (self.surface.height as f64 * 0.98);
+                    let max_screen = if has_nested_xobjects && is_rotated_or_inset {
+                        1050.0
+                    } else if has_nested_xobjects {
+                        950.0
+                    } else {
+                        750.0
+                    };
                     if screen_w <= max_screen && screen_h <= max_screen {
                         const BUCKETS: [usize; 6] = [64, 128, 256, 512, 1024, 2048];
                         let pick_bucket = |screen: f64| -> usize {
@@ -7505,6 +7514,8 @@ impl<'a> Interpreter<'a> {
         let page_max_side = self.surface.width.max(self.surface.height);
         let mut seen_objs = std::collections::HashSet::new();
         let mut jobs: Vec<ImgJob> = Vec::new();
+        let mut total_comp_bytes = 0usize;
+        let mut total_px = 0usize;
         for (name, val) in entries {
             if !invoked.contains(name.as_slice()) {
                 continue;
@@ -7596,6 +7607,13 @@ impl<'a> Interpreter<'a> {
             let ncomp_est = pdf_ncomp.unwrap_or(4).clamp(1, 32);
             let rb = (w.saturating_mul(ncomp_est).saturating_mul(bpc_est) + 7) / 8;
             let max_out = h.saturating_mul(rb + 4).saturating_add(65_536).min(32 * 1024 * 1024);
+            if total_comp_bytes.saturating_add(st.data_len) > 8 * 1024 * 1024
+                || total_px.saturating_add(px) > 16_000_000
+            {
+                continue;
+            }
+            total_comp_bytes = total_comp_bytes.saturating_add(st.data_len);
+            total_px = total_px.saturating_add(px);
             jobs.push(ImgJob {
                 st: st.clone(),
                 w,
@@ -7606,7 +7624,7 @@ impl<'a> Interpreter<'a> {
                 pdf_bpc,
                 max_out,
             });
-            if jobs.len() >= 24 {
+            if jobs.len() >= 16 {
                 break;
             }
         }
@@ -7701,20 +7719,15 @@ impl<'a> Interpreter<'a> {
                 None => ColorSpace::DeviceRGB,
             }
         };
-        // `A2-ALTO-06`: never box-average raw /Indexed palette indices or custom /Decode (even at 1 bpc!)
-        // before color lookup — fall through to `draw_giant_decoded_image`!
-        if !is_mask && (matches!(cs, ColorSpace::Indexed { .. }) || dict_get(&st.dict, b"Decode").is_some()) {
+        // `A2-ALTO-06`: never box-average raw /Indexed palette indices before color lookup —
+        // fall through to `draw_giant_decoded_image`! Linear `/Decode` commutes with box-averaging
+        // and is applied directly below (so giant images with identity or custom `/Decode` stay streaming!).
+        if !is_mask && matches!(cs, ColorSpace::Indexed { .. }) {
             return false;
         }
         if bpc == 1 {
             // Only use streaming 1-bit Flate if plain Flate with no TIFF predictor
-            let has_tiff = dict_get(&st.dict, b"DecodeParms")
-                .and_then(|o| self.doc.resolve(o).ok())
-                .and_then(|o| match o {
-                    PdfObj::Dict(_) => Some(o),
-                    PdfObj::Array(a) if !a.is_empty() => self.doc.resolve(&a[0]).ok(),
-                    _ => None,
-                })
+            let has_tiff = flate_decode_parms(self.doc, &st.dict)
                 .and_then(|p| p.dict_get(b"Predictor").and_then(|o| self.doc.resolve_i64(o)))
                 .unwrap_or(1)
                 == 2;
@@ -7736,14 +7749,20 @@ impl<'a> Interpreter<'a> {
             return false;
         }
 
-        // Parse optional `/DecodeParms` (supports TIFF Predictor 2 and PNG Predictors 10..=15)
-        let decode_parms = dict_get(&st.dict, b"DecodeParms")
+        // Parse optional `/Decode` array (`[d0, d1, ...]`, linear per channel — commutes with box average!)
+        let decode_arr: Option<Vec<f64>> = dict_get(&st.dict, b"Decode")
             .and_then(|o| self.doc.resolve(o).ok())
-            .and_then(|o| match o {
-                PdfObj::Dict(_) => Some(o),
-                PdfObj::Array(a) if !a.is_empty() => self.doc.resolve(&a[0]).ok(),
-                _ => None,
-            });
+            .and_then(|o| {
+                o.as_array().map(|a| {
+                    a.iter()
+                        .map(|v| self.doc.resolve_f64(v).unwrap_or(0.0))
+                        .collect::<Vec<f64>>()
+                })
+            })
+            .filter(|v| v.len() >= ncomp * 2);
+
+        // Parse optional `/DecodeParms` matching the `/FlateDecode` entry (supports `[/ASCII85Decode /FlateDecode]`!)
+        let decode_parms = flate_decode_parms(self.doc, &st.dict);
         let predictor = decode_parms
             .as_ref()
             .and_then(|p| p.dict_get(b"Predictor"))
@@ -8424,11 +8443,27 @@ impl<'a> Interpreter<'a> {
                     continue;
                 }
                 let inv = 1.0 / (a[3] * 255.0);
-                let rgb = [
-                    (a[0] * inv).clamp(0.0, 1.0) as f32,
-                    (a[1] * inv).clamp(0.0, 1.0) as f32,
-                    (a[2] * inv).clamp(0.0, 1.0) as f32,
-                ];
+                let rgb = if let Some(ref dec) = decode_arr {
+                    if ncomp == 1 {
+                        let g = dec[0] + (a[0] * inv) * (dec[1] - dec[0]);
+                        cs.to_rgb(&[g])
+                    } else {
+                        let c0 = dec[0] + (a[0] * inv) * (dec[1] - dec[0]);
+                        let c1 = dec[2] + (a[1] * inv) * (dec[3] - dec[2]);
+                        let c2 = dec[4] + (a[2] * inv) * (dec[5] - dec[4]);
+                        cs.to_rgb(&[c0, c1, c2])
+                    }
+                } else if matches!(cs, ColorSpace::DeviceRGB | ColorSpace::DeviceGray) {
+                    [
+                        (a[0] * inv).clamp(0.0, 1.0) as f32,
+                        (a[1] * inv).clamp(0.0, 1.0) as f32,
+                        (a[2] * inv).clamp(0.0, 1.0) as f32,
+                    ]
+                } else if ncomp == 1 {
+                    cs.to_rgb(&[a[0] * inv])
+                } else {
+                    cs.to_rgb(&[a[0] * inv, a[1] * inv, a[2] * inv])
+                };
                 self.surface
                     .composite_pixel(srow + px, rgb, cov, opacity, mode, smask_ref.as_deref());
             }
@@ -8878,17 +8913,11 @@ impl<'a> Interpreter<'a> {
             return;
         };
 
-        let decode_parms = dict_get(&st.dict, b"DecodeParms")
-            .and_then(|o| self.doc.resolve(o).ok())
-            .and_then(|o| match o {
-                PdfObj::Dict(_) => Some(o),
-                PdfObj::Array(a) if !a.is_empty() => self.doc.resolve(&a[0]).ok(),
-                _ => None,
-            });
+        let decode_parms = flate_decode_parms(self.doc, &st.dict);
         let predictor = decode_parms
             .as_ref()
             .and_then(|p| p.dict_get(b"Predictor"))
-            .and_then(|o| o.as_i64())
+            .and_then(|o| self.doc.resolve_i64(o))
             .unwrap_or(1);
         let is_png_pred = (10..=15).contains(&predictor);
         if predictor > 1 && !is_png_pred {
@@ -11702,6 +11731,42 @@ fn form_resources_normal_blend_only(
         }
     }
     true
+}
+
+/// Resolve the `/DecodeParms` dictionary belonging specifically to the `/FlateDecode` filter
+/// (handles multi-filter pipelines like `/Filter [/ASCII85Decode /FlateDecode]` with
+/// `/DecodeParms [null << /Predictor 12 ... >>]`).
+fn flate_decode_parms(doc: &Document, dict: &[(Vec<u8>, PdfObj)]) -> Option<PdfObj> {
+    let dp_raw = dict_get(dict, b"DecodeParms")?;
+    let dp = doc.resolve(dp_raw).ok()?;
+    match dp {
+        PdfObj::Dict(_) => Some(dp),
+        PdfObj::Array(arr) => {
+            if let Some(f_raw) = dict_get(dict, b"Filter") {
+                if let Ok(PdfObj::Array(filters)) = doc.resolve(f_raw) {
+                    for (idx, f) in filters.iter().enumerate() {
+                        if let Ok(fo) = doc.resolve(f) {
+                            if matches!(fo.as_name(), Some(b"FlateDecode" | b"Fl")) {
+                                if let Some(entry) = arr.get(idx) {
+                                    if let Ok(d @ PdfObj::Dict(_)) = doc.resolve(entry) {
+                                        return Some(d);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Fallback: return first non-null dictionary entry
+            for entry in &arr {
+                if let Ok(d @ PdfObj::Dict(_)) = doc.resolve(entry) {
+                    return Some(d);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -342,12 +342,21 @@ fn paint_type1(
             if let Some(compiled) =
                 crate::function::ps4_compiler::compile_ps4(ops, &sh_domain, range)
             {
+                let inv_map = crate::render::state::TwoStepInv::from_pair(ctm, sh_mat, total_mat)
+                    .unwrap_or_else(|| {
+                        crate::render::state::TwoStepInv::from_pair(
+                            Matrix::IDENTITY,
+                            total_mat,
+                            total_mat,
+                        )
+                        .unwrap()
+                    });
                 let w = surface.width;
                 // `A3-CRIT-04`: arbitrary N-channel (`range.len() > 3`, e.g. 4-channel DeviceCMYK!)
                 if range.len() > 3 {
                     let n_out = range.len().min(32);
                     let stride = n_out + 1;
-                    let grid = compiled.eval_grid_cpu_n(inv, bbox[0], bbox[1], bw, bh, n_out);
+                    let grid = compiled.eval_grid_cpu_n(inv_map, bbox[0], bbox[1], bw, bh, n_out);
                     let mut vals = [0.0f64; 32];
                     for dy_i in 0..bh {
                         let py = bbox[1] + dy_i;
@@ -388,9 +397,9 @@ fn paint_type1(
                 let grid_opt = if compiled.should_use_gpu(bw * bh) {
                     compiled
                         .eval_grid_metal(inv, bbox[0], bbox[1], bw, bh)
-                        .or_else(|| Some(compiled.eval_grid_cpu(inv, bbox[0], bbox[1], bw, bh)))
+                        .or_else(|| Some(compiled.eval_grid_cpu(inv_map, bbox[0], bbox[1], bw, bh)))
                 } else {
-                    Some(compiled.eval_grid_cpu(inv, bbox[0], bbox[1], bw, bh))
+                    Some(compiled.eval_grid_cpu(inv_map, bbox[0], bbox[1], bw, bh))
                 };
 
                 if let Some(grid) = grid_opt {
@@ -1685,6 +1694,30 @@ fn paint_type4(
         Some(MeshVertex { x: dx, y: dy, rgb })
     };
 
+    // Tightly crop mesh working bbox using mandatory `/Decode` coordinate bounds `[xmin, xmax, ymin, ymax]`
+    // so repeated small meshes with `/ca < 1` never allocate full-page 16 MB scratch buffers!
+    let bbox = {
+        let corners = [
+            ctm.transform(decode[0], decode[2]),
+            ctm.transform(decode[1], decode[2]),
+            ctm.transform(decode[1], decode[3]),
+            ctm.transform(decode[0], decode[3]),
+        ];
+        let mx0 = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
+        let my0 = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
+        let mx1 = corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max).ceil().max(0.0) as usize;
+        let my1 = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max).ceil().max(0.0) as usize;
+        [
+            bbox[0].max(mx0).min(bbox[2]),
+            bbox[1].max(my0).min(bbox[3]),
+            bbox[2].min(mx1.saturating_add(1)),
+            bbox[3].min(my1.saturating_add(1)),
+        ]
+    };
+    if bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
+        return Ok(());
+    }
+
     // `A3-MEDIO-04`: exact rotated `/BBox` clip; `A3-ALTO-12`: opaque intermediate `mesh_buf`
     // avoids double-blending shared triangle seams when alpha < 1 or non-Normal blend!
     let sh_bbox_clip = sh_bbox.and_then(|bb| ctm.invert().map(|inv| (bb, inv)));
@@ -1966,6 +1999,29 @@ fn paint_type5(
         row_y_bounds[r] = (lo, hi);
     }
 
+    // Tightly crop mesh working bbox using mandatory `/Decode` coordinate bounds `[xmin, xmax, ymin, ymax]`!
+    let bbox = {
+        let corners = [
+            ctm.transform(decode[0], decode[2]),
+            ctm.transform(decode[1], decode[2]),
+            ctm.transform(decode[1], decode[3]),
+            ctm.transform(decode[0], decode[3]),
+        ];
+        let mx0 = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
+        let my0 = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
+        let mx1 = corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max).ceil().max(0.0) as usize;
+        let my1 = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max).ceil().max(0.0) as usize;
+        [
+            bbox[0].max(mx0).min(bbox[2]),
+            bbox[1].max(my0).min(bbox[3]),
+            bbox[2].min(mx1.saturating_add(1)),
+            bbox[3].min(my1.saturating_add(1)),
+        ]
+    };
+    if bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
+        return Ok(());
+    }
+
     // Parallel horizontal screen-band rasterization (100% exact painter's order, zero locks!)
     let bw = bbox[2] - bbox[0];
     let bh = bbox[3] - bbox[1];
@@ -2180,6 +2236,29 @@ fn paint_type6_or_7(
 
     let raw = doc.decode_stream(st, 256 * 1024 * 1024)?;
     let mut br = MeshBits::new(&raw);
+
+    // Tightly crop patch mesh working bbox using mandatory `/Decode` coordinate bounds `[xmin, xmax, ymin, ymax]`!
+    let bbox = {
+        let corners = [
+            ctm.transform(decode[0], decode[2]),
+            ctm.transform(decode[1], decode[2]),
+            ctm.transform(decode[1], decode[3]),
+            ctm.transform(decode[0], decode[3]),
+        ];
+        let mx0 = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
+        let my0 = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
+        let mx1 = corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max).ceil().max(0.0) as usize;
+        let my1 = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max).ceil().max(0.0) as usize;
+        [
+            bbox[0].max(mx0).min(bbox[2]),
+            bbox[1].max(my0).min(bbox[3]),
+            bbox[2].min(mx1.saturating_add(1)),
+            bbox[3].min(my1.saturating_add(1)),
+        ]
+    };
+    if bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
+        return Ok(());
+    }
 
     // `A3-MEDIO-04`: exact rotated `/BBox` clip; `A3-ALTO-12`: opaque intermediate `mesh_buf`
     // eliminates double-blending on subdivision seams & overlapping patches!

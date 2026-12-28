@@ -558,10 +558,14 @@ impl PdfFont {
                         let is_diff = self.diff_codes[code as usize];
                         let gid = if self.is_symbolic && !self.is_system_fallback && !self.has_pdf_encoding && !is_diff {
                             // ISO 32000-1 §9.6.6.4 (`A2-ALTO-11`): symbolic TrueType prioritizes (3,0) Symbol cmap,
-                            // then (1,0) Mac cmap, then `post` table!
+                            // then (1,0) Mac cmap, then `post` table, then (3,1) Unicode cmap (`0xF000+code`,
+                            // direct `code`, or AGL Unicode) when a symbolic font only carries a (3,1) table!
                             tt.gid_for_symbol(code)
                                 .or_else(|| tt.gid_for_mac(code))
                                 .or_else(|| gname.and_then(|n| tt.gid_for_name(n)))
+                                .or_else(|| tt.gid_for_unicode(0xF000 + code as u32))
+                                .or_else(|| tt.gid_for_unicode(code as u32))
+                                .or_else(|| agl_cp.and_then(|cp| tt.gid_for_unicode(cp)))
                                 .or_else(|| {
                                     if (code as usize) < tt.num_glyphs {
                                         Some(code as u16)

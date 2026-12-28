@@ -81,6 +81,109 @@ impl Matrix {
     }
 }
 
+/// Backward-stable inverse of a 2D affine transform `M(q) = A·q + t` evaluated as `q = A⁻¹·(p - t)`.
+/// Avoids catastrophic cancellation from precomputing `-A⁻¹·t` and avoids intermediate reciprocal
+/// rounding on axis-aligned (`b = c = 0`) and quarter-turn (`a = d = 0`) frames.
+#[derive(Debug, Clone, Copy)]
+pub enum StableAffineInv {
+    /// Diagonal linear part (`b == 0 && c == 0`): `((x - tx) / a, (y - ty) / d)`.
+    Diag { a: f64, d: f64, tx: f64, ty: f64 },
+    /// Anti-diagonal linear part (`a == 0 && d == 0`, 90°/270° rotation): `((y - ty) / b, (x - tx) / c)`.
+    AntiDiag { b: f64, c: f64, tx: f64, ty: f64 },
+    /// General 2×2 inverse applied directly to `(x - tx, y - ty)`.
+    General {
+        ia: f64,
+        ib: f64,
+        ic: f64,
+        id: f64,
+        tx: f64,
+        ty: f64,
+    },
+}
+
+impl StableAffineInv {
+    pub fn of(m: Matrix) -> Option<Self> {
+        let [a, b, c, d, tx, ty] = m.0;
+        if b == 0.0 && c == 0.0 {
+            if a.abs() < 1e-30 || d.abs() < 1e-30 || !a.is_finite() || !d.is_finite() {
+                return None;
+            }
+            return Some(Self::Diag { a, d, tx, ty });
+        }
+        if a == 0.0 && d == 0.0 {
+            if b.abs() < 1e-30 || c.abs() < 1e-30 || !b.is_finite() || !c.is_finite() {
+                return None;
+            }
+            return Some(Self::AntiDiag { b, c, tx, ty });
+        }
+        let det = a * d - b * c;
+        if det.abs() < 1e-30 || !det.is_finite() {
+            return None;
+        }
+        Some(Self::General {
+            ia: d / det,
+            ib: -b / det,
+            ic: -c / det,
+            id: a / det,
+            tx,
+            ty,
+        })
+    }
+
+    #[inline(always)]
+    pub fn apply(&self, x: f64, y: f64) -> (f64, f64) {
+        match *self {
+            Self::Diag { a, d, tx, ty } => ((x - tx) / a, (y - ty) / d),
+            Self::AntiDiag { b, c, tx, ty } => ((y - ty) / b, (x - tx) / c),
+            Self::General {
+                ia,
+                ib,
+                ic,
+                id,
+                tx,
+                ty,
+            } => {
+                let dx = x - tx;
+                let dy = y - ty;
+                (ia * dx + ic * dy, ib * dx + id * dy)
+            }
+        }
+    }
+}
+
+/// Two-stage backward-stable inverse mapping device pixel coordinates `(px, py)` through
+/// user/page space (`ctm⁻¹`) into shading domain space (`sh_mat⁻¹`) without fusing translations.
+#[derive(Debug, Clone, Copy)]
+pub struct TwoStepInv {
+    first: StableAffineInv,
+    second: Option<StableAffineInv>,
+}
+
+impl TwoStepInv {
+    pub fn from_pair(ctm: Matrix, sh_mat: Matrix, total_mat: Matrix) -> Option<Self> {
+        if let (Some(c_inv), Some(s_inv)) = (StableAffineInv::of(ctm), StableAffineInv::of(sh_mat)) {
+            Some(Self {
+                first: c_inv,
+                second: Some(s_inv),
+            })
+        } else {
+            StableAffineInv::of(total_mat).map(|t_inv| Self {
+                first: t_inv,
+                second: None,
+            })
+        }
+    }
+
+    #[inline(always)]
+    pub fn apply(&self, x: f64, y: f64) -> (f64, f64) {
+        let (ux, uy) = self.first.apply(x, y);
+        match self.second {
+            Some(s) => s.apply(ux, uy),
+            None => (ux, uy),
+        }
+    }
+}
+
 /// Active pixel clipping mask with tight bounding box, zero-alloc analytical rectangle
 /// fast-path (`rect.is_some() && alpha.is_empty()`), tight-origin cropped bitmap storage
 /// (`origin_x, origin_y, mask_w, mask_h`), and per-row active spans for O(perimeter) ring-only

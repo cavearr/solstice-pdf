@@ -1342,11 +1342,16 @@ impl<'a> HintVm<'a> {
                     let hi = self.pop() as usize;
                     let lo = self.pop() as usize;
                     let z = &mut self.zones[self.gs.zp0 & 1];
-                    for pt in lo..=hi.min(z.len().saturating_sub(1)) {
-                        if op == 0x81 {
-                            z.tags[pt] |= TAG_ON_CURVE;
-                        } else {
-                            z.tags[pt] &= !TAG_ON_CURVE;
+                    if !z.tags.is_empty() {
+                        let end = hi.min(z.tags.len() - 1);
+                        if lo <= end {
+                            for pt in lo..=end {
+                                if op == 0x81 {
+                                    z.tags[pt] |= TAG_ON_CURVE;
+                                } else {
+                                    z.tags[pt] &= !TAG_ON_CURVE;
+                                }
+                            }
                         }
                     }
                 }

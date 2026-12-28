@@ -1908,12 +1908,25 @@ fn render_single_tile_and_repeat(
     // (avoids independent alpha-mask double-clipping `0.49*0.49=0.24` in the direct tile loop!).
     let is_micro = step_x_px <= 1.05 && step_y_px <= 1.05;
     let is_subpixel_cell = !is_micro && (tx_px < 1.5 || ty_px < 1.5) && !overlapping;
-    // Choose crisp tile resolution: oversample small tiles cleanly, cap giant tiles at 2048px
-    let (tw, th) = if is_micro || is_subpixel_cell {
+    // Choose crisp tile resolution per axis so anisotropic tiles (e.g. `100×1`) preserve full
+    // resolution on the long axis while oversampling only the subpixel axis!
+    let (tw, th) = if is_micro {
         (16usize, 16usize)
     } else {
-        let sx = if tx_px < 16.0 { (tx_px * 2.0).ceil() } else { tx_px.ceil() };
-        let sy = if ty_px < 16.0 { (ty_px * 2.0).ceil() } else { ty_px.ceil() };
+        let sx = if tx_px < 1.5 && is_subpixel_cell {
+            16.0
+        } else if tx_px < 16.0 {
+            (tx_px * 2.0).ceil()
+        } else {
+            tx_px.ceil()
+        };
+        let sy = if ty_px < 1.5 && is_subpixel_cell {
+            16.0
+        } else if ty_px < 16.0 {
+            (ty_px * 2.0).ceil()
+        } else {
+            ty_px.ceil()
+        };
         (sx.clamp(4.0, 2048.0) as usize, sy.clamp(4.0, 2048.0) as usize)
     };
     if tw.saturating_mul(th) > 4_194_304 {

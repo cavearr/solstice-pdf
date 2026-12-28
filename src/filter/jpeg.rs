@@ -717,7 +717,12 @@ fn decode_jpeg_inner(
                     };
                     let bytes_per_block = c_stride * 2 + 8;
                     let coeffs_bytes = total_blocks.saturating_mul(bytes_per_block);
-                    let work_limit = max_out.saturating_mul(2).min(512 * 1024 * 1024);
+                    // `max_out` is the 8-bit pixel output budget; `i16` coefficients + `nz_mask` take ~2.13×
+                    // plus final output (`~3.13×` total), so allow up to `5× max_out` (clamped to 32..512 MB).
+                    let work_limit = max_out
+                        .saturating_mul(5)
+                        .max(32 * 1024 * 1024)
+                        .min(512 * 1024 * 1024);
                     if coeffs_bytes.saturating_add(out_bytes) > work_limit {
                         return Err(PdfError::Limit(
                             "jpeg: progressive working memory exceeds limit".into(),
