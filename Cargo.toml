@@ -14,9 +14,23 @@ readme = "README.md"
 name = "solstice"
 path = "src/main.rs"
 
+[features]
+# Development aid: per-object timings on stderr. Never enabled in release builds of the reader.
+trace = []
+# Development aid: flush the display-list batch at every clip change (previous behaviour), to
+# verify by A/B that batching across clip changes leaves every pixel as it was.
+legacy-flush = []
+
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "unwind"
 strip = false
+
+# Quick optimized builds for profiling iterations (no cross-crate LTO, parallel codegen).
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

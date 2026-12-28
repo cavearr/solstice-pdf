@@ -446,6 +446,8 @@ impl<'a> Interpreter<'a> {
         let items = std::mem::take(&mut self.fill_batch);
         let pjobs = std::mem::take(&mut self.pending_glyphs);
         self.pending_glyph_idx.clear();
+        #[cfg(feature = "trace")]
+        let _trace_guard = crate::trace::FlushGuard::new(items.len(), pjobs.len());
         self.surface.ensure_bg();
         let w = self.surface.width;
         let h = self.surface.height;
@@ -3543,7 +3545,11 @@ impl<'a> Interpreter<'a> {
                         (None, None) => true,
                         _ => false,
                     };
-                    if !same_clip {
+                    // Queued fills and glyphs carry their own clip, so only the layers that are
+                    // resolved against the live clip have to be flushed before it changes.
+                    if !same_clip
+                        && (cfg!(feature = "legacy-flush") || self.dash_layer.active || self.deferred_clip.is_active())
+                    {
                         self.flush_pending_clip_fill();
                     }
                     self.state = prev;
@@ -3855,7 +3861,11 @@ impl<'a> Interpreter<'a> {
                         (None, None) => true,
                         _ => false,
                     };
-                    if !same_clip {
+                    // Queued fills and glyphs carry their own clip, so only the layers that are
+                    // resolved against the live clip have to be flushed before it changes.
+                    if !same_clip
+                        && (cfg!(feature = "legacy-flush") || self.dash_layer.active || self.deferred_clip.is_active())
+                    {
                         self.flush_pending_clip_fill();
                     }
                     self.state = prev;
@@ -6493,10 +6503,16 @@ impl<'a> Interpreter<'a> {
             if !self.deferred_clip.is_active()
                 && self.state.clip.as_ref().map_or(true, |c| c.is_rect())
             {
-                if !self.fill_batch.is_empty() {
+                // A rectangular clip costs nothing to copy: queued fills and glyphs keep the clip
+                // they were issued under and the batch survives the change (documents that wrap
+                // every text run in `q re W n ... Q` would otherwise flush it every few glyphs).
+                if cfg!(feature = "legacy-flush") && !self.fill_batch.is_empty() {
                     self.flush_fill_batch();
                 }
                 if self.dash_layer.active {
+                    if !self.fill_batch.is_empty() {
+                        self.flush_fill_batch();
+                    }
                     self.surface.ensure_bg();
                     self.dash_layer
                         .flush(&mut self.surface, self.state.clip.as_deref());
@@ -8222,7 +8238,37 @@ impl<'a> Interpreter<'a> {
         res
     }
 
+    #[cfg(feature = "trace")]
     fn draw_image_xobject(&mut self, st: &PdfStream, resources: &PdfObj) {
+        let t0 = std::time::Instant::now();
+        let before = crate::trace::blit_ms();
+        self.draw_image_xobject_impl(st, resources);
+        let total = t0.elapsed().as_secs_f64() * 1000.0;
+        let blit = crate::trace::blit_ms() - before;
+        crate::trace::add_image_ms(total);
+        if !crate::trace::verbose() {
+            return;
+        }
+        let geti = |k: &[u8]| dict_get(&st.dict, k).and_then(|o| self.doc.resolve_i64(o)).unwrap_or(0);
+        let filt = dict_get(&st.dict, b"Filter").map(|o| format!("{:?}", self.doc.resolve(o).ok())).unwrap_or_default();
+        let m = self.state.ctm.0;
+        eprintln!(
+            "[trace] image obj {:5} {}x{} bpc {} -> {:.0}x{:.0} px  total {:7.3} ms (decode+setup {:7.3}, blit {:7.3})  smask={} cs={:.40} {:.60}",
+            st.obj_num, geti(b"Width"), geti(b"Height"), geti(b"BitsPerComponent"),
+            m[0].hypot(m[1]), m[2].hypot(m[3]), total, total - blit, blit,
+            dict_get(&st.dict, b"SMask").is_some(),
+            dict_get(&st.dict, b"ColorSpace").map(|o| format!("{:?}", o)).unwrap_or_default(),
+            filt.replace('\n', " ")
+        );
+    }
+
+    #[cfg(not(feature = "trace"))]
+    #[inline(always)]
+    fn draw_image_xobject(&mut self, st: &PdfStream, resources: &PdfObj) {
+        self.draw_image_xobject_impl(st, resources)
+    }
+
+    fn draw_image_xobject_impl(&mut self, st: &PdfStream, resources: &PdfObj) {
         // ISO 32000-1 §8.11.3.2: Optional Content (/OC) on an Image XObject hides it when off.
         if let Some(oc_raw) = dict_get(&st.dict, b"OC") {
             if !self.doc.is_oc_visible(oc_raw) {
@@ -10826,7 +10872,20 @@ impl<'a> Interpreter<'a> {
         self.blit_image(dict, &decoded, w as usize, h as usize, resources);
     }
 
-    fn blit_image(
+    #[cfg(feature = "trace")]
+    fn blit_image(&mut self, dict: &[(Vec<u8>, PdfObj)], data: &[u8], iw: usize, ih: usize, resources: &PdfObj) {
+        let t0 = std::time::Instant::now();
+        self.blit_image_impl(dict, data, iw, ih, resources);
+        crate::trace::add_blit_ms(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    #[cfg(not(feature = "trace"))]
+    #[inline(always)]
+    fn blit_image(&mut self, dict: &[(Vec<u8>, PdfObj)], data: &[u8], iw: usize, ih: usize, resources: &PdfObj) {
+        self.blit_image_impl(dict, data, iw, ih, resources)
+    }
+
+    fn blit_image_impl(
         &mut self,
         dict: &[(Vec<u8>, PdfObj)],
         data: &[u8],
@@ -16072,7 +16131,13 @@ impl<'a> Interpreter<'a> {
             }
             sp.read_before_write |= (1 | 8) & !sp.written;
         }
-        if self.dash_layer.active || self.deferred_clip.is_active() || !self.fill_batch.is_empty() {
+        // As for a plain `Tj`: glyph runs queue behind whatever is already batched, so only the
+        // layers resolved against the live clip are flushed here (a page written as one
+        // `BT ... Tj ET` per word would otherwise empty the batch at every word).
+        if self.dash_layer.active
+            || self.deferred_clip.is_active()
+            || (cfg!(feature = "legacy-flush") && !self.fill_batch.is_empty())
+        {
             self.flush_pending_clip_fill();
         }
         if self.ensure_active_font(resources) {
@@ -16106,6 +16171,10 @@ impl<'a> Interpreter<'a> {
                 let d_m = ctm_tm.0[3] * sz;
                 // Exact `sqrt`-free check: `avg_scale < 0.7` iff both column lengths < 0.7 -> sq < 0.49
                 if a * a + b_m * b_m < 0.49 && c_m * c_m + d_m * d_m < 0.49 {
+                    // This loop paints straight onto the surface: everything queued goes first.
+                    if !self.fill_batch.is_empty() {
+                        self.flush_fill_batch();
+                    }
                     let det_f32 = ((a * d_m - b_m * c_m).abs() * 1e-6) as f32;
                     let g00 = a * 0.001;
                     let g01 = b_m * 0.001;

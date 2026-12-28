@@ -10,6 +10,8 @@ pub mod mmap;
 pub mod pdf;
 pub mod pool;
 pub mod render;
+#[cfg(feature = "trace")]
+pub mod trace;
 
 pub const ENGINE_NAME: &str = "Solstice";
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");

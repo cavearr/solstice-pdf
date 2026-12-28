@@ -1464,3 +1464,59 @@ fn regression_plain_form_inside_nested_groups_keeps_per_object_alpha() {
     assert!(px_rgb(&pix, 4, 50)[0] >= 250 && px_rgb(&pix, 4, 50)[1] <= 5);
     assert_eq!(px_rgb(&pix, 4, 25), [255, 255, 255]);
 }
+
+#[test]
+fn regression_rect_fill_under_matching_rect_clip_has_exact_edge_coverage() {
+    // `re W n ... re f` with the same rectangle: the painted region is that rectangle, so an edge
+    // pixel covered 60 % gets 60 % ink. Multiplying the fill's coverage by the clip's (36 %) leaves
+    // a pale rim around every clipped panel, and made the result depend on how fills were batched.
+    let page = |content: &str| {
+        build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>".to_vec(),
+            stream_obj("", content.as_bytes()),
+        ])
+    };
+    // At 1000 px one point is 10 px: the top edge y = 79.96 pt lies 0.4 px into device row 200,
+    // which the rectangle therefore covers 60 %.
+    let alone = "q 10 20 60 59.96 re W n 0 g 10 20 60 59.96 re f Q";
+    let followed = "q 10 20 60 59.96 re W n 0 g 10 20 60 59.96 re f Q 0 g 80 80 5 5 re f 0 g 90 90 5 5 re f";
+    for (name, content) in [("alone", alone), ("batched with later fills", followed)] {
+        let pix = render_mem_pdf(page(content), 1000);
+        let edge = px_rgb(&pix, 400, 200)[0] as i32;
+        assert!(
+            (edge - 102).abs() <= 3,
+            "{name}: edge pixel of a rect filled under its own clip is {edge}, expected ~102 (60 % ink)"
+        );
+        assert_eq!(px_rgb(&pix, 400, 199), [255, 255, 255], "{name}: row above the rect");
+        assert_eq!(px_rgb(&pix, 400, 201), [0, 0, 0], "{name}: first full row of the rect");
+    }
+}
+
+#[test]
+fn regression_batched_fills_keep_painters_order_across_clips_and_direct_paints() {
+    // Fills queued for banded rendering carry the clip they were issued under and stay queued
+    // while the clip changes; anything painted directly in between (an image here) must still land
+    // after the fills queued before it and before the ones queued after it.
+    let content: &[u8] = b"q 0 0 60 100 re W n 1 0 0 rg 0 0 100 100 re f Q \
+        q 30 0 0 30 20 35 cm BI /W 1 /H 1 /CS /G /BPC 8 ID \x00 EI Q \
+        q 40 0 60 100 re W n 0 0 1 rg 0 0 100 100 re f Q \
+        BT ET q 0 90 100 10 re W n 0 1 0 rg 0 0 100 100 re f Q";
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>".to_vec(),
+        stream_obj("", content),
+    ]);
+    // 2000 px (4 M pixels) is well inside the range where fills and glyphs are batched.
+    let pix = render_mem_pdf(pdf, 2000);
+    let at = |x_pt: f64, y_pt: f64| px_rgb(&pix, (x_pt * 20.0) as usize, ((100.0 - y_pt) * 20.0) as usize);
+    assert_eq!(at(10.0, 20.0), [255, 0, 0], "red only");
+    assert_eq!(at(30.0, 50.0), [0, 0, 0], "image over red");
+    assert_eq!(at(45.0, 50.0), [0, 0, 255], "blue over image over red");
+    assert_eq!(at(50.0, 20.0), [0, 0, 255], "blue over red");
+    assert_eq!(at(80.0, 20.0), [0, 0, 255], "blue only");
+    assert_eq!(at(50.0, 95.0), [0, 255, 0], "green last, under its own clip");
+    assert_eq!(at(50.0, 85.0), [0, 0, 255], "green clipped away below y = 90");
+}

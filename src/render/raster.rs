@@ -2322,6 +2322,17 @@ pub fn fill_rect_fast(
     };
     let rect_only_clip = clip_rect_opt.is_some();
     let opaque_rect = opacity >= 0.9999 && rect_only_clip;
+    // Under a rectangular clip the painted region is the rectangle `rect ∩ clip` itself: its edge
+    // pixels get that rectangle's exact area, not the product of two coverages (which darkens too
+    // little wherever the fill and the clip share an edge, as in `re W n ... re f`).
+    let (rx0, ry0, rx1, ry1, clip) = if rect_only_clip {
+        if eff_rx0 >= eff_rx1 || eff_ry0 >= eff_ry1 {
+            return;
+        }
+        (eff_rx0, eff_ry0, eff_rx1, eff_ry1, None)
+    } else {
+        (rx0, ry0, rx1, ry1, clip)
+    };
 
     // Pure interior range `[ix0..ix1) × [iy0..iy1)` has exact coverage = 1.0!
     let ix0 = (eff_rx0.ceil().max(0.0) as usize).max(bx0).min(bx1);
