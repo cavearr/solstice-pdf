@@ -1947,13 +1947,13 @@ fn render_single_tile_and_repeat(
     } else {
         [0, 0, 0]
     };
-    let tile_cache_key = if pat_obj_num != 0 && tw.saturating_mul(th) <= 262_144 {
+    let tile_cache_key = if pat_obj_num != 0 && tw.saturating_mul(th) <= 1_048_576 {
         Some((pat_obj_num, tw, th, paint_type, tint_q))
     } else {
         None
     };
 
-    let tile_pixels_arc: std::sync::Arc<Vec<[f32; 4]>> = if let Some(hit) = tile_cache_key
+    let tile_arc: std::sync::Arc<crate::render::CachedPatternTile> = if let Some(hit) = tile_cache_key
         .and_then(|k| interp.cache.pattern_tiles.get(&k).cloned())
     {
         hit
@@ -2056,15 +2056,48 @@ fn render_single_tile_and_repeat(
         interp.pending_clip = saved_clip;
         interp.base_ctm = saved_base;
 
-        let arc = std::sync::Arc::new(tile_done.pixels);
+        let px = tile_done.pixels;
+        let uniform = if !px.is_empty() {
+            let p0 = px[0];
+            if px.iter().all(|p| {
+                (p[0] - p0[0]).abs() <= 1e-5
+                    && (p[1] - p0[1]).abs() <= 1e-5
+                    && (p[2] - p0[2]).abs() <= 1e-5
+                    && (p[3] - p0[3]).abs() <= 1e-5
+            }) {
+                Some(p0)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let pm_u8: Vec<[u8; 4]> = if uniform.is_none() && !px.is_empty() {
+            px.iter()
+                .map(|p| {
+                    let a = p[3].clamp(0.0, 1.0);
+                    [
+                        ((p[0].clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u8,
+                        ((p[1].clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u8,
+                        ((p[2].clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u8,
+                        (a * 255.0 + 0.5) as u8,
+                    ]
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let bytes_est = px.len().saturating_mul(16) + pm_u8.len().saturating_mul(4) + 64;
+        let arc = std::sync::Arc::new(crate::render::CachedPatternTile { px, pm_u8, uniform });
         if let Some(k) = tile_cache_key {
             if interp.cache.pattern_tiles.len() < 256 {
-                interp.cache.charge_bytes(arc.len().saturating_mul(16) + 64);
+                interp.cache.charge_bytes(bytes_est);
                 interp.cache.pattern_tiles.insert(k, std::sync::Arc::clone(&arc));
             }
         }
         arc
     };
+    let tile_pixels_arc = &tile_arc.px;
 
     let mode = interp.state.blend_mode;
     let clip = interp.state.clip.clone();
@@ -2210,18 +2243,9 @@ fn render_single_tile_and_repeat(
         return Ok(true);
     }
 
-    // Uniform solid-tile fast shortcut (common for Quartz/web background patterns at `@4000`!):
-    // if every pixel in the rendered tile is identical and tiles cover the step cell without gaps,
-    // fill the entire mask in ~1 ms via `fill_surface_solid` instead of per-pixel sampling!
-    if bb_w >= xstep - 1e-6 && bb_h >= ystep - 1e-6 && !tile_pixels_arc.is_empty() {
-        let p0 = tile_pixels_arc[0];
-        let uniform = tile_pixels_arc.iter().all(|p| {
-            (p[0] - p0[0]).abs() <= 1e-5
-                && (p[1] - p0[1]).abs() <= 1e-5
-                && (p[2] - p0[2]).abs() <= 1e-5
-                && (p[3] - p0[3]).abs() <= 1e-5
-        });
-        if uniform {
+    // Uniform solid-tile fast shortcut (precomputed ONCE per cached tile!):
+    if bb_w >= xstep - 1e-6 && bb_h >= ystep - 1e-6 {
+        if let Some(p0) = tile_arc.uniform {
             let a = (opacity * p0[3]).clamp(0.0, 1.0);
             if a > 1e-6 {
                 crate::render::raster::fill_surface_solid(
@@ -2240,7 +2264,7 @@ fn render_single_tile_and_repeat(
 
     // Tile-blit across `mask` (parallelized across CPU cores for large regions like `4106394` & `7384872`!)
     interp.surface.ensure_bg();
-    let tile_px: &[[f32; 4]] = &tile_pixels_arc;
+    let tile_px: &[[f32; 4]] = &tile_arc.px;
     let inv_bb_w = tw as f64 / bb_w;
     let inv_bb_h = th as f64 / bb_h;
     let inv_xstep = 1.0 / xstep;
@@ -2259,8 +2283,26 @@ fn render_single_tile_and_repeat(
         r
     }
 
-    // Precompute premultiplied tile pixels once so bilinear sampling avoids 12 multiplies per pixel!
-    let tile_premul: Vec<[f32; 4]> = if use_bilinear {
+    let is_axis_aligned = inv_pat.0[1].abs() < 1e-9 && inv_pat.0[2].abs() < 1e-9;
+    let can_parallel = mw * mh >= 32_768
+        && mh >= 16
+        && interp.surface.isolated
+        && !interp.surface.knockout
+        && crate::pool::available_threads() >= 2;
+
+    // Premultiplied `[r*a, g*a, b*a, a]` 8-bit integer fast-path for ALL axis-aligned tiles
+    // (reuses `tile_arc.pm_u8` precomputed ONCE on cache miss — zero per-paint allocation!).
+    let tile_u8_fast = can_parallel
+        && is_axis_aligned
+        && interp.surface.rgb8.is_some()
+        && mode == BlendMode::Normal
+        && smask.is_none()
+        && opacity >= 0.9999
+        && !tile_arc.pm_u8.is_empty();
+    let tile_pm_u8_ref: &[[u8; 4]] = &tile_arc.pm_u8;
+
+    // Precompute premultiplied f32 tile pixels ONLY when needed by non-u8 bilinear path!
+    let tile_premul: Vec<[f32; 4]> = if use_bilinear && !tile_u8_fast {
         tile_px
             .iter()
             .map(|p| {
@@ -2272,35 +2314,6 @@ fn render_single_tile_and_repeat(
         Vec::new()
     };
     let tile_pm_ref = &tile_premul;
-
-    let is_axis_aligned = inv_pat.0[1].abs() < 1e-9 && inv_pat.0[2].abs() < 1e-9;
-
-    // Premultiplied `[r*a, g*a, b*a, a]` 8-bit integer fast-path for ALL axis-aligned tiles
-    // (both opaque AND semi-transparent, e.g. `7384872|1 @4000`!):
-    // Porter-Duff SrcOver `r*a + dst*(1 - a)` needs ZERO `1.0 / a` division and ZERO `f32` per pixel!
-    let tile_u8_fast = is_axis_aligned
-        && interp.surface.rgb8.is_some()
-        && mode == BlendMode::Normal
-        && smask.is_none()
-        && opacity >= 0.9999
-        && !tile_px.is_empty();
-    let tile_pm_u8: Vec<[u8; 4]> = if tile_u8_fast {
-        tile_px
-            .iter()
-            .map(|p| {
-                let a = p[3].clamp(0.0, 1.0);
-                [
-                    ((p[0].clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u8,
-                    ((p[1].clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u8,
-                    ((p[2].clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u8,
-                    (a * 255.0 + 0.5) as u8,
-                ]
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let tile_pm_u8_ref = &tile_pm_u8;
 
     // Precompute 1D horizontal tile coordinates ONCE for axis-aligned patterns (eliminates
     // per-pixel `inv_pat.transform` + `floor()` across 12M pixels at `@4000`!).
@@ -2393,12 +2406,7 @@ fn render_single_tile_and_repeat(
         sample_tile_uv(u, v)
     };
 
-    if mw * mh >= 32_768
-        && mh >= 16
-        && interp.surface.isolated
-        && !interp.surface.knockout
-        && crate::pool::available_threads() >= 2
-    {
+    if can_parallel {
         if mode != BlendMode::Normal || smask.is_some() || opacity < 0.999 {
             interp.surface.promote_to_f32();
         }

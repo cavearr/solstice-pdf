@@ -3,6 +3,7 @@
 
 pub mod cff;
 pub mod cmap;
+pub mod gbk;
 pub mod truetype;
 pub mod tt_hint;
 pub mod type1;
@@ -96,6 +97,8 @@ pub struct PdfFont {
     /// True when Type0 uses a predefined Unicode CJK CMap (`UniJIS-*`, `UniKS-*`, `UniGB-*`, `UniCNS-*`):
     /// input 2-byte codes are Unicode codepoints, while `/W` ASCII widths are indexed by Adobe CID `code - 0x1F`.
     pub is_unicode_cjk_cmap: bool,
+    /// True when Type0 uses a predefined GBK/GB2312 CMap (`GBK-EUC-*`, `GB-EUC-*`, `GBpc-*`).
+    pub is_gbk_cmap: bool,
     /// CID -> GID table (None = Identity).
     pub cid_to_gid: Option<Vec<u16>>,
     /// Encoding map for simple fonts: byte code -> glyph name.
@@ -248,6 +251,7 @@ impl PdfFont {
             to_unicode,
             is_system_fallback,
             is_unicode_cjk_cmap: false,
+            is_gbk_cmap: false,
             cid_to_gid: None,
             code_to_name,
             has_pdf_encoding: has_base_encoding,
@@ -270,8 +274,17 @@ impl PdfFont {
 
     fn parse_type0(doc: &Document, fd: &PdfObj) -> Result<Self> {
         let mut is_unicode_cjk_cmap = false;
+        let mut is_gbk_cmap = false;
         let cmap = match fd.dict_get(b"Encoding") {
-            Some(enc_raw) => parse_cmap_obj(doc, enc_raw, &mut is_unicode_cjk_cmap, 0),
+            Some(enc_raw) => {
+                if let Ok(PdfObj::Name(ref n)) = doc.resolve(enc_raw) {
+                    let s = String::from_utf8_lossy(n);
+                    if s.starts_with("GBK-") || s.starts_with("GB-") || s.starts_with("GBpc-") {
+                        is_gbk_cmap = true;
+                    }
+                }
+                parse_cmap_obj(doc, enc_raw, &mut is_unicode_cjk_cmap, 0)
+            }
             None => CMap::identity_h(),
         };
 
@@ -377,6 +390,7 @@ impl PdfFont {
             to_unicode,
             is_system_fallback,
             is_unicode_cjk_cmap,
+            is_gbk_cmap,
             cid_to_gid,
             code_to_name: std::array::from_fn(|_| None),
             has_pdf_encoding: false,
@@ -473,6 +487,7 @@ impl PdfFont {
             to_unicode: None,
             is_system_fallback: false,
             is_unicode_cjk_cmap: false,
+            is_gbk_cmap: false,
             cid_to_gid: None,
             code_to_name,
             has_pdf_encoding: t3_has_base,
@@ -556,13 +571,16 @@ impl PdfFont {
                     } else {
                         let agl_cp = gname.and_then(glyph_name_to_unicode);
                         let is_diff = self.diff_codes[code as usize];
-                        let gid = if self.is_symbolic && !self.is_system_fallback && !self.has_pdf_encoding && !is_diff {
-                            // ISO 32000-1 §9.6.6.4 (`A2-ALTO-11`): symbolic TrueType prioritizes (3,0) Symbol cmap,
-                            // then (1,0) Mac cmap, then `post` table, then (3,1) Unicode cmap (`0xF000+code`,
-                            // direct `code`, or AGL Unicode) when a symbolic font only carries a (3,1) table!
+                        let gid = if self.is_symbolic && !self.is_system_fallback {
+                            // ISO 32000-1 §9.6.6.4: for symbolic TrueType fonts, `(3,0)` Symbol cmap and `(1,0)` Mac cmap
+                            // map character codes directly even when a generator also wrote `/Encoding` or `/Differences`
+                            // (e.g. Ghostscript/Cairo/Word subsets with `Flags 4`, `post` v3.0, and `(1,0)`/`(3,0)` cmaps).
+                            // If `/Differences` names a glyph present in `post` (v2.0) or `(3,1)` Unicode, honor it when
+                            // there is no `(3,0)`/`(1,0)` direct mapping, and fall back to `(3,1)` PUA/direct/AGL.
                             tt.gid_for_symbol(code)
                                 .or_else(|| tt.gid_for_mac(code))
                                 .or_else(|| gname.and_then(|n| tt.gid_for_name(n)))
+                                .or_else(|| gname.and_then(|n| parse_gid_glyph_name(n, tt.num_glyphs)))
                                 .or_else(|| tt.gid_for_unicode(0xF000 + code as u32))
                                 .or_else(|| tt.gid_for_unicode(code as u32))
                                 .or_else(|| agl_cp.and_then(|cp| tt.gid_for_unicode(cp)))
@@ -576,8 +594,9 @@ impl PdfFont {
                                 .unwrap_or(0)
                         } else if !tt.has_unicode_cmap() {
                             // ISO 32000-1 §9.6.6.4 (`A2-MEDIO-13`): non-symbolic TrueType with (1,0) Mac cmap
-                            // maps glyph name -> Mac OS Roman code -> (1,0) cmap!
-                            let mac_code_opt = if !self.is_symbolic && tt.has_mac_cmap() {
+                            // maps glyph name -> Mac OS Roman code -> (1,0) cmap; falls back to `post`, `gid` names,
+                            // and direct `(3,0)`/`(1,0)` code when `post` is v3.0 (subsetted fonts).
+                            let mac_code_opt = if tt.has_mac_cmap() {
                                 gname.and_then(macroman_code_for_name)
                             } else {
                                 None
@@ -585,16 +604,10 @@ impl PdfFont {
                             mac_code_opt
                                 .and_then(|mc| tt.gid_for_mac(mc))
                                 .or_else(|| gname.and_then(|n| tt.gid_for_name(n)))
-                                .or_else(|| {
-                                    if is_diff {
-                                        None
-                                    } else {
-                                        tt.gid_for_symbol(code).or_else(|| tt.gid_for_mac(code))
-                                    }
-                                })
                                 .or_else(|| gname.and_then(|n| parse_gid_glyph_name(n, tt.num_glyphs)))
+                                .or_else(|| tt.gid_for_symbol(code).or_else(|| tt.gid_for_mac(code)))
                                 .or_else(|| {
-                                    if !is_diff && (code as usize) < tt.num_glyphs {
+                                    if (code as usize) < tt.num_glyphs {
                                         Some(code as u16)
                                     } else {
                                         None
@@ -629,11 +642,6 @@ impl PdfFont {
                                     })
                                 })
                                 .or_else(|| {
-                                    // `A2-ALTO-10`: if `/Differences` explicitly assigned an unknown name (not in AGL or `post`),
-                                    // map to `.notdef` (GID 0) rather than falling back to raw `code`!
-                                    if is_diff {
-                                        return None;
-                                    }
                                     if agl_cp.is_none() && (gname.is_some() || self.is_system_fallback) {
                                         self.to_unicode
                                             .as_ref()
@@ -880,6 +888,17 @@ impl PdfFont {
                     .to_unicode
                     .as_ref()
                     .and_then(|tu| tu.map_code(cid))
+                    .or_else(|| {
+                        if self.is_gbk_cmap {
+                            if (1..=95).contains(&cid) {
+                                Some(cid + 0x1F)
+                            } else {
+                                gbk::gbk_to_unicode(cid)
+                            }
+                        } else {
+                            None
+                        }
+                    })
                     .unwrap_or(cid);
                 if let Some(g) = tt.gid_for_unicode(uni) {
                     return g;
@@ -1406,14 +1425,20 @@ fn apply_pdf_encoding(
     if let Some(name) = enc.as_name() {
         if name == b"MacRomanEncoding" {
             *map = default_macroman_encoding();
+            return true;
         } else if name == b"WinAnsiEncoding" {
             *map = default_winansi_encoding();
+            return true;
         } else if name == b"StandardEncoding" {
             *map = default_standard_encoding();
+            return true;
         } else if name == b"MacExpertEncoding" {
             *map = default_macexpert_encoding();
+            return true;
         }
-        return true;
+        // Unrecognized encoding name (e.g. `/Encoding /NULL` in `bug859204.pdf`):
+        // preserve the font's built-in encoding instead of clobbering it!
+        return false;
     }
     let mut has_base = false;
     if let Some(base_name) = enc
@@ -1421,15 +1446,18 @@ fn apply_pdf_encoding(
         .and_then(|o| doc.resolve(o).ok())
         .and_then(|o| o.as_name().map(|s| s.to_vec()))
     {
-        has_base = true;
         if base_name == b"MacRomanEncoding" {
             *map = default_macroman_encoding();
+            has_base = true;
         } else if base_name == b"WinAnsiEncoding" {
             *map = default_winansi_encoding();
+            has_base = true;
         } else if base_name == b"StandardEncoding" {
             *map = default_standard_encoding();
+            has_base = true;
         } else if base_name == b"MacExpertEncoding" {
             *map = default_macexpert_encoding();
+            has_base = true;
         }
     }
     if let Some(diffs) = enc
@@ -1881,10 +1909,16 @@ fn parse_gid_glyph_name(name: &str, num_glyphs: usize) -> Option<u16> {
         .or_else(|| name.strip_prefix("GID"))
         .or_else(|| name.strip_prefix('g'))
         .or_else(|| name.strip_prefix('G'))?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    if digits.is_empty() {
         return None;
     }
-    let gid = digits.parse::<usize>().ok()?;
+    let gid = if digits.bytes().all(|b| b.is_ascii_digit()) {
+        digits.parse::<usize>().ok()?
+    } else if digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        usize::from_str_radix(digits, 16).ok()?
+    } else {
+        return None;
+    };
     if gid < num_glyphs && gid <= u16::MAX as usize {
         Some(gid as u16)
     } else {

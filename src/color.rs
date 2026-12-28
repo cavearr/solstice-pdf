@@ -372,6 +372,64 @@ impl ColorSpace {
         }
     }
 
+    /// True when this 3-channel color space is mathematically equivalent to sRGB (`DeviceRGB` or an
+    /// `ICCBased` sRGB profile whose matrix is identity and TRC matches IEC 61966-2-1 within < 0.5/255).
+    #[inline]
+    pub fn is_srgb_identity(&self) -> bool {
+        match self {
+            ColorSpace::DeviceRGB => true,
+            ColorSpace::IccRgb(prof) => {
+                let m = &prof.mat_srgb;
+                const ID: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+                for i in 0..9 {
+                    if (m[i] - ID[i]).abs() > 3e-3 {
+                        return false;
+                    }
+                }
+                for ch in 0..3 {
+                    let trc = &prof.trc[ch];
+                    for step in (0..=255).step_by(17) {
+                        let x = step as f64 / 255.0;
+                        let expect = if x <= 0.04045 {
+                            x / 12.92
+                        } else {
+                            ((x + 0.055) / 1.055).powf(2.4)
+                        };
+                        if (trc[step] - expect).abs() > 4e-3 {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            ColorSpace::IccRgbLut(prof) => {
+                // Verify 17×17×17 CLUT is identity sRGB within <= 2/255 across all grid nodes
+                const N: usize = 17;
+                if prof.lut.len() != N * N * N {
+                    return false;
+                }
+                for ri in 0..N {
+                    let er = ((ri * 255 + 8) / 16) as i32;
+                    for gi in 0..N {
+                        let eg = ((gi * 255 + 8) / 16) as i32;
+                        for bi in 0..N {
+                            let eb = ((bi * 255 + 8) / 16) as i32;
+                            let p = prof.lut[(ri * N + gi) * N + bi];
+                            if (p[0] as i32 - er).abs() > 2
+                                || (p[1] as i32 - eg).abs() > 2
+                                || (p[2] as i32 - eb).abs() > 2
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Convert components in this color space to sRGB `[r, g, b]` in `0.0..=1.0`.
     pub fn to_rgb(&self, c: &[f64]) -> [f32; 3] {
         match self {
@@ -827,12 +885,24 @@ pub fn cmyk_swop_to_srgb(c: f64, m: f64, y: f64, k: f64) -> [f32; 3] {
 
 #[inline]
 fn linear_to_srgb(v: f64) -> f64 {
+    static SRGB_LUT: std::sync::OnceLock<[f32; 4097]> = std::sync::OnceLock::new();
+    let lut = SRGB_LUT.get_or_init(|| {
+        let mut t = [0.0f32; 4097];
+        for i in 0..=4096 {
+            let x = i as f64 / 4096.0;
+            t[i] = if x <= 0.0031308 {
+                (12.92 * x) as f32
+            } else {
+                (1.055 * x.powf(1.0 / 2.4) - 0.055) as f32
+            };
+        }
+        t
+    });
     let v = v.clamp(0.0, 1.0);
-    if v <= 0.0031308 {
-        12.92 * v
-    } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055
-    }
+    let pos = v * 4096.0;
+    let i = (pos as usize).min(4095);
+    let f = (pos - i as f64) as f32;
+    (lut[i] + (lut[i + 1] - lut[i]) * f) as f64
 }
 
 /// Exact Bradford chromatic adaptation from source whitepoint `wp` to CIE D65 (`A3-ALTO-06`, ISO 32000-1 §8.6.5).

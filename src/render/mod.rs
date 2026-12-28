@@ -25,6 +25,24 @@ pub struct CachedFormSurface {
 }
 
 impl CachedFormSurface {
+    /// Build a premultiplied base-only surface (no mipmap pyramid) for one-shot top-level 4096px
+    /// supersampled nested Form XObjects (`fractal`, `infinito`) where `mip_idx == 0` is sampled directly.
+    pub fn from_straight_nomips(width: usize, height: usize, bbox: [f64; 4], mut pixels: Vec<[f32; 4]>) -> Self {
+        for p in &mut pixels {
+            let a = p[3].clamp(0.0, 1.0);
+            p[0] *= a;
+            p[1] *= a;
+            p[2] *= a;
+            p[3] = a;
+        }
+        Self {
+            width,
+            height,
+            bbox,
+            mips: vec![(width, height, pixels)],
+        }
+    }
+
     /// Build a premultiplied 2×2 mipmap pyramid from a straight-alpha `[r, g, b, a]` surface.
     pub fn from_straight(width: usize, height: usize, bbox: [f64; 4], pixels: Vec<[f32; 4]>) -> Self {
         let mut level0 = Vec::with_capacity(pixels.len());
@@ -101,6 +119,13 @@ pub struct CachedDecodedImage {
     pub cs_name: Option<&'static [u8]>,
 }
 
+/// Cached rendered tiling pattern cell with pre-baked premultiplied u8 buffer and uniformity flag.
+pub struct CachedPatternTile {
+    pub px: Vec<[f32; 4]>,
+    pub pm_u8: Vec<[u8; 4]>,
+    pub uniform: Option<[f32; 4]>,
+}
+
 /// Persistent cross-page cache (lives across all rendered pages of a Document in a session).
 /// Caches decoded fonts, subpixel glyph masks, ColorSpaces, and resolution-aware Form XObjects
 /// under an explicit total heap byte budget (prevents unbounded multi-GB growth in server/scroll workloads).
@@ -130,7 +155,7 @@ pub struct RenderCache {
     /// Eliminates silent truncation on dense pages with >50k repeated Type 3 glyphs!
     pub type3_glyph_masks: HashMap<(u32, i64, i64, i64, i64, u8, u8), Arc<CachedGlyphMask>>,
     /// Cached rendered `TilingPattern` cells keyed by `(pat_obj_num, tw, th, paint_type, tint_q)`.
-    pub pattern_tiles: HashMap<(u32, usize, usize, i64, [u16; 3]), Arc<Vec<[f32; 4]>>>,
+    pub pattern_tiles: HashMap<(u32, usize, usize, i64, [u16; 3]), Arc<CachedPatternTile>>,
     /// Cached decoded `/Image` XObjects keyed by `(obj_num, scale_shift)` (`scale_shift=0` = full res).
     pub decoded_images: HashMap<(u32, u8), CachedDecodedImage>,
     /// Approximate heap bytes currently held in form/mask/glyph/tile caches (capped at 384 MB).

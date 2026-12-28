@@ -761,27 +761,37 @@ fn paint_type2(
         ]
     }
 
-    // 10-core parallel direct RGB8/f32 fast-path for large Type 2 axial shadings (e.g. `@4000` banners!):
+    // 10-core parallel direct RGB8/f32 fast-path for large Type 2 axial shadings (ALL blend modes & groups!):
     // Exploits linearity of `s(px, py) = s_row0 + dx_i * ds_dx` with pre-baked 1D color LUT!
     if let Some(ref tbl) = lut {
         let area = bw.saturating_mul(bh);
         if area >= 16_384
             && bh >= 16
-            && mode == BlendMode::Normal
-            && surface.isolated
             && !surface.knockout
-            && surface.group_shape.is_none()
-            && surface.group_alpha.is_none()
             && crate::pool::available_threads() >= 2
         {
             surface.ensure_bg();
+            if !surface.isolated || mode != BlendMode::Normal {
+                surface.promote_to_f32();
+            }
             let is_rgb8 = surface.rgb8.is_some();
             let premul = surface.premul;
             let surf_ptr: usize = if let Some(ref mut rgb8) = surface.rgb8 {
                 rgb8.as_mut_ptr() as usize
             } else {
+                surface.mark_dirty_rows(bbox[1], bbox[3]);
                 surface.pixels.as_mut_ptr() as usize
             };
+            let gs_ptr: usize = surface
+                .group_shape
+                .as_mut()
+                .map(|v| v.as_mut_ptr() as usize)
+                .unwrap_or(0);
+            let ga_ptr: usize = surface
+                .group_alpha
+                .as_mut()
+                .map(|v| v.as_mut_ptr() as usize)
+                .unwrap_or(0);
             let ds_dx = (inv.0[0] * dx + inv.0[1] * dy) / d2;
             let ds_dy = (inv.0[2] * dx + inv.0[3] * dy) / d2;
             let (sx00, sy00) = inv.transform(bbox[0] as f64 + 0.5, bbox[1] as f64 + 0.5);
@@ -796,7 +806,59 @@ fn paint_type2(
             let fast_no_masks = path_mask.is_none()
                 && clip.map_or(true, |c| c.is_rect())
                 && smask.is_none()
-                && sh_bbox.is_none();
+                && sh_bbox.is_none()
+                && gs_ptr == 0
+                && ga_ptr == 0
+                && mode == BlendMode::Normal;
+            let write_sh_px = |idx: usize, col: [f32; 3], cov_f: f32| {
+                let f_s = cov_f.clamp(0.0, 1.0);
+                let sm_a = match smask {
+                    Some(sm) => sm.sample_idx(idx),
+                    None => 1.0,
+                };
+                let q_s = (opacity * sm_a).clamp(0.0, 1.0);
+                let a_s = (f_s * q_s).clamp(0.0, 1.0);
+                if a_s <= 1e-6 {
+                    return;
+                }
+                if is_rgb8 {
+                    let sl = unsafe {
+                        std::slice::from_raw_parts_mut((surf_ptr as *mut u8).add(idx * 3), 3)
+                    };
+                    crate::render::blend::blend_rgb8_pixel(sl, col[0], col[1], col[2], a_s);
+                } else {
+                    let dp = unsafe { &mut *(surf_ptr as *mut [f32; 4]).add(idx) };
+                    if mode == BlendMode::Normal {
+                        crate::render::blend::blend_f32_pixel(dp, col, a_s, premul);
+                    } else {
+                        let a_b = dp[3];
+                        let a_r = a_b + a_s - a_b * a_s;
+                        if a_r > 1e-7 {
+                            let bl = crate::render::blend::blend_rgb(mode, [dp[0], dp[1], dp[2]], col);
+                            let inv_ar = 1.0 / a_r;
+                            let k_b = (1.0 - a_s) * a_b;
+                            let k_s = (1.0 - a_b) * a_s;
+                            let k_both = a_b * a_s;
+                            dp[0] = (k_b * dp[0] + k_s * col[0] + k_both * bl[0]) * inv_ar;
+                            dp[1] = (k_b * dp[1] + k_s * col[1] + k_both * bl[1]) * inv_ar;
+                            dp[2] = (k_b * dp[2] + k_s * col[2] + k_both * bl[2]) * inv_ar;
+                            dp[3] = a_r;
+                        }
+                    }
+                    if gs_ptr != 0 {
+                        unsafe {
+                            let gs = &mut *(gs_ptr as *mut f32).add(idx);
+                            *gs = *gs + f_s - *gs * f_s;
+                        }
+                    }
+                    if ga_ptr != 0 {
+                        unsafe {
+                            let ga = &mut *(ga_ptr as *mut f32).add(idx);
+                            *ga = *ga + a_s - *ga * a_s;
+                        }
+                    }
+                }
+            };
             crate::pool::parallel_for(nb, |tid| {
                 let r0 = y0 + tid * rpb;
                 let r1 = (r0 + rpb).min(y1);
@@ -848,24 +910,7 @@ fn paint_type2(
                             let (sx, sy) = inv.transform(px as f64 + 0.5, py as f64 + 0.5);
                             if sx < bb[0] || sx > bb[2] || sy < bb[1] || sy > bb[3] {
                                 if let Some(bg) = bg_rgb {
-                                    let mut a_s = (cov * opacity).clamp(0.0, 1.0);
-                                    if let Some(sm) = smask {
-                                        a_s *= sm.sample_idx(srow + px);
-                                    }
-                                    if a_s > 0.0 {
-                                        if is_rgb8 {
-                                            let sl = unsafe {
-                                                std::slice::from_raw_parts_mut(
-                                                    (surf_ptr as *mut u8).add((srow + px) * 3),
-                                                    3,
-                                                )
-                                            };
-                                            crate::render::blend::blend_rgb8_pixel(sl, bg[0], bg[1], bg[2], a_s);
-                                        } else {
-                                            let dp = unsafe { &mut *(surf_ptr as *mut [f32; 4]).add(srow + px) };
-                                            crate::render::blend::blend_f32_pixel(dp, bg, a_s, premul);
-                                        }
-                                    }
+                                    write_sh_px(srow + px, bg, cov);
                                 }
                                 continue;
                             }
@@ -889,25 +934,7 @@ fn paint_type2(
                         } else {
                             sample_lut(tbl, cur_s)
                         };
-                        let mut a_s = (cov * opacity).clamp(0.0, 1.0);
-                        if let Some(sm) = smask {
-                            a_s *= sm.sample_idx(srow + px);
-                        }
-                        if a_s <= 0.0 {
-                            continue;
-                        }
-                        if is_rgb8 {
-                            let sl = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (surf_ptr as *mut u8).add((srow + px) * 3),
-                                    3,
-                                )
-                            };
-                            crate::render::blend::blend_rgb8_pixel(sl, rgb[0], rgb[1], rgb[2], a_s);
-                        } else {
-                            let dp = unsafe { &mut *(surf_ptr as *mut [f32; 4]).add(srow + px) };
-                            crate::render::blend::blend_f32_pixel(dp, rgb, a_s, premul);
-                        }
+                        write_sh_px(srow + px, rgb, cov);
                     }
                 }
             });

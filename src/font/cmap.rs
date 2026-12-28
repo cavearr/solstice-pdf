@@ -99,9 +99,10 @@ impl CMap {
 
     /// Predefined 1-byte ASCII + 2-byte EUC/GBK/Big5/UHC CJK CMap (`A2-ALTO-08`):
     /// cleanly separates 1-byte ASCII (`0x00..=0x7F` -> CID `1..=95` for `0x20..=0x7E`) from 2-byte CJK codes
-    /// so 1-byte ASCII strings are never mis-paired as 2-byte Identity-H codes!
+    /// so 1-byte ASCII strings are never mis-paired as 2-byte Identity-H codes, while preserving
+    /// 2-byte CJK codes (instead of dropping them to CID 0).
     pub fn cjk_multibyte(vertical: bool, ascii_cid_base: u32, hi_lo: u32, hi_hi: u32) -> Self {
-        Self {
+        let mut cm = Self {
             wmode: if vertical { 1 } else { 0 },
             is_identity: false,
             codespaces: vec![
@@ -116,9 +117,17 @@ impl CMap {
                     hi: 0x7E,
                     start_cid: ascii_cid_base,
                 },
+                CidRange {
+                    len: 2,
+                    lo: hi_lo,
+                    hi: hi_hi,
+                    start_cid: hi_lo,
+                },
             ],
             use_cmap: None,
-        }
+        };
+        cm.finalize_ranges();
+        cm
     }
 
     /// Predefined Adobe-Japan1 Shift-JIS CMap (`90ms-RKSJ-H` / `90ms-RKSJ-V` / `90msp-RKSJ-*`).

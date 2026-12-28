@@ -810,3 +810,223 @@ fn regression_two_step_inv_exactness() {
     let (px, py) = ctm.transform(ux, uy);
     assert!((px - 235.5).abs() < 1e-11 && (py - 80.5).abs() < 1e-11);
 }
+
+#[test]
+fn regression_symbolic_truetype_with_differences_and_symbol_cmap() {
+    // Models `canvas.pdf` and `bug1027533.pdf`: Symbolic TrueType (`Flags 4`) with BOTH
+    // `/Encoding << /BaseEncoding /WinAnsiEncoding /Differences [1 /C] >>` AND only a `(3, 0)` Symbol cmap
+    // (`0xF001 -> gid 1`, `post` format 3.0 = no glyph names). Must draw gid 1, NOT `.notdef` tofu!
+    let mut g1 = Vec::new();
+    for v in [1i16, 100, 100, 700, 700] {
+        g1.extend_from_slice(&v.to_be_bytes());
+    }
+    g1.extend_from_slice(&3u16.to_be_bytes());
+    g1.extend_from_slice(&0u16.to_be_bytes());
+    g1.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+    for dx in [100i16, 600, 0, -600] {
+        g1.extend_from_slice(&dx.to_be_bytes());
+    }
+    for dy in [100i16, 0, 600, 0] {
+        g1.extend_from_slice(&dy.to_be_bytes());
+    }
+    let glyf = pad4(g1);
+    let mut loca = Vec::new();
+    for off in [0u16, 0u16, (glyf.len() / 2) as u16] {
+        loca.extend_from_slice(&off.to_be_bytes());
+    }
+    let mut head = Vec::new();
+    head.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    head.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    head.extend_from_slice(&0u32.to_be_bytes());
+    head.extend_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+    head.extend_from_slice(&0u16.to_be_bytes());
+    head.extend_from_slice(&1000u16.to_be_bytes());
+    head.extend_from_slice(&[0u8; 16]);
+    for v in [0i16, 0, 700, 700] {
+        head.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in [0u16, 8, 2, 0, 0] {
+        head.extend_from_slice(&v.to_be_bytes());
+    }
+    let mut hhea = Vec::new();
+    hhea.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    for v in [800i16, -200, 0] {
+        hhea.extend_from_slice(&v.to_be_bytes());
+    }
+    hhea.extend_from_slice(&800u16.to_be_bytes());
+    for v in [0i16, 0, 700, 1, 0, 0, 0, 0, 0, 0, 0] {
+        hhea.extend_from_slice(&v.to_be_bytes());
+    }
+    hhea.extend_from_slice(&2u16.to_be_bytes());
+    let mut hmtx = Vec::new();
+    for (w, l) in [(500u16, 0i16), (800u16, 100i16)] {
+        hmtx.extend_from_slice(&w.to_be_bytes());
+        hmtx.extend_from_slice(&l.to_be_bytes());
+    }
+    let mut maxp = Vec::new();
+    maxp.extend_from_slice(&0x0000_5000u32.to_be_bytes());
+    maxp.extend_from_slice(&2u16.to_be_bytes());
+    // (3, 0) Symbol cmap mapping 0xF001 -> gid 1
+    let id_delta: u16 = 1u16.wrapping_sub(0xF001);
+    let mut fmt4 = Vec::new();
+    for v in [4u16, 32, 0, 4, 4, 1, 0, 0xF001, 0xFFFF, 0, 0xF001, 0xFFFF, id_delta, 1, 0, 0] {
+        fmt4.extend_from_slice(&v.to_be_bytes());
+    }
+    let mut cmap = Vec::new();
+    for v in [0u16, 1, 3, 0] {
+        cmap.extend_from_slice(&v.to_be_bytes());
+    }
+    cmap.extend_from_slice(&12u32.to_be_bytes());
+    cmap.extend_from_slice(&fmt4);
+    let ttf = build_sfnt(vec![
+        (*b"cmap", cmap),
+        (*b"glyf", glyf),
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx),
+        (*b"loca", loca),
+        (*b"maxp", maxp),
+    ]);
+    let content = b"0 0 0 rg BT /F1 80 Tf 10 10 Td <01> Tj ET";
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", content),
+        b"<< /Type /Font /Subtype /TrueType /BaseFont /SUB+Test /FirstChar 1 /LastChar 1 /Widths [800] /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [1 /C] >> /FontDescriptor 6 0 R >>".to_vec(),
+        b"<< /Type /FontDescriptor /FontName /SUB+Test /Flags 4 /FontBBox [0 0 800 800] /FontFile2 7 0 R >>".to_vec(),
+        stream_obj(&format!("/Length1 {}", ttf.len()), &ttf),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    let dark = pix
+        .rgb
+        .chunks_exact(3)
+        .filter(|p| ((p[0] as u32 + p[1] as u32 + p[2] as u32) / 3) < 128)
+        .count();
+    assert!(
+        dark > 1500,
+        "Symbolic TrueType with /Differences + (3,0) cmap regressed to tofu: dark_px={dark}"
+    );
+}
+
+#[test]
+fn regression_gbk_euc_h_unembedded_chinese_non_blank() {
+    // Models `issue2128r.pdf`: Type 0 `/Encoding /GBK-EUC-H` with Adobe-GB1 unembedded system font.
+    // Must decode 2-byte GB2312/GBK codes to Unicode (not CID 0 blank!).
+    assert_eq!(solstice_pdf::font::gbk::gbk_to_unicode(0xC7B3), Some(0x6D45)); // 浅
+    assert_eq!(solstice_pdf::font::gbk::gbk_to_unicode(0xCCB8), Some(0x8C08)); // 谈
+    let content = b"0 0 0 rg BT /F0 24 Tf 10 40 Td <C7B3CCB8D0A3B3A4> Tj ET";
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F0 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", content),
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /SimHei /Encoding /GBK-EUC-H /DescendantFonts [6 0 R] >>".to_vec(),
+        b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SimHei /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 2 >> /DW 1000 /FontDescriptor 7 0 R >>".to_vec(),
+        b"<< /Type /FontDescriptor /FontName /SimHei /Flags 4 /FontBBox [0 -141 1000 859] >>".to_vec(),
+    ]);
+    let pix = render_mem_pdf(pdf, 200);
+    let dark = pix
+        .rgb
+        .chunks_exact(3)
+        .filter(|p| ((p[0] as u32 + p[1] as u32 + p[2] as u32) / 3) < 200)
+        .count();
+    assert!(dark > 100, "GBK-EUC-H Chinese page rendered blank! dark_px={dark}");
+}
+
+#[test]
+fn regression_downscaled_image_with_smask_no_blank_or_bleed() {
+    // Models downscaled 8-bit RGB image with `/SMask` in `blit_image` box-filter:
+    // top half opaque red ([255,0,0], alpha=255), bottom half transparent green ([0,255,0], alpha=0).
+    // When downscaled 4× into 50×50, top must be crisp red, bottom must be pure white (no blanking, no green bleed!).
+    let (iw, ih) = (200usize, 200usize);
+    let mut rgb = Vec::with_capacity(iw * ih * 3);
+    let mut smask = Vec::with_capacity(iw * ih);
+    for y in 0..ih {
+        for _ in 0..iw {
+            if y < ih / 2 {
+                rgb.extend_from_slice(&[255, 0, 0]);
+                smask.push(255);
+            } else {
+                rgb.extend_from_slice(&[0, 255, 0]);
+                smask.push(0);
+            }
+        }
+    }
+    let content = b"q 50 0 0 50 25 25 cm /Im1 Do Q";
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", content),
+        stream_obj(
+            "/Type /XObject /Subtype /Image /Width 200 /Height 200 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R",
+            &rgb,
+        ),
+        stream_obj(
+            "/Type /XObject /Subtype /Image /Width 200 /Height 200 /ColorSpace /DeviceGray /BitsPerComponent 8",
+            &smask,
+        ),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    // Device y=35 (top half of [25..75]) must be opaque red; y=65 (bottom half) must be pure white!
+    let top = px_rgb(&pix, 50, 35);
+    let bot = px_rgb(&pix, 50, 65);
+    assert!(
+        top[0] > 240 && top[1] < 15 && top[2] < 15,
+        "downscaled /SMask opaque region regressed (blank/dim): top={top:?}"
+    );
+    assert!(
+        bot[0] > 245 && bot[1] > 245 && bot[2] > 245,
+        "downscaled /SMask transparent region bled color: bot={bot:?}"
+    );
+}
+
+#[test]
+fn regression_small_mask_tiling_pattern_bilinear_no_panic() {
+    // Models `quadpoints.pdf`: small masked tiling pattern (< 32K px) with bilinear tile (> 2×2 px)
+    // must never panic on empty `tile_premul` when `CachedPatternTile::pm_u8` is populated.
+    let pat = b"0 0 1 rg 0 0 4 4 re f";
+    let content = b"/Pattern cs /P1 scn 10 10 20 20 re f";
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Pattern << /P1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", content),
+        stream_obj(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 8 /YStep 8",
+            pat,
+        ),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    let blue_px = pix
+        .rgb
+        .chunks_exact(3)
+        .filter(|p| p[2] > 200 && p[0] < 50)
+        .count();
+    assert!(blue_px >= 50, "small tiling pattern did not paint blue tiles: blue_px={blue_px}");
+}
+
+#[test]
+fn regression_type1_unknown_encoding_preserves_builtin() {
+    // Models `bug859204.pdf`: Type 1 font with unrecognized `/Encoding /NULL` must preserve built-in
+    // encoding rather than blanking the glyph mapping.
+    let ttf = build_minimal_ttf(false, false);
+    let content = b"0 0 0 rg BT /F1 60 Tf 15 20 Td (A) Tj ET";
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", content),
+        b"<< /Type /Font /Subtype /TrueType /BaseFont /NullEncTest /Encoding /NULL /FirstChar 0 /LastChar 255 /Widths [800] /FontDescriptor 6 0 R >>".to_vec(),
+        b"<< /Type /FontDescriptor /FontName /NullEncTest /Flags 32 /FontBBox [0 0 800 800] /FontFile2 7 0 R >>".to_vec(),
+        stream_obj(&format!("/Length1 {}", ttf.len()), &ttf),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    let dark = pix
+        .rgb
+        .chunks_exact(3)
+        .filter(|p| ((p[0] as u32 + p[1] as u32 + p[2] as u32) / 3) < 128)
+        .count();
+    assert!(dark > 500, "unknown /Encoding /NULL blanked font output: dark_px={dark}");
+}

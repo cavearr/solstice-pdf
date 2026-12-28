@@ -1051,9 +1051,12 @@ fn decode_jpeg_inner(
                             }
                         }
 
-                        // Fast path B: Zero-`coeffs` streaming L1-stack decode for downscaled baseline (`scale_shift >= 1`)!
-                        // Eliminates 30–62 MB DRAM `comp.coeffs` allocation + cache misses (`1449238|1`, `3949713|19`)!
-                        if !did_stream && scan_comps.len() == comps.len() && scale_shift > 0 {
+                        // Fast path B: Zero-`coeffs` streaming L1/L2-cache baseline decode (`scale_shift == 0, 1, 2`)!
+                        // Eliminates 30–70 MB DRAM `comp.coeffs` allocation + page-faults on EVERY baseline JPEG
+                        // (`perf_images_jpeg_large`, `1449238|1`, `3949713|19`, `6024889|9`)!
+                        // For `scale_shift == 0` on large images (`mcu_h >= 32`), batches 16 MCU rows into a tiny
+                        // L2-resident buffer and runs 10-core parallel `idct_8x8` directly into `spl`!
+                        if !did_stream && scan_comps.len() == comps.len() {
                             let mut spl: Vec<(usize, usize, Vec<u8>)> =
                                 Vec::with_capacity(comps.len());
                             for comp in &comps {
@@ -1061,6 +1064,158 @@ fn decode_jpeg_inner(
                                 let ph = comp.blocks_h * blk;
                                 spl.push((pw, ph, vec![128u8; pw * ph]));
                             }
+                            let use_batched_par_idct = scale_shift == 0
+                                && mcu_h >= 32
+                                && total_mcus >= 1024
+                                && crate::pool::available_threads() >= 2;
+                            if use_batched_par_idct {
+                                const BATCH_ROWS: usize = 16;
+                                let mut mcu_blks = 0usize;
+                                let mut comp_blk_off = [0usize; 4];
+                                for (si, &ci) in scan_comps.iter().enumerate() {
+                                    comp_blk_off[si] = mcu_blks;
+                                    mcu_blks += comps[ci].h_samp * comps[ci].v_samp;
+                                }
+                                let row_blks = mcu_w * mcu_blks;
+                                let mut batch_buf: Vec<[i16; 64]> =
+                                    vec![[0i16; 64]; BATCH_ROWS * row_blks];
+                                let mut dc_preds = [0i32; 4];
+                                let mut my0 = 0usize;
+                                while my0 < mcu_h {
+                                    let rows_this = (mcu_h - my0).min(BATCH_ROWS);
+                                    for dmy in 0..rows_this {
+                                        let row_base = dmy * row_blks;
+                                        for mx in 0..mcu_w {
+                                            if restart_interval > 0
+                                                && mcu_idx > 0
+                                                && mcu_idx % restart_interval == 0
+                                            {
+                                                br.reset_restart();
+                                                dc_preds = [0i32; 4];
+                                            }
+                                            let mcu_base = row_base + mx * mcu_blks;
+                                            for (si, &ci) in scan_comps.iter().enumerate() {
+                                                let (dc_ht, ac_ht) = scan_hts[si];
+                                                let hs = comps[ci].h_samp;
+                                                let vs = comps[ci].v_samp;
+                                                let mut dc_pred = dc_preds[ci];
+                                                let mut b_i = mcu_base + comp_blk_off[si];
+                                                for _vy in 0..vs {
+                                                    for _hx in 0..hs {
+                                                        let blk_dst = &mut batch_buf[b_i];
+                                                        *blk_dst = [0i16; 64];
+                                                        let t = dc_ht.decode(&mut br)? as u32;
+                                                        if t > 15 {
+                                                            return Err(PdfError::Syntax(
+                                                                "jpeg: bad DC cat".into(),
+                                                            ));
+                                                        }
+                                                        let diff = br.receive_extend(t)?;
+                                                        dc_pred += diff;
+                                                        blk_dst[0] = dc_pred
+                                                            .clamp(i16::MIN as i32, i16::MAX as i32)
+                                                            as i16;
+                                                        let mut k = 1usize;
+                                                        while k < 64 {
+                                                            if br.bits < 16 {
+                                                                br.refill();
+                                                            }
+                                                            let fv = ac_ht.fast_ac
+                                                                [(br.buf >> (64 - FAST_HUFF_BITS))
+                                                                    as usize];
+                                                            if fv != 0 {
+                                                                br.consume((fv & 0x0f) as u32);
+                                                                if (fv & 0x100) != 0 {
+                                                                    break;
+                                                                }
+                                                                k += ((fv >> 4) & 0x0f) as usize;
+                                                                if k >= 64 {
+                                                                    break;
+                                                                }
+                                                                blk_dst[ZIGZAG[k]] =
+                                                                    (fv >> 9) as i16;
+                                                                k += 1;
+                                                                continue;
+                                                            }
+                                                            let rs = ac_ht.decode(&mut br)?;
+                                                            let r = (rs >> 4) as usize;
+                                                            let s = (rs & 0x0f) as u32;
+                                                            if s == 0 {
+                                                                if r == 15 {
+                                                                    k += 16;
+                                                                } else {
+                                                                    break;
+                                                                }
+                                                            } else {
+                                                                k += r;
+                                                                if k >= 64 {
+                                                                    break;
+                                                                }
+                                                                blk_dst[ZIGZAG[k]] =
+                                                                    br.receive_extend(s)? as i16;
+                                                                k += 1;
+                                                            }
+                                                        }
+                                                        b_i += 1;
+                                                    }
+                                                }
+                                                dc_preds[ci] = dc_pred;
+                                            }
+                                            mcu_idx += 1;
+                                        }
+                                    }
+                                    // Parallel 10-core IDCT of all `rows_this` MCU rows right out of L2 cache!
+                                    let ptrs: Vec<(usize, usize, usize, usize)> = comps
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(ci, c)| {
+                                            (spl[ci].2.as_mut_ptr() as usize, spl[ci].0, c.h_samp, c.v_samp)
+                                        })
+                                        .collect();
+                                    let buf_ref = &batch_buf;
+                                    let qts_ref = &scan_qts;
+                                    let sc_ref = &scan_comps;
+                                    let ptrs_ref = &ptrs;
+                                    let cbo = comp_blk_off;
+                                    crate::pool::parallel_for(rows_this, |dmy| {
+                                        let my = my0 + dmy;
+                                        let row_base = dmy * row_blks;
+                                        for mx in 0..mcu_w {
+                                            let mcu_base = row_base + mx * mcu_blks;
+                                            for (si, &ci) in sc_ref.iter().enumerate() {
+                                                let qt = qts_ref[si];
+                                                let (base_ptr, pw, hs, vs) = ptrs_ref[ci];
+                                                let mut b_i = mcu_base + cbo[si];
+                                                for vy in 0..vs {
+                                                    let by = my * vs + vy;
+                                                    for hx in 0..hs {
+                                                        let bx = mx * hs + hx;
+                                                        let src = &buf_ref[b_i];
+                                                        let mut deq = [0i32; 64];
+                                                        for i in 0..64 {
+                                                            deq[i] = (src[i] as i32) * qt[i];
+                                                        }
+                                                        let pix = idct_8x8(&deq);
+                                                        unsafe {
+                                                            for y in 0..8 {
+                                                                let dst = (base_ptr as *mut u8)
+                                                                    .add((by * 8 + y) * pw + bx * 8);
+                                                                std::ptr::copy_nonoverlapping(
+                                                                    pix.as_ptr().add(y * 8),
+                                                                    dst,
+                                                                    8,
+                                                                );
+                                                            }
+                                                        }
+                                                        b_i += 1;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                    my0 += rows_this;
+                                }
+                            } else {
                             let mut dc_preds = [0i32; 4];
                             for my in 0..mcu_h {
                                 for mx in 0..mcu_w {
@@ -1073,7 +1228,7 @@ fn decode_jpeg_inner(
                                     }
                                     for (si, &ci) in scan_comps.iter().enumerate() {
                                         let (dc_ht, ac_ht) = scan_hts[si];
-                                        let qt = scan_qts[si];
+                                        let qt = qtables[comps[ci].q_id].as_ref().unwrap();
                                         let hs = comps[ci].h_samp;
                                         let vs = comps[ci].v_samp;
                                         let (pw, _, ref mut plane) = spl[ci];
@@ -1125,7 +1280,13 @@ fn decode_jpeg_inner(
                                                         k += 1;
                                                     }
                                                 }
-                                                if scale_shift == 1 {
+                                                if scale_shift == 0 {
+                                                    let pix = idct_8x8(&deq);
+                                                    for y in 0..8 {
+                                                        let dst_off = (by * 8 + y) * pw + bx * 8;
+                                                        plane[dst_off..dst_off + 8].copy_from_slice(&pix[y * 8..y * 8 + 8]);
+                                                    }
+                                                } else if scale_shift == 1 {
                                                     let pix = idct_box_4x4(&deq);
                                                     for y in 0..4 {
                                                         let dst_off = (by * 4 + y) * pw + bx * 4;
@@ -1144,6 +1305,7 @@ fn decode_jpeg_inner(
                                     }
                                     mcu_idx += 1;
                                 }
+                            }
                             }
                             streamed_planes = Some(spl);
                             did_stream = true;
