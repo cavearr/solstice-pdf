@@ -2,16 +2,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::error::{PdfError, Result};
 use crate::render::path::Path;
 
-/// Pure-Rust Type 1 (`FontFile`) parser: cleartext + eexec decryption + Type 1 CharString interpreter.
+/// Pure-Rust Type 1 (`FontFile`) parser: cleartext + eexec decryption + lazy Type 1 CharString interpreter.
 
 #[derive(Clone)]
 pub struct Type1Font {
-    pub charstrings: HashMap<String, Vec<u8>>,
-    pub subrs: Vec<Vec<u8>>,
+    eexec: Arc<[u8]>,
+    len_iv: usize,
+    pub charstrings: HashMap<String, (usize, usize)>,
+    pub subrs: Vec<(usize, usize)>,
     pub encoding: [Option<String>; 256],
     pub font_matrix: [f64; 6],
 }
@@ -91,12 +94,15 @@ impl Type1Font {
         let eexec_bytes = maybe_decode_hex_eexec(eexec_raw);
         let decrypted = t1_decrypt(&eexec_bytes, 55665, 4);
 
-        // Parse /lenIV (default 4), /Subrs, and /CharStrings from decrypted eexec section
+        // Parse /lenIV (default 4), /Subrs, and /CharStrings byte ranges lazily from decrypted eexec section
         let len_iv = find_len_iv(&decrypted).unwrap_or(4);
-        let subrs = parse_t1_subrs(&decrypted, len_iv);
-        let charstrings = parse_t1_charstrings(&decrypted, len_iv);
+        let subrs = parse_t1_subrs(&decrypted);
+        let charstrings = parse_t1_charstrings(&decrypted);
+        let eexec: Arc<[u8]> = Arc::from(decrypted);
 
         Ok(Self {
+            eexec,
+            len_iv,
             charstrings,
             subrs,
             encoding,
@@ -131,9 +137,10 @@ impl Type1Font {
     }
 
     fn glyph_outline_unscaled(&self, name: &str, seac_depth: usize) -> (Path, f64) {
-        let Some(cs) = self.charstrings.get(name) else {
+        let Some(&(s, e)) = self.charstrings.get(name) else {
             return (Path::new(), 500.0);
         };
+        let cs = t1_decrypt(&self.eexec[s..e], 4330, self.len_iv);
         let mut runner = Type1Runner {
             font: self,
             stack: Vec::with_capacity(32),
@@ -147,7 +154,7 @@ impl Type1Font {
             seac_depth,
             steps: 0,
         };
-        runner.exec(cs, 0);
+        runner.exec(&cs, 0);
         (runner.path, runner.width)
     }
 }
@@ -252,8 +259,8 @@ fn find_len_iv(data: &[u8]) -> Option<usize> {
     std::str::from_utf8(&data[start..i]).ok()?.parse().ok()
 }
 
-fn parse_t1_subrs(data: &[u8], len_iv: usize) -> Vec<Vec<u8>> {
-    let mut subrs = Vec::new();
+fn parse_t1_subrs(data: &[u8]) -> Vec<(usize, usize)> {
+    let mut subrs: Vec<(usize, usize)> = Vec::new();
     let Some(mut pos) = find_bytes(data, b"/Subrs") else {
         return subrs;
     };
@@ -300,12 +307,12 @@ fn parse_t1_subrs(data: &[u8], len_iv: usize) -> Vec<Vec<u8>> {
             if idx < 4096 {
                 if let Some(slice_end) = pos.checked_add(blen).filter(|&e| e <= end_limit) {
                     if idx >= subrs.len() {
-                        subrs.resize(idx + 1, Vec::new());
+                        subrs.resize(idx + 1, (0, 0));
                     }
-                    let dec = t1_decrypt(&data[pos..slice_end], 4330, len_iv);
+                    let (old_s, old_e) = subrs[idx];
                     // Preserve first/hi-res subr definition if a font defines a second low-res `/Subrs` block
-                    if subrs[idx].is_empty() || dec.len() > subrs[idx].len() {
-                        subrs[idx] = dec;
+                    if old_e == old_s || (slice_end - pos) > (old_e - old_s) {
+                        subrs[idx] = (pos, slice_end);
                     }
                     pos = slice_end;
                 }
@@ -317,7 +324,7 @@ fn parse_t1_subrs(data: &[u8], len_iv: usize) -> Vec<Vec<u8>> {
     subrs
 }
 
-fn parse_t1_charstrings(data: &[u8], len_iv: usize) -> HashMap<String, Vec<u8>> {
+fn parse_t1_charstrings(data: &[u8]) -> HashMap<String, (usize, usize)> {
     let mut map = HashMap::new();
     let Some(mut pos) = find_bytes(data, b"/CharStrings") else {
         return map;
@@ -367,8 +374,7 @@ fn parse_t1_charstrings(data: &[u8], len_iv: usize) -> HashMap<String, Vec<u8>> 
             pos += 1;
         }
         if let Some(slice_end) = pos.checked_add(blen).filter(|&e| e <= data.len()) {
-            let dec = t1_decrypt(&data[pos..slice_end], 4330, len_iv);
-            map.insert(name, dec);
+            map.insert(name, (pos, slice_end));
             pos = slice_end;
         } else {
             break;
@@ -469,8 +475,11 @@ impl<'a> Type1Runner<'a> {
                         if v >= 0.0 && v.is_finite() {
                             let idx = v as usize;
                             if idx < self.font.subrs.len() {
-                                let sub = &self.font.subrs[idx];
-                                self.exec(sub, depth + 1);
+                                let (s, e) = self.font.subrs[idx];
+                                if e > s {
+                                    let sub = t1_decrypt(&self.font.eexec[s..e], 4330, self.font.len_iv);
+                                    self.exec(&sub, depth + 1);
+                                }
                             }
                         }
                     }

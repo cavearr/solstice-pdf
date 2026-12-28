@@ -90,6 +90,17 @@ pub struct CachedGlyphMask {
     pub cov: Vec<u8>,
 }
 
+/// Cached decoded `/Image` XObject raster buffer (keyed by `(obj_num, scale_shift)`).
+/// Avoids redundant JPEG/JPX/Flate/CCITT decompression on zoom (`@1000 -> @4000`) and shared page images!
+#[derive(Clone)]
+pub struct CachedDecodedImage {
+    pub data: Arc<[u8]>,
+    pub width: usize,
+    pub height: usize,
+    pub bpc: Option<usize>,
+    pub cs_name: Option<&'static [u8]>,
+}
+
 /// Persistent cross-page cache (lives across all rendered pages of a Document in a session).
 /// Caches decoded fonts, subpixel glyph masks, ColorSpaces, and resolution-aware Form XObjects
 /// under an explicit total heap byte budget (prevents unbounded multi-GB growth in server/scroll workloads).
@@ -120,6 +131,8 @@ pub struct RenderCache {
     pub type3_glyph_masks: HashMap<(u32, i32, i32, i32, i32, u8, u8), Arc<CachedGlyphMask>>,
     /// Cached rendered `TilingPattern` cells keyed by `(pat_obj_num, tw, th, paint_type, tint_q)`.
     pub pattern_tiles: HashMap<(u32, usize, usize, i64, [u16; 3]), Arc<Vec<[f32; 4]>>>,
+    /// Cached decoded `/Image` XObjects keyed by `(obj_num, scale_shift)` (`scale_shift=0` = full res).
+    pub decoded_images: HashMap<(u32, u8), CachedDecodedImage>,
     /// Approximate heap bytes currently held in form/mask/glyph/tile caches (capped at 384 MB).
     pub total_bytes: usize,
     /// Reusable page pixel buffer (eliminates OS `mmap` page faults across pages in `scroll`!).
@@ -141,6 +154,7 @@ impl RenderCache {
             self.glyph_masks.clear();
             self.type3_streams.clear();
             self.pattern_tiles.clear();
+            self.decoded_images.clear();
             self.total_bytes = added;
         } else {
             self.total_bytes = self.total_bytes.saturating_add(added);

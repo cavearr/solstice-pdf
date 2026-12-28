@@ -752,6 +752,160 @@ fn paint_type2(
         ]
     }
 
+    // 10-core parallel direct RGB8/f32 fast-path for large Type 2 axial shadings (e.g. `@4000` banners!):
+    // Exploits linearity of `s(px, py) = s_row0 + dx_i * ds_dx` with pre-baked 1D color LUT!
+    if let Some(ref tbl) = lut {
+        let area = bw.saturating_mul(bh);
+        if area >= 16_384
+            && bh >= 16
+            && mode == BlendMode::Normal
+            && surface.isolated
+            && !surface.knockout
+            && surface.group_shape.is_none()
+            && surface.group_alpha.is_none()
+            && crate::pool::available_threads() >= 2
+        {
+            surface.ensure_bg();
+            let is_rgb8 = surface.rgb8.is_some();
+            let premul = surface.premul;
+            let surf_ptr: usize = if let Some(ref mut rgb8) = surface.rgb8 {
+                rgb8.as_mut_ptr() as usize
+            } else {
+                surface.pixels.as_mut_ptr() as usize
+            };
+            let ds_dx = (inv.0[0] * dx + inv.0[1] * dy) / d2;
+            let ds_dy = (inv.0[2] * dx + inv.0[3] * dy) / d2;
+            let (sx00, sy00) = inv.transform(bbox[0] as f64 + 0.5, bbox[1] as f64 + 0.5);
+            let s00 = ((sx00 - ax0) * dx + (sy00 - ay0) * dy) / d2;
+            let nt = crate::pool::available_threads().min(bh);
+            let rpb = (bh + nt - 1) / nt;
+            let nb = (bh + rpb - 1) / rpb;
+            let x0 = bbox[0];
+            let x1 = bbox[2];
+            let y0 = bbox[1];
+            let y1 = bbox[3];
+            let fast_no_masks = path_mask.is_none()
+                && clip.map_or(true, |c| c.is_rect())
+                && smask.is_none()
+                && sh_bbox.is_none();
+            crate::pool::parallel_for(nb, |tid| {
+                let r0 = y0 + tid * rpb;
+                let r1 = (r0 + rpb).min(y1);
+                for py in r0..r1 {
+                    let srow = py * w;
+                    let mut s = s00 + ((py - y0) as f64) * ds_dy;
+                    if fast_no_masks && is_rgb8 && opacity >= 0.9999 {
+                        let dst_row = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (surf_ptr as *mut u8).add((srow + x0) * 3),
+                                (x1 - x0) * 3,
+                            )
+                        };
+                        for (di, dst_px) in dst_row.chunks_exact_mut(3).enumerate() {
+                            let sc = s + (di as f64) * ds_dx;
+                            let rgb = if sc < 0.0 {
+                                if ext0 {
+                                    tbl[0]
+                                } else if let Some(bg) = bg_rgb {
+                                    bg
+                                } else {
+                                    continue;
+                                }
+                            } else if sc > 1.0 {
+                                if ext1 {
+                                    tbl[tbl.len() - 1]
+                                } else if let Some(bg) = bg_rgb {
+                                    bg
+                                } else {
+                                    continue;
+                                }
+                            } else {
+                                sample_lut(tbl, sc)
+                            };
+                            dst_px[0] = (rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            dst_px[1] = (rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            dst_px[2] = (rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        }
+                        continue;
+                    }
+                    for px in x0..x1 {
+                        let cur_s = s;
+                        s += ds_dx;
+                        let cov = pixel_cov(px, py, w, path_mask, clip);
+                        if cov <= 0.0 {
+                            continue;
+                        }
+                        if let Some(bb) = sh_bbox {
+                            let (sx, sy) = inv.transform(px as f64 + 0.5, py as f64 + 0.5);
+                            if sx < bb[0] || sx > bb[2] || sy < bb[1] || sy > bb[3] {
+                                if let Some(bg) = bg_rgb {
+                                    let mut a_s = (cov * opacity).clamp(0.0, 1.0);
+                                    if let Some(sm) = smask {
+                                        a_s *= sm.sample_idx(srow + px);
+                                    }
+                                    if a_s > 0.0 {
+                                        if is_rgb8 {
+                                            let sl = unsafe {
+                                                std::slice::from_raw_parts_mut(
+                                                    (surf_ptr as *mut u8).add((srow + px) * 3),
+                                                    3,
+                                                )
+                                            };
+                                            crate::render::blend::blend_rgb8_pixel(sl, bg[0], bg[1], bg[2], a_s);
+                                        } else {
+                                            let dp = unsafe { &mut *(surf_ptr as *mut [f32; 4]).add(srow + px) };
+                                            crate::render::blend::blend_f32_pixel(dp, bg, a_s, premul);
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        let rgb = if cur_s < 0.0 {
+                            if ext0 {
+                                tbl[0]
+                            } else if let Some(bg) = bg_rgb {
+                                bg
+                            } else {
+                                continue;
+                            }
+                        } else if cur_s > 1.0 {
+                            if ext1 {
+                                tbl[tbl.len() - 1]
+                            } else if let Some(bg) = bg_rgb {
+                                bg
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            sample_lut(tbl, cur_s)
+                        };
+                        let mut a_s = (cov * opacity).clamp(0.0, 1.0);
+                        if let Some(sm) = smask {
+                            a_s *= sm.sample_idx(srow + px);
+                        }
+                        if a_s <= 0.0 {
+                            continue;
+                        }
+                        if is_rgb8 {
+                            let sl = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (surf_ptr as *mut u8).add((srow + px) * 3),
+                                    3,
+                                )
+                            };
+                            crate::render::blend::blend_rgb8_pixel(sl, rgb[0], rgb[1], rgb[2], a_s);
+                        } else {
+                            let dp = unsafe { &mut *(surf_ptr as *mut [f32; 4]).add(srow + px) };
+                            crate::render::blend::blend_f32_pixel(dp, rgb, a_s, premul);
+                        }
+                    }
+                }
+            });
+            return Ok(());
+        }
+    }
+
     let mut fout = [0.0f64; 32];
     for py in bbox[1]..bbox[3] {
         let srow = py * w;

@@ -4,6 +4,7 @@
 pub mod cff;
 pub mod cmap;
 pub mod truetype;
+pub mod tt_hint;
 pub mod type1;
 
 use std::collections::HashMap;

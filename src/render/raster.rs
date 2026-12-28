@@ -37,7 +37,19 @@ pub fn rasterize_subpaths(
     clip_bbox: [usize; 4],
     rule: FillRule,
 ) -> Option<CoverageMask> {
-    rasterize_subpaths_mode(subpaths, width, height, clip_bbox, rule, true)
+    rasterize_subpaths_mode(subpaths, width, height, clip_bbox, rule, 100_000)
+}
+
+/// Rasterize dense self-overlapping stroke polygons using exact 4-subscanline 1D interval-union
+/// so overlapping quads + join fans never double/triple-count analytical coverage inside a pixel!
+pub fn rasterize_subpaths_exact(
+    subpaths: &[Subpath],
+    width: usize,
+    height: usize,
+    clip_bbox: [usize; 4],
+    rule: FillRule,
+) -> Option<CoverageMask> {
+    rasterize_subpaths_mode(subpaths, width, height, clip_bbox, rule, 512)
 }
 
 pub fn rasterize_subpaths_analytical(
@@ -47,7 +59,7 @@ pub fn rasterize_subpaths_analytical(
     clip_bbox: [usize; 4],
     rule: FillRule,
 ) -> Option<CoverageMask> {
-    rasterize_subpaths_mode(subpaths, width, height, clip_bbox, rule, false)
+    rasterize_subpaths_mode(subpaths, width, height, clip_bbox, rule, usize::MAX)
 }
 
 fn rasterize_subpaths_mode(
@@ -56,7 +68,7 @@ fn rasterize_subpaths_mode(
     height: usize,
     clip_bbox: [usize; 4],
     rule: FillRule,
-    allow_exact_union: bool,
+    exact_union_min_edges: usize,
 ) -> Option<CoverageMask> {
     if width == 0 || height == 0 || clip_bbox[0] >= clip_bbox[2] || clip_bbox[1] >= clip_bbox[3] {
         return None;
@@ -113,9 +125,8 @@ fn rasterize_subpaths_mode(
     let bw = bx1 - bx0;
     let bh = by1 - by0;
 
-    // For gigantic dense subpixel FILL paths (>= 100,000 edges, like `ovillo`'s 1M+ needle edges),
-    // use our parallel 4-subscanline f64 exact 1D interval-union rasterizer across all CPU cores!
-    if allow_exact_union && total_edges >= 100_000 {
+    // For dense subpixel FILL/STROKE paths, use our parallel 4-subscanline f64 exact 1D interval-union rasterizer!
+    if total_edges >= exact_union_min_edges {
         return Some(rasterize_exact_union_parallel(
             subpaths, bx0, by0, bx1, by1, rule,
         ));
@@ -251,9 +262,13 @@ fn rasterize_exact_union_pass(
     rule: FillRule,
     want_var: bool,
 ) -> (Vec<f32>, Vec<f32>) {
-    const SUB: usize = 4;
-    const INV_SUB: f32 = 1.0 / SUB as f32;
-    const INV_SUB_F64: f64 = 1.0 / SUB as f64;
+    let sub: usize = if bw.saturating_mul(bh) <= 65_536 && edges.len() <= 32_768 {
+        16
+    } else {
+        4
+    };
+    let inv_sub: f32 = 1.0 / sub as f32;
+    let inv_sub_f64: f64 = 1.0 / sub as f64;
     const FIXED_MAX: u16 = 32_767;
     const FIXED_SCALE: f64 = 32_767.0;
     const INV_FIXED_F32: f32 = 1.0 / 32_767.0;
@@ -344,11 +359,11 @@ fn rasterize_exact_union_pass(
             full_dx.clear();
             full_dir.clear();
             part_edges.clear();
-            let ys0 = py_f + 0.5 * INV_SUB_F64;
+            let ys0 = py_f + 0.5 * inv_sub_f64;
             for &e in &active {
                 if e.y0 <= py_f && e.y1 >= py1_f {
                     full_x.push(e.x0 + (ys0 - e.y0) * e.dx_dy);
-                    full_dx.push(e.dx_dy * INV_SUB_F64);
+                    full_dx.push(e.dx_dy * inv_sub_f64);
                     full_dir.push((e.dir > 0) as u16);
                 } else {
                     part_edges.push(e);
@@ -361,8 +376,8 @@ fn rasterize_exact_union_pass(
             }
 
             let n_full = full_x.len();
-            for s in 0..SUB {
-                let ys = py_f + (s as f64 + 0.5) * INV_SUB_F64;
+            for s in 0..sub {
+                let ys = py_f + (s as f64 + 0.5) * inv_sub_f64;
                 let mut left_wind: i32 = 0;
                 raw_cross.clear();
 
@@ -509,16 +524,16 @@ fn rasterize_exact_union_pass(
                 let vbase = var_ptr as *mut f32;
                 let vrow_off = (band_r0 + r) * bw;
                 for col in 0..bw {
-                    let m = row_sum[col] * INV_SUB;
+                    let m = row_sum[col] * inv_sub;
                     out_row[col] = m;
-                    let v = (row_sum2[col] * INV_SUB - m * m).max(0.0);
+                    let v = (row_sum2[col] * inv_sub - m * m).max(0.0);
                     unsafe {
                         *vbase.add(vrow_off + col) = v;
                     }
                 }
             } else {
                 for col in 0..bw {
-                    out_row[col] = row_sum[col] * INV_SUB;
+                    out_row[col] = row_sum[col] * inv_sub;
                 }
             }
         }
@@ -632,7 +647,7 @@ fn rasterize_exact_union_parallel(
         }
     }
 
-    let use_dual_axis = h_edges.len() >= 100_000 && bw.saturating_mul(bh) >= 10_000;
+    let use_dual_axis = bw.saturating_mul(bh) >= 256;
     let (mean_h, var_h) = rasterize_exact_union_pass(&h_edges, bx0, by0, bw, bh, rule, use_dual_axis);
 
     let cov = if use_dual_axis {

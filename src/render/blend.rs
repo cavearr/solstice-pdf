@@ -919,25 +919,22 @@ impl Surface {
         let q_g = group_opacity.clamp(0.0, 1.0);
 
         // Zero-promotion Direct RGB8 fast-path (parallelized across cores!):
-        // When parent is opaque Direct RGB8 (`isolated && !knockout`) and blend is Normal or Multiply,
-        // compose BOTH isolated AND non-isolated child groups directly onto `self.rgb8` without
-        // ever promoting the 16M-pixel parent canvas to 192 MB `f32`!
-        if self.rgb8.is_some()
-            && self.isolated
-            && !self.knockout
-            && (mode == BlendMode::Normal || mode == BlendMode::Multiply)
-        {
+        // When parent is opaque Direct RGB8 (`isolated && !knockout`), compose BOTH isolated AND
+        // non-isolated child groups with ANY BlendMode directly onto `self.rgb8` without ever
+        // promoting the 16M-pixel `@4000` parent canvas to 192 MB `f32`!
+        if self.rgb8.is_some() && self.isolated && !self.knockout {
             self.ensure_bg();
             if let Some(ref mut dst_rgb8) = self.rgb8 {
                 let child_px = child.pixels.as_slice();
                 let child_iso = child.isolated;
                 let cga_opt = child.group_alpha.as_deref();
+                let is_normal = mode == BlendMode::Normal;
                 let is_mul = mode == BlendMode::Multiply;
                 let area = cw.saturating_mul(ch);
                 let do_band = |dy0: usize, dy1: usize, dst_ptr: usize| {
                     const INV255: f32 = 1.0 / 255.0;
                     if child_iso {
-                        if !is_mul && smask.is_none() {
+                        if is_normal && smask.is_none() {
                             for dy in dy0..dy1 {
                                 let crow = dy * cw;
                                 let prow = (oy + dy) * pw + ox;
@@ -987,9 +984,9 @@ impl Surface {
                                     let p = unsafe {
                                         std::slice::from_raw_parts_mut((dst_ptr as *mut u8).add(off), 3)
                                     };
-                                    if !is_mul {
+                                    if is_normal {
                                         blend_rgb8_pixel(p, cp[0], cp[1], cp[2], a_s);
-                                    } else {
+                                    } else if is_mul {
                                         let dr = p[0] as f32 * INV255;
                                         let dg = p[1] as f32 * INV255;
                                         let db = p[2] as f32 * INV255;
@@ -997,6 +994,15 @@ impl Surface {
                                         p[0] = ((dr * (inv + a_s * cp[0])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                                         p[1] = ((dg * (inv + a_s * cp[1])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                                         p[2] = ((db * (inv + a_s * cp[2])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                    } else {
+                                        let dr = p[0] as f32 * INV255;
+                                        let dg = p[1] as f32 * INV255;
+                                        let db = p[2] as f32 * INV255;
+                                        let b = blend_rgb(mode, [dr, dg, db], [cp[0], cp[1], cp[2]]);
+                                        let inv = 1.0 - a_s;
+                                        p[0] = ((dr * inv + b[0] * a_s).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                        p[1] = ((dg * inv + b[1] * a_s).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                        p[2] = ((db * inv + b[2] * a_s).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                                     }
                                 }
                             }
@@ -1033,14 +1039,19 @@ impl Surface {
                                 let cgg = (cn[1] + (cn[1] - dg) * factor).clamp(0.0, 1.0);
                                 let cgb = (cn[2] + (cn[2] - db) * factor).clamp(0.0, 1.0);
                                 let inv = 1.0 - a_s;
-                                if !is_mul {
+                                if is_normal {
                                     p[0] = ((cgr * a_s + dr * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                                     p[1] = ((cgg * a_s + dg * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                                     p[2] = ((cgb * a_s + db * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                                } else {
+                                } else if is_mul {
                                     p[0] = ((dr * (inv + a_s * cgr)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                                     p[1] = ((dg * (inv + a_s * cgg)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                                     p[2] = ((db * (inv + a_s * cgb)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                } else {
+                                    let b = blend_rgb(mode, [dr, dg, db], [cgr, cgg, cgb]);
+                                    p[0] = ((dr * inv + b[0] * a_s).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                    p[1] = ((dg * inv + b[1] * a_s).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                    p[2] = ((db * inv + b[2] * a_s).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                                 }
                             }
                         }

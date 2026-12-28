@@ -254,26 +254,42 @@ impl ClipMask {
         let mut ny0 = h;
         let mut nx1 = 0usize;
         let mut ny1 = 0usize;
+        // Precompute interior columns where `cx == 1.0` so each row fills via fast `memset`/`fill`!
+        let fx0 = (rx0.floor().max(bx0 as f64) as usize).min(bx1);
+        let fx1 = (rx1.ceil().min(bx1 as f64) as usize).max(fx0);
+        let full_x0 = (rx0.ceil().max(fx0 as f64) as usize).min(fx1);
+        let full_x1 = (rx1.floor().min(fx1 as f64) as usize).max(full_x0);
         for py in by0..by1 {
             let cy = (ry1.min((py + 1) as f64) - ry0.max(py as f64)).clamp(0.0, 1.0);
             if cy <= 1e-6 {
                 continue;
             }
+            let cy_f = cy as f32;
             let ly = py - by0;
             let row = ly * mw;
             let mut r_lo = w;
             let mut r_hi = 0usize;
-            for px in bx0..bx1 {
+            for px in fx0..full_x0 {
                 let cx = (rx1.min((px + 1) as f64) - rx0.max(px as f64)).clamp(0.0, 1.0);
                 let cov = (cx * cy) as f32;
                 if cov > 1e-6 {
                     self.alpha[row + (px - bx0)] = cov;
-                    if px < r_lo {
-                        r_lo = px;
-                    }
-                    if px + 1 > r_hi {
-                        r_hi = px + 1;
-                    }
+                    if px < r_lo { r_lo = px; }
+                    if px + 1 > r_hi { r_hi = px + 1; }
+                }
+            }
+            if full_x0 < full_x1 {
+                self.alpha[row + (full_x0 - bx0)..row + (full_x1 - bx0)].fill(cy_f);
+                if full_x0 < r_lo { r_lo = full_x0; }
+                if full_x1 > r_hi { r_hi = full_x1; }
+            }
+            for px in full_x1..fx1 {
+                let cx = (rx1.min((px + 1) as f64) - rx0.max(px as f64)).clamp(0.0, 1.0);
+                let cov = (cx * cy) as f32;
+                if cov > 1e-6 {
+                    self.alpha[row + (px - bx0)] = cov;
+                    if px < r_lo { r_lo = px; }
+                    if px + 1 > r_hi { r_hi = px + 1; }
                 }
             }
             self.row_x0[ly] = r_lo;
@@ -338,6 +354,131 @@ impl ClipMask {
             }
         }
         None
+    }
+
+    /// Crop and translate ANY `ClipMask` (rectangular OR materialized rounded-rect/arbitrary mask)
+    /// into the local `[0..gw, 0..gh)` coordinate system of a cropped transparency group at `(ox, oy)`.
+    /// Returns `None` when the cropped window is 100% covered (`alpha == 1.0` everywhere -> unclipped!).
+    pub fn translated_crop(&self, ox: usize, oy: usize, gw: usize, gh: usize) -> Option<Self> {
+        if gw == 0 || gh == 0 {
+            return Some(Self {
+                width: gw,
+                height: gh,
+                origin_x: 0,
+                origin_y: 0,
+                mask_w: 0,
+                mask_h: 0,
+                alpha: Vec::new(),
+                rect: None,
+                bbox: [0, 0, 0, 0],
+                row_x0: Vec::new(),
+                row_x1: Vec::new(),
+            });
+        }
+        if self.alpha.is_empty() {
+            if let Some([rx0, ry0, rx1, ry1]) = self.rect {
+                let nr = [
+                    rx0 - ox as f64,
+                    ry0 - oy as f64,
+                    rx1 - ox as f64,
+                    ry1 - oy as f64,
+                ];
+                if nr[0] <= 0.0 && nr[1] <= 0.0 && nr[2] >= gw as f64 && nr[3] >= gh as f64 {
+                    return None;
+                }
+                return Some(Self::from_rect(gw, gh, nr));
+            }
+            return Some(Self::from_rect(gw, gh, [0.0, 0.0, 0.0, 0.0]));
+        }
+        // Fast check: if the entire [ox..ox+gw, oy..oy+gh) window is strictly inside `self`'s solid
+        // interior (`alpha >= 0.9999`), return `None` (zero-alloc unclipped fast-path!).
+        let ix0 = ox.max(self.origin_x);
+        let iy0 = oy.max(self.origin_y);
+        let ix1 = (ox + gw).min(self.origin_x + self.mask_w);
+        let iy1 = (oy + gh).min(self.origin_y + self.mask_h);
+        if ix0 >= ix1 || iy0 >= iy1 {
+            return Some(Self::from_rect(gw, gh, [0.0, 0.0, 0.0, 0.0]));
+        }
+        let fully_in_bounds = ix0 == ox && iy0 == oy && ix1 == ox + gw && iy1 == oy + gh;
+        if fully_in_bounds {
+            let mut all_one = true;
+            'check: for py in iy0..iy1 {
+                let ly = py - self.origin_y;
+                if self.row_x0[ly] > ix0 || self.row_x1[ly] < ix1 {
+                    all_one = false;
+                    break;
+                }
+                let row = &self.alpha[ly * self.mask_w + (ix0 - self.origin_x)
+                    ..ly * self.mask_w + (ix1 - self.origin_x)];
+                for &v in row {
+                    if v < 0.9999 {
+                        all_one = false;
+                        break 'check;
+                    }
+                }
+            }
+            if all_one {
+                return None;
+            }
+        }
+        let cw = ix1 - ix0;
+        let ch = iy1 - iy0;
+        let new_ox = ix0 - ox;
+        let new_oy = iy0 - oy;
+        let mut alpha = vec![0.0f32; cw * ch];
+        let mut row_x0 = vec![gw; ch];
+        let mut row_x1 = vec![0usize; ch];
+        let mut nx0 = gw;
+        let mut ny0 = gh;
+        let mut nx1 = 0usize;
+        let mut ny1 = 0usize;
+        for dy in 0..ch {
+            let py = iy0 + dy;
+            let src_ly = py - self.origin_y;
+            let src_row = src_ly * self.mask_w + (ix0 - self.origin_x);
+            let dst_row = dy * cw;
+            alpha[dst_row..dst_row + cw].copy_from_slice(&self.alpha[src_row..src_row + cw]);
+            let mut r_lo = gw;
+            let mut r_hi = 0usize;
+            for dx in 0..cw {
+                if alpha[dst_row + dx] > 1e-6 {
+                    let gx = new_ox + dx;
+                    if gx < r_lo {
+                        r_lo = gx;
+                    }
+                    if gx + 1 > r_hi {
+                        r_hi = gx + 1;
+                    }
+                }
+            }
+            row_x0[dy] = r_lo;
+            row_x1[dy] = r_hi;
+            if r_lo < r_hi {
+                let gy = new_oy + dy;
+                nx0 = nx0.min(r_lo);
+                nx1 = nx1.max(r_hi);
+                ny0 = ny0.min(gy);
+                ny1 = ny1.max(gy + 1);
+            }
+        }
+        let bbox = if nx0 < nx1 && ny0 < ny1 {
+            [nx0, ny0, nx1, ny1]
+        } else {
+            [0, 0, 0, 0]
+        };
+        Some(Self {
+            width: gw,
+            height: gh,
+            origin_x: new_ox,
+            origin_y: new_oy,
+            mask_w: cw,
+            mask_h: ch,
+            alpha,
+            rect: None,
+            bbox,
+            row_x0,
+            row_x1,
+        })
     }
 }
 

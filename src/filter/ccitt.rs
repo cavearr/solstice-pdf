@@ -219,61 +219,84 @@ const COMMON_MAKEUP: &[(u16, u8, u16)] = &[
 const TRIE_NONE: i16 = i16::MIN;
 const TRIE_EOL: i16 = i16::MIN + 1;
 
-struct Trie {
-    nodes: Vec<(i16, i16, i16)>, // (child0, child1, value or TRIE_NONE; TRIE_EOL = EOL)
+use std::sync::OnceLock;
+
+/// Flat 13-bit MSB-first Huffman lookup table: `(value, bit_len)` where `bit_len == 0` means invalid.
+struct FastLut {
+    bits: u32,
+    entries: Vec<(i16, u8)>,
 }
 
-impl Trie {
-    fn new() -> Self {
-        Self {
-            nodes: vec![(-1, -1, TRIE_NONE)],
-        }
-    }
-
-    fn insert(&mut self, code: u16, bits: u8, val: i16) {
-        let mut cur = 0usize;
-        for b in (0..bits).rev() {
-            let bit = ((code >> b) & 1) as usize;
-            let next = if bit == 0 {
-                self.nodes[cur].0
-            } else {
-                self.nodes[cur].1
-            };
-            if next < 0 {
-                let idx = self.nodes.len() as i16;
-                self.nodes.push((-1, -1, TRIE_NONE));
-                if bit == 0 {
-                    self.nodes[cur].0 = idx;
-                } else {
-                    self.nodes[cur].1 = idx;
-                }
-                cur = idx as usize;
-            } else {
-                cur = next as usize;
+impl FastLut {
+    fn from_codes(bits: u32, slices: &[&[(u16, u8, u16)]], extras: &[(u16, u8, i16)]) -> Self {
+        let size = 1usize << bits;
+        let mut entries = vec![(TRIE_NONE, 0u8); size];
+        let mut insert = |code: u16, len: u8, val: i16| {
+            let l = len as u32;
+            if l == 0 || l > bits {
+                return;
+            }
+            let shift = bits - l;
+            let base = (code as usize) << shift;
+            let count = 1usize << shift;
+            for slot in &mut entries[base..base + count] {
+                *slot = (val, len);
+            }
+        };
+        for slice in slices {
+            for &(c, l, v) in *slice {
+                insert(c, l, v as i16);
             }
         }
-        self.nodes[cur].2 = val;
+        for &(c, l, v) in extras {
+            insert(c, l, v);
+        }
+        Self { bits, entries }
     }
 
+    #[inline(always)]
     fn decode(&self, br: &mut MsbBitReader<'_>) -> Option<i16> {
-        let mut cur = 0usize;
-        loop {
-            let bit = br.read_bit()?;
-            let next = if bit == 0 {
-                self.nodes[cur].0
-            } else {
-                self.nodes[cur].1
-            };
-            if next < 0 {
-                return None;
-            }
-            cur = next as usize;
-            let v = self.nodes[cur].2;
-            if v != TRIE_NONE {
-                return Some(v);
-            }
+        let rem = br.remaining();
+        if rem == 0 {
+            return None;
         }
+        let idx = br.peek_top(self.bits);
+        let (val, len) = unsafe { *self.entries.get_unchecked(idx) };
+        if len == 0 || (len as usize) > rem {
+            return None;
+        }
+        br.consume(len as usize);
+        Some(val)
     }
+}
+
+struct CcittLuts {
+    white: FastLut,
+    black: FastLut,
+    mode: FastLut,
+}
+
+fn ccitt_luts() -> &'static CcittLuts {
+    static LUTS: OnceLock<CcittLuts> = OnceLock::new();
+    LUTS.get_or_init(|| {
+        let eol = [(0b000000000001u16, 12u8, TRIE_EOL)];
+        let white = FastLut::from_codes(12, &[WHITE_TERM, WHITE_MAKEUP, COMMON_MAKEUP], &eol);
+        let black = FastLut::from_codes(13, &[BLACK_TERM, BLACK_MAKEUP, COMMON_MAKEUP], &eol);
+        let mode_codes: &[(u16, u8, i16)] = &[
+            (0b1, 1, 0),
+            (0b011, 3, 1),
+            (0b010, 3, -1),
+            (0b001, 3, 100),
+            (0b0001, 4, 101),
+            (0b000011, 6, 2),
+            (0b000010, 6, -2),
+            (0b0000011, 7, 3),
+            (0b0000010, 7, -3),
+            (0b000000000001, 12, TRIE_EOL),
+        ];
+        let mode = FastLut::from_codes(12, &[], mode_codes);
+        CcittLuts { white, black, mode }
+    })
 }
 
 struct MsbBitReader<'a> {
@@ -283,6 +306,7 @@ struct MsbBitReader<'a> {
 }
 
 impl<'a> MsbBitReader<'a> {
+    #[inline]
     fn new(data: &'a [u8]) -> Self {
         Self {
             data,
@@ -291,12 +315,38 @@ impl<'a> MsbBitReader<'a> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn remaining(&self) -> usize {
         self.total_bits.saturating_sub(self.bit_pos)
     }
 
-    #[inline]
+    #[inline(always)]
+    fn consume(&mut self, n: usize) {
+        self.bit_pos += n;
+    }
+
+    /// Peek up to 24 MSB-first bits, zero-padded past EOF (fast branch-free u32 load).
+    #[inline(always)]
+    fn peek_top(&self, bits: u32) -> usize {
+        let byte_idx = self.bit_pos >> 3;
+        let bit_off = (self.bit_pos & 7) as u32;
+        let raw = if byte_idx + 4 <= self.data.len() {
+            u32::from_be_bytes([
+                self.data[byte_idx],
+                self.data[byte_idx + 1],
+                self.data[byte_idx + 2],
+                self.data[byte_idx + 3],
+            ])
+        } else {
+            let mut b = [0u8; 4];
+            let avail = self.data.len().saturating_sub(byte_idx).min(4);
+            b[..avail].copy_from_slice(&self.data[byte_idx..byte_idx + avail]);
+            u32::from_be_bytes(b)
+        };
+        ((raw << bit_off) >> (32 - bits)) as usize
+    }
+
+    #[inline(always)]
     fn read_bit(&mut self) -> Option<u8> {
         if self.bit_pos >= self.total_bits {
             return None;
@@ -307,19 +357,15 @@ impl<'a> MsbBitReader<'a> {
         Some(bit)
     }
 
+    #[inline(always)]
     fn peek_bits(&self, n: usize) -> Option<u32> {
         if self.bit_pos + n > self.total_bits {
             return None;
         }
-        let mut v = 0u32;
-        for i in 0..n {
-            let p = self.bit_pos + i;
-            let b = (self.data[p >> 3] >> (7 - (p & 7))) & 1;
-            v = (v << 1) | (b as u32);
-        }
-        Some(v)
+        Some(self.peek_top(n as u32) as u32)
     }
 
+    #[inline]
     fn align_byte(&mut self) {
         let rem = self.bit_pos & 7;
         if rem != 0 {
@@ -328,41 +374,11 @@ impl<'a> MsbBitReader<'a> {
     }
 }
 
-fn build_run_trie(term: &[(u16, u8, u16)], makeup: &[(u16, u8, u16)]) -> Trie {
-    let mut t = Trie::new();
-    for &(c, l, v) in term {
-        t.insert(c, l, v as i16);
-    }
-    for &(c, l, v) in makeup {
-        t.insert(c, l, v as i16);
-    }
-    for &(c, l, v) in COMMON_MAKEUP {
-        t.insert(c, l, v as i16);
-    }
-    // EOL code: 000000000001 (12 bits)
-    t.insert(0b000000000001, 12, TRIE_EOL);
-    t
-}
-
-fn build_mode_trie() -> Trie {
-    let mut t = Trie::new();
-    t.insert(0b1, 1, 0);
-    t.insert(0b011, 3, 1);
-    t.insert(0b010, 3, -1);
-    t.insert(0b001, 3, 100);
-    t.insert(0b0001, 4, 101);
-    t.insert(0b000011, 6, 2);
-    t.insert(0b000010, 6, -2);
-    t.insert(0b0000011, 7, 3);
-    t.insert(0b0000010, 7, -3);
-    t.insert(0b000000000001, 12, TRIE_EOL);
-    t
-}
-
-fn decode_run(br: &mut MsbBitReader<'_>, trie: &Trie, _max_run: usize) -> Option<i32> {
+#[inline(always)]
+fn decode_run(br: &mut MsbBitReader<'_>, lut: &FastLut) -> Option<i32> {
     let mut total = 0i32;
     for _ in 0..256 {
-        let v = trie.decode(br)?;
+        let v = lut.decode(br)?;
         if v == TRIE_EOL {
             return Some(-2); // EOL
         }
@@ -397,31 +413,110 @@ fn try_consume_eol(br: &mut MsbBitReader<'_>) -> bool {
     false
 }
 
-/// Find changing elements `b1` (first changing element on reference line strictly to the right of `a0`
-/// with color opposite to `color`) and `b2` (next changing element after `b1`).
-fn find_b1_b2(ref_line: &[u8], a0: i32, color: u8, cols: usize) -> (usize, usize) {
-    let start = if a0 < 0 { 0 } else { (a0 + 1) as usize };
-    let mut i = start;
-    // If starting in the middle of a run of opposite color (only possible if a0 >= 0),
-    // skip until color matches `color` first (unless a0 == -1 where imaginary pixel left of 0 is white).
-    if a0 >= 0 && i < cols && ref_line[i] != color {
-        // Check if ref_line[a0] was already opposite color: b1 must be a *changing* element!
-        if ref_line[a0 as usize] != color {
-            while i < cols && ref_line[i] != color {
-                i += 1;
+/// Record a black run `[start, end)` into the sparse changing-element list `changes`,
+/// merging contiguous black runs produced by Pass mode so even indices are white->black
+/// transitions and odd indices are black->white transitions.
+#[inline(always)]
+fn push_black_run(changes: &mut Vec<usize>, start: usize, end: usize) {
+    if end <= start {
+        return;
+    }
+    if let Some(last) = changes.last_mut() {
+        if *last == start {
+            *last = end;
+            return;
+        }
+    }
+    changes.push(start);
+    changes.push(end);
+}
+
+/// O(1)-amortized lookup of changing elements `(b1, b2)` on the sparse reference line
+/// (which is terminated by 3 sentinels `[cols, cols, cols]`).
+#[inline(always)]
+fn find_b1_b2_sparse(ref_changes: &[usize], ri: &mut usize, a0: i32, color: u8) -> (usize, usize) {
+    if a0 < 0 {
+        // Imaginary pixel at -1 is white: first changing element >= 0 of color 1 (even index 0).
+        *ri = 0;
+        return (ref_changes[0], ref_changes[1]);
+    }
+    let mut k = *ri;
+    let a0u = a0 as usize;
+    while k > 0 && ref_changes[k - 1] > a0u {
+        k -= 1;
+    }
+    while ref_changes[k] <= a0u {
+        k += 1;
+    }
+    // Even index = transition to black (1); odd index = transition to white (0).
+    // Need opposite of `color`: if color == 0 need even (`0`), if color == 1 need odd (`1`).
+    if (k & 1) != (color as usize) {
+        k += 1;
+    }
+    *ri = k;
+    (ref_changes[k], ref_changes[k + 1])
+}
+
+/// Write packed row directly from sparse black runs `[s, e)` into `out` (SIMD-friendly byte fills!).
+#[inline]
+fn pack_sparse_row(changes: &[usize], cols: usize, black_is_1: bool, out: &mut Vec<u8>) {
+    let row_bytes = (cols + 7) >> 3;
+    let base = out.len();
+    // Default PDF CCITT: white = 1 (0xFF), black = 0 (0x00); BlackIs1 = true: white = 0, black = 1.
+    let bg_byte: u8 = if black_is_1 { 0x00 } else { 0xFF };
+    out.resize(base + row_bytes, bg_byte);
+    let row = &mut out[base..base + row_bytes];
+    if !black_is_1 {
+        // Clear bits in `[s, e)`
+        for pair in changes.chunks_exact(2) {
+            let s = pair[0];
+            let e = pair[1].min(cols);
+            if s >= e {
+                continue;
+            }
+            let sb = s >> 3;
+            let eb = (e - 1) >> 3;
+            let smask = 0xFFu8 >> (s & 7);
+            let emask = 0xFFu8 << (7 - ((e - 1) & 7));
+            if sb == eb {
+                row[sb] &= !(smask & emask);
+            } else {
+                row[sb] &= !smask;
+                if sb + 1 < eb {
+                    row[sb + 1..eb].fill(0x00);
+                }
+                row[eb] &= !emask;
+            }
+        }
+        // Clear trailing pad bits beyond `cols`? PDF spec ignores padding bits, leave 0xFF or mask cleanly
+        let rem = cols & 7;
+        if rem != 0 {
+            let tail_mask = 0xFFu8 << (8 - rem);
+            row[row_bytes - 1] &= tail_mask;
+        }
+    } else {
+        // Set bits in `[s, e)`
+        for pair in changes.chunks_exact(2) {
+            let s = pair[0];
+            let e = pair[1].min(cols);
+            if s >= e {
+                continue;
+            }
+            let sb = s >> 3;
+            let eb = (e - 1) >> 3;
+            let smask = 0xFFu8 >> (s & 7);
+            let emask = 0xFFu8 << (7 - ((e - 1) & 7));
+            if sb == eb {
+                row[sb] |= smask & emask;
+            } else {
+                row[sb] |= smask;
+                if sb + 1 < eb {
+                    row[sb + 1..eb].fill(0xFF);
+                }
+                row[eb] |= emask;
             }
         }
     }
-    while i < cols && ref_line[i] == color {
-        i += 1;
-    }
-    let b1 = i;
-    let mut j = b1;
-    while j < cols && ref_line[j] != color {
-        j += 1;
-    }
-    let b2 = j;
-    (b1, b2)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -442,27 +537,16 @@ pub fn decode_ccitt(input: &[u8], params: CcittParams, max_out: usize) -> Result
     }
     let row_bytes = (cols + 7) / 8;
     let max_rows_by_mem = (max_out / row_bytes.max(1)).min(262_144);
-    // ISO 32000-1 Table 11 (`A2-MEDIO-11`): when `EndOfBlock == true`, EOFB/RTC terminates the stream
-    // even if `/Rows` is smaller or 0; when `EndOfBlock == false`, decode exactly `/Rows` lines!
     let target_rows = if params.rows > 0 && !params.end_of_block {
         params.rows.min(max_rows_by_mem)
-    } else if params.rows > 0 {
-        // Still allow decoding up to max_rows_by_mem if EndOfBlock is true and stream has more rows,
-        // or stop at EOFB/RTC (bounded by max_rows_by_mem).
-        max_rows_by_mem
     } else {
         max_rows_by_mem
     };
 
-    // Guard against hostile `ccitt_gigante`: if declared image size exceeds max_out AND input is tiny,
-    // we decode only what is actually present in the stream (never padding millions of empty rows).
-    let white_trie = build_run_trie(WHITE_TERM, WHITE_MAKEUP);
-    let black_trie = build_run_trie(BLACK_TERM, BLACK_MAKEUP);
-    let mode_trie = build_mode_trie();
-
+    let luts = ccitt_luts();
     let mut br = MsbBitReader::new(input);
-    let mut ref_line = vec![0u8; cols]; // 0 = white, 1 = black
-    let mut cur_line = vec![0u8; cols];
+    let mut ref_changes: Vec<usize> = vec![cols, cols, cols];
+    let mut cur_changes: Vec<usize> = Vec::with_capacity(256);
 
     let init_cap = if params.rows > 0 && params.rows <= 8192 {
         params.rows.saturating_mul(row_bytes).min(max_out)
@@ -476,28 +560,26 @@ pub fn decode_ccitt(input: &[u8], params: CcittParams, max_out: usize) -> Result
         if br.remaining() == 0 {
             break;
         }
-        // `A2-ALTO-07`: in Group 3 with `/EncodedByteAlign true` and EOL markers, fill zeros precede
-        // the EOL so the EOL's final `1` bit lands on a byte boundary -> consume EOL BEFORE byte-aligning!
         if params.k < 0 {
             if params.encoded_byte_align {
                 br.align_byte();
             }
-            // Group 4 (T.6): check for EOFB (24 bits: two EOLs) when EndOfBlock is true
             if params.end_of_block
                 && (br.peek_bits(24) == Some(0x001001) || br.peek_bits(12) == Some(0x001))
             {
                 break;
             }
-            cur_line.fill(0);
-            if !decode_2d_line(&mut br, &ref_line, &mut cur_line, cols, &mode_trie, &white_trie, &black_trie) {
+            cur_changes.clear();
+            if !decode_2d_line_sparse(&mut br, &ref_changes, &mut cur_changes, cols, luts) {
                 break;
             }
-            pack_row(&cur_line, params.black_is_1, &mut out);
-            std::mem::swap(&mut ref_line, &mut cur_line);
+            pack_sparse_row(&cur_changes, cols, params.black_is_1, &mut out);
+            cur_changes.push(cols);
+            cur_changes.push(cols);
+            cur_changes.push(cols);
+            std::mem::swap(&mut ref_changes, &mut cur_changes);
             row_idx += 1;
         } else {
-            // Group 3 (T.4): if EncodedByteAlign without EOL, align first; with EOL, let try_consume_eol
-            // consume fill zeros + 12-bit EOL (whose terminating `1` is already byte-aligned!).
             let consumed_eol = if params.end_of_line {
                 let ok = try_consume_eol(&mut br);
                 if !ok && params.encoded_byte_align {
@@ -524,30 +606,30 @@ pub fn decode_ccitt(input: &[u8], params: CcittParams, max_out: usize) -> Result
                     br.bit_pos = saved;
                 }
                 true
-            } else {
-                // K > 0: EOL followed by tag bit (1 = 1D, 0 = 2D)
-                if consumed_eol {
-                    match br.read_bit() {
-                        Some(1) => true,
-                        Some(0) => false,
-                        _ => break,
-                    }
-                } else {
-                    row_idx % (params.k as usize) == 0
+            } else if consumed_eol {
+                match br.read_bit() {
+                    Some(1) => true,
+                    Some(0) => false,
+                    _ => break,
                 }
+            } else {
+                row_idx % (params.k as usize) == 0
             };
 
-            cur_line.fill(0);
+            cur_changes.clear();
             let ok = if is_1d {
-                decode_1d_line(&mut br, &mut cur_line, cols, &white_trie, &black_trie)
+                decode_1d_line_sparse(&mut br, &mut cur_changes, cols, luts)
             } else {
-                decode_2d_line(&mut br, &ref_line, &mut cur_line, cols, &mode_trie, &white_trie, &black_trie)
+                decode_2d_line_sparse(&mut br, &ref_changes, &mut cur_changes, cols, luts)
             };
             if !ok {
                 break;
             }
-            pack_row(&cur_line, params.black_is_1, &mut out);
-            std::mem::swap(&mut ref_line, &mut cur_line);
+            pack_sparse_row(&cur_changes, cols, params.black_is_1, &mut out);
+            cur_changes.push(cols);
+            cur_changes.push(cols);
+            cur_changes.push(cols);
+            std::mem::swap(&mut ref_changes, &mut cur_changes);
             row_idx += 1;
         }
 
@@ -559,27 +641,25 @@ pub fn decode_ccitt(input: &[u8], params: CcittParams, max_out: usize) -> Result
     Ok(out)
 }
 
-fn decode_1d_line(
+fn decode_1d_line_sparse(
     br: &mut MsbBitReader<'_>,
-    cur_line: &mut [u8],
+    cur_changes: &mut Vec<usize>,
     cols: usize,
-    white_trie: &Trie,
-    black_trie: &Trie,
+    luts: &CcittLuts,
 ) -> bool {
     let mut x = 0usize;
-    let mut color = 0u8; // lines always start with white run
+    let mut color = 0u8;
     while x < cols {
-        let trie = if color == 0 { white_trie } else { black_trie };
-        let Some(run) = decode_run(br, trie, cols - x) else {
+        let lut = if color == 0 { &luts.white } else { &luts.black };
+        let Some(run) = decode_run(br, lut) else {
             return x > 0;
         };
         if run == -2 {
-            // Unexpected EOL terminates line
             return x > 0;
         }
         let r = (run as usize).min(cols - x);
         if color == 1 && r > 0 {
-            cur_line[x..x + r].fill(1);
+            push_black_run(cur_changes, x, x + r);
         }
         x += r;
         color ^= 1;
@@ -587,34 +667,32 @@ fn decode_1d_line(
     true
 }
 
-fn decode_2d_line(
+fn decode_2d_line_sparse(
     br: &mut MsbBitReader<'_>,
-    ref_line: &[u8],
-    cur_line: &mut [u8],
+    ref_changes: &[usize],
+    cur_changes: &mut Vec<usize>,
     cols: usize,
-    mode_trie: &Trie,
-    white_trie: &Trie,
-    black_trie: &Trie,
+    luts: &CcittLuts,
 ) -> bool {
     let mut a0: i32 = -1;
-    let mut color: u8 = 0; // white
+    let mut color: u8 = 0;
+    let mut ri: usize = 0;
 
     while (a0 as isize) < (cols as isize) {
-        let Some(mode) = mode_trie.decode(br) else {
+        let Some(mode) = luts.mode.decode(br) else {
             return a0 >= 0;
         };
         if mode == TRIE_EOL {
-            // EOFB / EOL
             return a0 >= 0;
         }
         match mode {
             101 => {
                 // Pass mode (P)
-                let (_, b2) = find_b1_b2(ref_line, a0, color, cols);
+                let (_, b2) = find_b1_b2_sparse(ref_changes, &mut ri, a0, color);
                 let start = a0.max(0) as usize;
                 let end = b2.min(cols);
-                if color == 1 && end > start {
-                    cur_line[start..end].fill(1);
+                if color == 1 {
+                    push_black_run(cur_changes, start, end);
                 }
                 a0 = end as i32;
                 if a0 as usize >= cols {
@@ -624,27 +702,30 @@ fn decode_2d_line(
             100 => {
                 // Horizontal mode (H)
                 let start = a0.max(0) as usize;
-                let t1 = if color == 0 { white_trie } else { black_trie };
-                let t2 = if color == 0 { black_trie } else { white_trie };
-                let Some(r1) = decode_run(br, t1, cols - start) else {
+                let (l1, l2) = if color == 0 {
+                    (&luts.white, &luts.black)
+                } else {
+                    (&luts.black, &luts.white)
+                };
+                let Some(r1) = decode_run(br, l1) else {
                     return false;
                 };
                 if r1 < 0 {
                     return false;
                 }
                 let a1 = (start + r1 as usize).min(cols);
-                if color == 1 && a1 > start {
-                    cur_line[start..a1].fill(1);
+                if color == 1 {
+                    push_black_run(cur_changes, start, a1);
                 }
-                let Some(r2) = decode_run(br, t2, cols - a1) else {
+                let Some(r2) = decode_run(br, l2) else {
                     return false;
                 };
                 if r2 < 0 {
                     return false;
                 }
                 let a2 = (a1 + r2 as usize).min(cols);
-                if color == 0 && a2 > a1 {
-                    cur_line[a1..a2].fill(1);
+                if color == 0 {
+                    push_black_run(cur_changes, a1, a2);
                 }
                 a0 = a2 as i32;
                 if a0 as usize >= cols {
@@ -653,11 +734,11 @@ fn decode_2d_line(
             }
             dv @ (-3..=3) => {
                 // Vertical mode V(dv)
-                let (b1, _) = find_b1_b2(ref_line, a0, color, cols);
+                let (b1, _) = find_b1_b2_sparse(ref_changes, &mut ri, a0, color);
                 let a1 = ((b1 as i32) + (dv as i32)).clamp(0, cols as i32) as usize;
                 let start = a0.max(0) as usize;
-                if color == 1 && a1 > start {
-                    cur_line[start..a1].fill(1);
+                if color == 1 {
+                    push_black_run(cur_changes, start, a1);
                 }
                 a0 = a1 as i32;
                 color ^= 1;
@@ -669,25 +750,6 @@ fn decode_2d_line(
         }
     }
     true
-}
-
-fn pack_row(cur_line: &[u8], black_is_1: bool, out: &mut Vec<u8>) {
-    // Default PDF CCITT: white = 1, black = 0 (unless BlackIs1 = true: black = 1, white = 0).
-    let mut byte = 0u8;
-    let mut bit = 7i32;
-    for &px in cur_line {
-        let bit_val = if black_is_1 { px } else { 1 ^ px };
-        byte |= bit_val << bit;
-        bit -= 1;
-        if bit < 0 {
-            out.push(byte);
-            byte = 0;
-            bit = 7;
-        }
-    }
-    if bit != 7 {
-        out.push(byte);
-    }
 }
 
 /// Decode a raw ITU-T T.6 MMR (Group 4) bitmap for JBIG2 generic/halftone/symbol regions.
@@ -706,13 +768,10 @@ pub fn decode_mmr_raw(input: &[u8], width: usize, height: usize) -> Result<(Vec<
         )));
     }
 
-    let white_trie = build_run_trie(WHITE_TERM, WHITE_MAKEUP);
-    let black_trie = build_run_trie(BLACK_TERM, BLACK_MAKEUP);
-    let mode_trie = build_mode_trie();
-
+    let luts = ccitt_luts();
     let mut br = MsbBitReader::new(input);
-    let mut ref_line = vec![0u8; width];
-    let mut cur_line = vec![0u8; width];
+    let mut ref_changes: Vec<usize> = vec![width, width, width];
+    let mut cur_changes: Vec<usize> = Vec::with_capacity(256);
     let mut out = Vec::with_capacity(total_bytes);
 
     for _ in 0..height {
@@ -723,21 +782,16 @@ pub fn decode_mmr_raw(input: &[u8], width: usize, height: usize) -> Result<(Vec<
         if br.peek_bits(24) == Some(0x001001) {
             break;
         }
-        cur_line.fill(0);
-        if !decode_2d_line(
-            &mut br,
-            &ref_line,
-            &mut cur_line,
-            width,
-            &mode_trie,
-            &white_trie,
-            &black_trie,
-        ) {
+        cur_changes.clear();
+        if !decode_2d_line_sparse(&mut br, &ref_changes, &mut cur_changes, width, luts) {
             out.resize(out.len() + stride, 0);
             break;
         }
-        pack_row(&cur_line, true, &mut out);
-        std::mem::swap(&mut ref_line, &mut cur_line);
+        pack_sparse_row(&cur_changes, width, true, &mut out);
+        cur_changes.push(width);
+        cur_changes.push(width);
+        cur_changes.push(width);
+        std::mem::swap(&mut ref_changes, &mut cur_changes);
     }
     if out.len() < total_bytes {
         out.resize(total_bytes, 0);

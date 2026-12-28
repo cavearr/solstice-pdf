@@ -37,6 +37,8 @@ pub struct TrueTypeFont {
     post_names: HashMap<String, u16>,
     /// Optional CFF table offset if OpenType-CFF (`OTTO`).
     pub cff_range: Option<(usize, usize)>,
+    /// Pre-compiled TrueType bytecode VM state for "tricky" CJK fonts (`DFKaiShu`, `PMingLiU`, etc.).
+    tricky_hint: Option<Arc<crate::font::tt_hint::TrickyHintProgram>>,
 }
 
 impl TrueTypeFont {
@@ -198,6 +200,13 @@ impl TrueTypeFont {
             }
         }
 
+        let tricky_hint = if crate::font::tt_hint::TrickyHintProgram::is_tricky_font(data, &tables) {
+            crate::font::tt_hint::TrickyHintProgram::compile(data, &tables, units_per_em as i32)
+                .map(Arc::new)
+        } else {
+            None
+        };
+
         Ok(Self {
             data: bytes,
             units_per_em,
@@ -215,6 +224,7 @@ impl TrueTypeFont {
             sym_cmap,
             post_names,
             cff_range,
+            tricky_hint,
         })
     }
 
@@ -281,10 +291,293 @@ impl TrueTypeFont {
         }
         let scale = 1000.0 / self.units_per_em;
         let m = Matrix([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+        if let Some(ref tricky) = self.tricky_hint {
+            let mut zone = crate::font::tt_hint::HintZone::default();
+            let mut visiting = Vec::with_capacity(8);
+            let mut budget = 512usize;
+            if self.build_tricky_glyph(tricky, gid, Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), 0, &mut visiting, &mut budget, &mut zone) {
+                emit_hint_zone(&zone, m, &mut path);
+                return path;
+            }
+        }
         let mut visiting = Vec::with_capacity(8);
         let mut budget = 512usize;
         self.build_glyph(gid, m, 0, &mut visiting, &mut budget, &mut path);
         path
+    }
+
+    fn glyph_hmetrics_raw(&self, gid: u16) -> (i32, i32) {
+        if self.hmtx_off == usize::MAX || self.num_hmetrics == 0 {
+            return (self.units_per_em as i32, 0);
+        }
+        let data = self.data.as_slice();
+        let gi = gid as usize;
+        if gi < self.num_hmetrics {
+            let off = self.hmtx_off + gi * 4;
+            if off + 4 <= data.len() {
+                return (read_u16(data, off) as i32, read_i16(data, off + 2) as i32);
+            }
+        } else {
+            let last_off = self.hmtx_off + (self.num_hmetrics - 1) * 4;
+            let adv = if last_off + 2 <= data.len() {
+                read_u16(data, last_off) as i32
+            } else {
+                self.units_per_em as i32
+            };
+            let lsb_off = self.hmtx_off + self.num_hmetrics * 4 + (gi - self.num_hmetrics) * 2;
+            let lsb = if lsb_off + 2 <= data.len() {
+                read_i16(data, lsb_off) as i32
+            } else {
+                0
+            };
+            return (adv, lsb);
+        }
+        (self.units_per_em as i32, 0)
+    }
+
+    fn build_tricky_glyph(
+        &self,
+        tricky: &crate::font::tt_hint::TrickyHintProgram,
+        gid: u16,
+        mat: Matrix,
+        depth: usize,
+        visiting: &mut Vec<u16>,
+        budget: &mut usize,
+        out_zone: &mut crate::font::tt_hint::HintZone,
+    ) -> bool {
+        if depth > 16 || *budget == 0 || visiting.contains(&gid) {
+            return false;
+        }
+        *budget -= 1;
+        let Some((start, end)) = self.glyph_data_range(gid) else {
+            return false;
+        };
+        let g = &self.data.as_slice()[start..end];
+        if g.len() < 10 {
+            return false;
+        }
+        visiting.push(gid);
+        let xmin = read_i16(g, 2) as i32;
+        let num_contours = read_i16(g, 0);
+        let mut local = crate::font::tt_hint::HintZone::default();
+        let mut instr: &[u8] = &[];
+
+        if num_contours > 0 {
+            let nc = num_contours as usize;
+            if 10 + nc * 2 + 2 <= g.len() {
+                let mut end_pts = Vec::with_capacity(nc);
+                for i in 0..nc {
+                    end_pts.push(read_u16(g, 10 + i * 2) as usize);
+                }
+                let npts = end_pts.last().copied().unwrap_or(0) + 1;
+                let ins_off = 10 + nc * 2;
+                let ins_len = read_u16(g, ins_off) as usize;
+                let mut pos = ins_off + 2 + ins_len;
+                if npts <= 4096 && pos <= g.len() {
+                    instr = &g[ins_off + 2..ins_off + 2 + ins_len];
+                    let mut flags = Vec::with_capacity(npts);
+                    while flags.len() < npts && pos < g.len() {
+                        let f = g[pos];
+                        pos += 1;
+                        flags.push(f);
+                        if (f & 0x08) != 0 && pos < g.len() {
+                            let rep = g[pos] as usize;
+                            pos += 1;
+                            let take = rep.min(npts - flags.len());
+                            flags.resize(flags.len() + take, f);
+                        }
+                    }
+                    if flags.len() == npts {
+                        let mut xs = Vec::with_capacity(npts);
+                        let mut cur_x = 0i32;
+                        let mut ok = true;
+                        for &f in &flags {
+                            let dx = if (f & 0x02) != 0 {
+                                if pos >= g.len() { ok = false; break; }
+                                let v = g[pos] as i32;
+                                pos += 1;
+                                if (f & 0x10) != 0 { v } else { -v }
+                            } else if (f & 0x10) != 0 {
+                                0
+                            } else {
+                                if pos + 2 > g.len() { ok = false; break; }
+                                let v = read_i16(g, pos) as i32;
+                                pos += 2;
+                                v
+                            };
+                            cur_x += dx;
+                            xs.push(cur_x);
+                        }
+                        if ok {
+                            let mut ys = Vec::with_capacity(npts);
+                            let mut cur_y = 0i32;
+                            for &f in &flags {
+                                let dy = if (f & 0x04) != 0 {
+                                    if pos >= g.len() { 0 } else {
+                                        let v = g[pos] as i32;
+                                        pos += 1;
+                                        if (f & 0x20) != 0 { v } else { -v }
+                                    }
+                                } else if (f & 0x20) != 0 {
+                                    0
+                                } else if pos + 2 > g.len() {
+                                    0
+                                } else {
+                                    let v = read_i16(g, pos) as i32;
+                                    pos += 2;
+                                    v
+                                };
+                                cur_y += dy;
+                                ys.push(cur_y);
+                            }
+                            local.orig_x.reserve(npts + 4);
+                            local.orig_y.reserve(npts + 4);
+                            local.cur_x.reserve(npts + 4);
+                            local.cur_y.reserve(npts + 4);
+                            local.tags.reserve(npts + 4);
+                            for i in 0..npts {
+                                let fx = xs[i].saturating_mul(64);
+                                let fy = ys[i].saturating_mul(64);
+                                local.orig_x.push(fx);
+                                local.orig_y.push(fy);
+                                local.cur_x.push(fx);
+                                local.cur_y.push(fy);
+                                local.tags.push(flags[i] & 1);
+                            }
+                            local.end_pts = end_pts;
+                        }
+                    }
+                }
+            }
+        } else if num_contours < 0 {
+            let mut pos = 10usize;
+            let mut has_ins = false;
+            loop {
+                if pos + 4 > g.len() {
+                    break;
+                }
+                let flags = read_u16(g, pos);
+                let sub_gid = read_u16(g, pos + 2);
+                pos += 4;
+                let (arg1, arg2) = if (flags & 0x0001) != 0 {
+                    if pos + 4 > g.len() { break; }
+                    let a1 = read_i16(g, pos) as f64;
+                    let a2 = read_i16(g, pos + 2) as f64;
+                    pos += 4;
+                    (a1, a2)
+                } else {
+                    if pos + 2 > g.len() { break; }
+                    let a1 = (g[pos] as i8) as f64;
+                    let a2 = (g[pos + 1] as i8) as f64;
+                    pos += 2;
+                    (a1, a2)
+                };
+                let (mut a, mut b, mut c, mut d) = (1.0, 0.0, 0.0, 1.0);
+                if (flags & 0x0008) != 0 {
+                    if pos + 2 > g.len() { break; }
+                    let s = (read_i16(g, pos) as f64) / 16384.0;
+                    pos += 2;
+                    a = s;
+                    d = s;
+                } else if (flags & 0x0040) != 0 {
+                    if pos + 4 > g.len() { break; }
+                    a = (read_i16(g, pos) as f64) / 16384.0;
+                    d = (read_i16(g, pos + 2) as f64) / 16384.0;
+                    pos += 4;
+                } else if (flags & 0x0080) != 0 {
+                    if pos + 8 > g.len() { break; }
+                    a = (read_i16(g, pos) as f64) / 16384.0;
+                    b = (read_i16(g, pos + 2) as f64) / 16384.0;
+                    c = (read_i16(g, pos + 4) as f64) / 16384.0;
+                    d = (read_i16(g, pos + 6) as f64) / 16384.0;
+                    pos += 8;
+                }
+                if (flags & 0x0100) != 0 {
+                    has_ins = true;
+                }
+                let (e, f) = if (flags & 0x0002) != 0 {
+                    (arg1, arg2)
+                } else {
+                    (0.0, 0.0)
+                };
+                let base_pts = local.cur_x.len();
+                let sub_mat = Matrix([a, b, c, d, e, f]);
+                self.build_tricky_glyph(tricky, sub_gid, sub_mat, depth + 1, visiting, budget, &mut local);
+                // Anchor-point matching if ARGS_ARE_XY_VALUES == 0
+                if (flags & 0x0002) == 0 {
+                    let p_base = arg1 as usize;
+                    let p_sub = base_pts + (arg2 as usize);
+                    if p_base < base_pts && p_sub < local.cur_x.len() {
+                        let dx = local.cur_x[p_base] - local.cur_x[p_sub];
+                        let dy = local.cur_y[p_base] - local.cur_y[p_sub];
+                        for idx in base_pts..local.cur_x.len() {
+                            local.orig_x[idx] = local.orig_x[idx].saturating_add(dx);
+                            local.orig_y[idx] = local.orig_y[idx].saturating_add(dy);
+                            local.cur_x[idx] = local.cur_x[idx].saturating_add(dx);
+                            local.cur_y[idx] = local.cur_y[idx].saturating_add(dy);
+                        }
+                    }
+                }
+                if (flags & 0x0020) == 0 {
+                    break;
+                }
+            }
+            if has_ins && pos + 2 <= g.len() {
+                let ins_len = read_u16(g, pos) as usize;
+                let end_ins = (pos + 2 + ins_len).min(g.len());
+                instr = &g[pos + 2..end_ins];
+            }
+        }
+
+        visiting.pop();
+
+        // Execute glyph instructions with 4 TrueType phantom points
+        if !instr.is_empty() && !local.cur_x.is_empty() {
+            let (adv, lsb) = self.glyph_hmetrics_raw(gid);
+            let pp0_x = (xmin - lsb).saturating_mul(64);
+            let pp1_x = (xmin - lsb + adv).saturating_mul(64);
+            for &(px, py) in &[(pp0_x, 0), (pp1_x, 0), (0, 0), (0, 0)] {
+                local.orig_x.push(px);
+                local.orig_y.push(py);
+                local.cur_x.push(px);
+                local.cur_y.push(py);
+                local.tags.push(0);
+            }
+            tricky.run_glyph(&mut local, instr);
+            // Strip the 4 phantom points before appending to parent zone
+            let keep = local.cur_x.len().saturating_sub(4);
+            local.orig_x.truncate(keep);
+            local.orig_y.truncate(keep);
+            local.cur_x.truncate(keep);
+            local.cur_y.truncate(keep);
+            local.tags.truncate(keep);
+        }
+
+        // Transform local points by `mat` and append into `out_zone`
+        let pt_off = out_zone.cur_x.len();
+        let is_id = (mat.0[0] - 1.0).abs() < 1e-9
+            && mat.0[1].abs() < 1e-9
+            && mat.0[2].abs() < 1e-9
+            && (mat.0[3] - 1.0).abs() < 1e-9
+            && mat.0[4].abs() < 1e-9
+            && mat.0[5].abs() < 1e-9;
+        for i in 0..local.cur_x.len() {
+            let (nx, ny) = if is_id {
+                (local.cur_x[i], local.cur_y[i])
+            } else {
+                let (tx, ty) = mat.transform(local.cur_x[i] as f64 / 64.0, local.cur_y[i] as f64 / 64.0);
+                ((tx * 64.0).round() as i32, (ty * 64.0).round() as i32)
+            };
+            out_zone.orig_x.push(nx);
+            out_zone.orig_y.push(ny);
+            out_zone.cur_x.push(nx);
+            out_zone.cur_y.push(ny);
+            out_zone.tags.push(local.tags[i] & 1);
+        }
+        for &ep in &local.end_pts {
+            out_zone.end_pts.push(pt_off + ep);
+        }
+        !out_zone.cur_x.is_empty()
     }
 
     fn glyph_data_range(&self, gid: u16) -> Option<(usize, usize)> {
@@ -578,6 +871,61 @@ impl TrueTypeFont {
                 break;
             }
         }
+    }
+}
+
+fn emit_hint_zone(zone: &crate::font::tt_hint::HintZone, mat: Matrix, out: &mut Path) {
+    let npts = zone.cur_x.len();
+    let mut start_idx = 0usize;
+    for &end_idx in &zone.end_pts {
+        if end_idx >= npts || end_idx < start_idx {
+            break;
+        }
+        let cnt = end_idx - start_idx + 1;
+        if cnt < 2 {
+            start_idx = end_idx + 1;
+            continue;
+        }
+        let pt = |k: usize| {
+            let idx = start_idx + (k % cnt);
+            let (tx, ty) = mat.transform(
+                zone.cur_x[idx] as f64 / 64.0,
+                zone.cur_y[idx] as f64 / 64.0,
+            );
+            (tx, ty, (zone.tags[idx] & 1) != 0)
+        };
+        let p0 = pt(0);
+        let p_last = pt(cnt - 1);
+        let (first_x, first_y, start_k) = if p0.2 {
+            (p0.0, p0.1, 1usize)
+        } else if p_last.2 {
+            (p_last.0, p_last.1, 0usize)
+        } else {
+            (0.5 * (p_last.0 + p0.0), 0.5 * (p_last.1 + p0.1), 0usize)
+        };
+        out.move_to(first_x, first_y);
+        let mut k = start_k;
+        let limit = start_k + cnt;
+        while k < limit {
+            let p = pt(k);
+            if p.2 {
+                out.line_to(p.0, p.1);
+                k += 1;
+            } else {
+                let next = pt(k + 1);
+                if next.2 {
+                    out.quad_to(p.0, p.1, next.0, next.1);
+                    k += 2;
+                } else {
+                    let mx = 0.5 * (p.0 + next.0);
+                    let my = 0.5 * (p.1 + next.1);
+                    out.quad_to(p.0, p.1, mx, my);
+                    k += 1;
+                }
+            }
+        }
+        out.close();
+        start_idx = end_idx + 1;
     }
 }
 
