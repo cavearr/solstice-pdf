@@ -1334,15 +1334,17 @@ pub fn fill_surface_solid(
 
     // Parallel 10-core `f32` compositing for large non-knockout masks (non-isolated groups, non-Normal blends, SMasks!)
     let bh = mask.y1 - mask.y0;
-    if !surface.knockout
-        && bw.saturating_mul(bh) >= 32_768
-        && bh >= 16
-        && crate::pool::available_threads() >= 2
-    {
+    if !surface.knockout {
         surface.promote_to_f32();
         surface.dirty_y0 = 0;
         surface.dirty_y1 = surface.height;
-        let nt = crate::pool::available_threads().min(bh);
+        // Small fills take the same loop on this thread alone: going through the per-pixel
+        // general compositing call instead cost several times as much.
+        let nt = if bw.saturating_mul(bh) >= 16_384 && bh >= 16 {
+            crate::pool::available_threads().min(bh)
+        } else {
+            1
+        };
         let rpb = (bh + nt - 1) / nt;
         let nb = (bh + rpb - 1) / rpb;
         let cov_ref = &mask.cov;
