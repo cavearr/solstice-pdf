@@ -302,6 +302,8 @@ impl<'a> Interpreter<'a> {
             .any(|st| doc.giant_flate_payload(st).is_some());
 
         if has_giant_flate {
+            #[cfg(feature = "trace")]
+            let _trace_giant = crate::trace::Phase::new("page: giant streams (whole)");
             let mut wave_st = WaveExecState::new();
             let mut rem_budget = 1536 * 1024 * 1024usize;
             let n_streams = streams.len();
@@ -408,8 +410,14 @@ impl<'a> Interpreter<'a> {
                 interp.execute_stream_chunks(&mut chunks, &page.resources)?;
             }
         }
+        #[cfg(feature = "trace")]
+        let trace_end = crate::trace::Phase::new("page: final flush + annotations");
         interp.flush_pending_clip_fill();
         interp.render_annotations(page);
+        #[cfg(feature = "trace")]
+        drop(trace_end);
+        #[cfg(feature = "trace")]
+        let _trace_pm = crate::trace::Phase::new("page: surface -> pixmap");
         let pm = interp.surface.to_pixmap();
         if !interp.surface.pixels.is_empty() {
             interp.cache.surface_buf = interp.surface.pixels;
