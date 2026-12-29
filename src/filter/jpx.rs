@@ -2378,16 +2378,108 @@ fn decode_3_subbands_f32(
     (o0, o1, o2)
 }
 
+/// Decoded coefficients of one tile-component, in the order `reconstruct_component` asks for them:
+/// the lowest band first, then HL, LH and HH of each resolution level above it. Integer for the
+/// reversible wavelet, real for the irreversible one.
+#[derive(Default)]
+struct ComponentCoefs {
+    int: Vec<std::sync::Mutex<Vec<i32>>>,
+    real: Vec<std::sync::Mutex<Vec<f32>>>,
+}
+
+/// Every code-block of every component and resolution level of a tile, decoded in one parallel
+/// loop. Code-blocks are independent of each other and of the wavelet, which can only go level by
+/// level: decoded as each level asked for them, most cores were idle most of the time.
+fn decode_all_codeblocks(
+    comps_res: &[Vec<ResolutionGeom>],
+    cods: &[CodingParams],
+    bpcs: &[u8],
+    discard: usize,
+) -> Vec<ComponentCoefs> {
+    struct Job<'a> {
+        sb: &'a SubbandGeom,
+        idx: usize,
+        out_ptr: usize,
+        sw: usize,
+        cb_style: u8,
+        bpc: u8,
+        int: bool,
+    }
+    let mut out: Vec<ComponentCoefs> = Vec::with_capacity(comps_res.len());
+    let mut jobs: Vec<Job<'_>> = Vec::new();
+    for (c, res_list) in comps_res.iter().enumerate() {
+        let mut coefs = ComponentCoefs::default();
+        if res_list.is_empty() {
+            out.push(coefs);
+            continue;
+        }
+        let cod = &cods[c];
+        let int = cod.transform == 1;
+        let tr = cod.num_decomp.saturating_sub(discard).min(res_list.len() - 1);
+        for r in 0..=tr {
+            let rg = &res_list[r];
+            let level_empty = r > 0 && (rg.x1 <= rg.x0 || rg.y1 <= rg.y0);
+            let bands = if r == 0 { 1 } else { 3 };
+            for sb in rg.subbands.iter().take(bands) {
+                let sw = sb.x1.saturating_sub(sb.x0) as usize;
+                let sh = sb.y1.saturating_sub(sb.y0) as usize;
+                let n = if level_empty { 0 } else { sw * sh };
+                let out_ptr = if int {
+                    let mut v = vec![0i32; n];
+                    let ptr = v.as_mut_ptr() as usize;
+                    coefs.int.push(std::sync::Mutex::new(v));
+                    ptr
+                } else {
+                    let mut v = vec![0.0f32; n];
+                    let ptr = v.as_mut_ptr() as usize;
+                    coefs.real.push(std::sync::Mutex::new(v));
+                    ptr
+                };
+                if n == 0 {
+                    continue;
+                }
+                for idx in 0..(sb.ncbx * sb.ncby) {
+                    if r == 0 || sb.cbs[idx].total_passes > 0 {
+                        jobs.push(Job {
+                            sb,
+                            idx,
+                            out_ptr,
+                            sw,
+                            cb_style: cod.cb_style,
+                            bpc: bpcs[c],
+                            int,
+                        });
+                    }
+                }
+            }
+        }
+        out.push(coefs);
+    }
+    let jobs_ref = &jobs;
+    crate::pool::parallel_for(jobs.len(), |ji| {
+        let j = &jobs_ref[ji];
+        if j.int {
+            decode_cb_to_i32(j.sb, j.idx, j.cb_style, j.out_ptr, j.sw);
+        } else {
+            decode_cb_to_f32(j.sb, j.idx, j.cb_style, j.bpc, j.out_ptr, j.sw);
+        }
+    });
+    out
+}
+
 /// Reconstruct one tile-component up to resolution `target_res` (`<= num_decomp`) via 2D inverse DWT.
 fn reconstruct_component(
     res_list: &[ResolutionGeom],
     cod: &CodingParams,
     bpc: u8,
     target_res: usize,
+    pre: Option<&ComponentCoefs>,
 ) -> (usize, usize, Vec<f32>) {
     if res_list.is_empty() {
         return (0, 0, Vec::new());
     }
+    let take_int = |k: usize| pre.and_then(|p| p.int.get(k)).map(|m| std::mem::take(&mut *m.lock().unwrap()));
+    let take_real = |k: usize| pre.and_then(|p| p.real.get(k)).map(|m| std::mem::take(&mut *m.lock().unwrap()));
     let tr = target_res.min(res_list.len() - 1);
     let r0 = &res_list[0];
     let mut ll_w = r0.x1.saturating_sub(r0.x0) as usize;
@@ -2395,7 +2487,7 @@ fn reconstruct_component(
 
     if cod.transform == 1 {
         // 5-3 Reversible integer DWT
-        let mut ll = decode_subband_i32(&r0.subbands[0], cod.cb_style);
+        let mut ll = take_int(0).unwrap_or_else(|| decode_subband_i32(&r0.subbands[0], cod.cb_style));
         for r in 1..=tr {
             let rg = &res_list[r];
             let nw = rg.x1.saturating_sub(rg.x0) as usize;
@@ -2406,12 +2498,11 @@ fn reconstruct_component(
                 ll_h = nh;
                 continue;
             }
-            let (hl, lh, hh) = decode_3_subbands_i32(
-                &rg.subbands[0],
-                &rg.subbands[1],
-                &rg.subbands[2],
-                cod.cb_style,
-            );
+            let k = 1 + 3 * (r - 1);
+            let (hl, lh, hh) = match (take_int(k), take_int(k + 1), take_int(k + 2)) {
+                (Some(a), Some(b), Some(c)) => (a, b, c),
+                _ => decode_3_subbands_i32(&rg.subbands[0], &rg.subbands[1], &rg.subbands[2], cod.cb_style),
+            };
             let hl_w = rg.subbands[0].x1.saturating_sub(rg.subbands[0].x0) as usize;
             let lh_h = rg.subbands[1].y1.saturating_sub(rg.subbands[1].y0) as usize;
             let cas_x = (rg.x0 & 1) as usize;
@@ -2499,7 +2590,7 @@ fn reconstruct_component(
         (ll_w, ll_h, out_f)
     } else {
         // 9-7 Irreversible floating-point DWT (`f32` SIMD + L1-tiled row-wise vertical lifting!)
-        let mut ll = decode_subband_f32(&r0.subbands[0], cod.cb_style, bpc);
+        let mut ll = take_real(0).unwrap_or_else(|| decode_subband_f32(&r0.subbands[0], cod.cb_style, bpc));
         for r in 1..=tr {
             let rg = &res_list[r];
             let nw = rg.x1.saturating_sub(rg.x0) as usize;
@@ -2510,13 +2601,11 @@ fn reconstruct_component(
                 ll_h = nh;
                 continue;
             }
-            let (hl, lh, hh) = decode_3_subbands_f32(
-                &rg.subbands[0],
-                &rg.subbands[1],
-                &rg.subbands[2],
-                cod.cb_style,
-                bpc,
-            );
+            let k = 1 + 3 * (r - 1);
+            let (hl, lh, hh) = match (take_real(k), take_real(k + 1), take_real(k + 2)) {
+                (Some(a), Some(b), Some(c)) => (a, b, c),
+                _ => decode_3_subbands_f32(&rg.subbands[0], &rg.subbands[1], &rg.subbands[2], cod.cb_style, bpc),
+            };
             let hl_w = rg.subbands[0].x1.saturating_sub(rg.subbands[0].x0) as usize;
             let lh_h = rg.subbands[1].y1.saturating_sub(rg.subbands[1].y0) as usize;
             let cas_x = (rg.x0 & 1) as usize;
@@ -2680,6 +2769,8 @@ pub fn decode_jpx_image(
     pdf_bpc: Option<usize>,
     max_out: usize,
 ) -> Result<JpxImage> {
+    #[cfg(feature = "trace")]
+    let _trace_all = crate::trace::Phase::new("jpx: whole decode");
     let (cs, meta) = unwrap_jp2(input);
     if cs.len() < 4 || cs[0] != 0xFF || cs[1] != 0x4F {
         return Err(PdfError::Syntax("jpx: missing SOC marker".into()));
@@ -3027,12 +3118,22 @@ pub fn decode_jpx_image(
                 cod_per_comp.push(cp);
             }
 
-            parse_tile_packets(&t.data, &cod_per_comp, &mut comps_res, &siz, tx0, ty0, tx1, ty1);
-
-            let mut tile_planes: Vec<(usize, usize, Vec<f32>)> = if ncomp >= 2
-                && (out_w as u64) * (out_h as u64) <= 600_000
-                && crate::pool::available_threads() >= 2
             {
+                #[cfg(feature = "trace")]
+                let _trace_t2 = crate::trace::Phase::new("jpx: packets (tier 2)");
+                parse_tile_packets(&t.data, &cod_per_comp, &mut comps_res, &siz, tx0, ty0, tx1, ty1);
+            }
+            #[cfg(feature = "trace")]
+            let trace_t1 = crate::trace::Phase::new("jpx: code-blocks + wavelet");
+
+            let parallel = crate::pool::available_threads() >= 2;
+            let pre: Option<Vec<ComponentCoefs>> = if parallel {
+                let bpcs: Vec<u8> = (0..ncomp).map(|c| siz.comps[c].bpc).collect();
+                Some(decode_all_codeblocks(&comps_res, &cod_per_comp, &bpcs, discard))
+            } else {
+                None
+            };
+            let mut tile_planes: Vec<(usize, usize, Vec<f32>)> = if ncomp >= 2 && parallel {
                 let mut slots: Vec<(usize, usize, Vec<f32>)> = (0..ncomp)
                     .map(|_| (0usize, 0usize, Vec::new()))
                     .collect();
@@ -3040,6 +3141,7 @@ pub fn decode_jpx_image(
                 let comps_res_ref = &comps_res;
                 let cod_ref = &cod_per_comp;
                 let siz_ref = &siz;
+                let pre_ref = pre.as_ref();
                 crate::pool::parallel_for(ncomp, |c| {
                     let tr = cod_ref[c].num_decomp.saturating_sub(discard);
                     let p = reconstruct_component(
@@ -3047,6 +3149,7 @@ pub fn decode_jpx_image(
                         &cod_ref[c],
                         siz_ref.comps[c].bpc,
                         tr,
+                        pre_ref.map(|p| &p[c]),
                     );
                     unsafe {
                         *(slots_ptr as *mut (usize, usize, Vec<f32>)).add(c) = p;
@@ -3057,13 +3160,22 @@ pub fn decode_jpx_image(
                 let mut tp = Vec::with_capacity(ncomp);
                 for c in 0..ncomp {
                     let tr = cod_per_comp[c].num_decomp.saturating_sub(discard);
-                    let p =
-                        reconstruct_component(&comps_res[c], &cod_per_comp[c], siz.comps[c].bpc, tr);
+                    let p = reconstruct_component(
+                        &comps_res[c],
+                        &cod_per_comp[c],
+                        siz.comps[c].bpc,
+                        tr,
+                        pre.as_ref().map(|p| &p[c]),
+                    );
                     tp.push(p);
                 }
                 tp
             };
 
+            #[cfg(feature = "trace")]
+            drop(trace_t1);
+            #[cfg(feature = "trace")]
+            let trace_mct = crate::trace::Phase::new("jpx: component transform");
             // Inverse Multi-Component Transform (RCT / ICT) on first 3 components if `mct == 1`
             if base_cod.mct == 1 && ncomp >= 3 {
                 let (w0, h0, _) = &tile_planes[0];
@@ -3076,33 +3188,56 @@ pub fn decode_jpx_image(
                     let c0 = &mut p0[0].2;
                     let c1 = &mut p1[0].2;
                     let c2 = &mut p2[0].2;
-                    if base_cod.transform == 1 {
-                        // RCT (5-3 reversible)
-                        for i in 0..len {
-                            let y = c0[i] as i32;
-                            let cb = c1[i] as i32;
-                            let cr = c2[i] as i32;
-                            let g = y - ((cb + cr) >> 2);
-                            let r = cr + g;
-                            let b = cb + g;
-                            c0[i] = r as f32;
-                            c1[i] = g as f32;
-                            c2[i] = b as f32;
-                        }
+                    // Sample by sample, so any split of the planes into stretches does the same work.
+                    let reversible = base_cod.transform == 1;
+                    let stretch = if len >= 131_072 {
+                        (len / (crate::pool::available_threads() * 2).max(1)).max(32_768)
                     } else {
-                        // ICT (9-7 irreversible)
-                        for i in 0..len {
-                            let y = c0[i];
-                            let cb = c1[i];
-                            let cr = c2[i];
-                            c0[i] = y + 1.402f32 * cr;
-                            c1[i] = y - 0.344136f32 * cb - 0.714136f32 * cr;
-                            c2[i] = y + 1.772f32 * cb;
+                        len
+                    };
+                    let ptrs = [c0.as_mut_ptr() as usize, c1.as_mut_ptr() as usize, c2.as_mut_ptr() as usize];
+                    crate::pool::parallel_for((len + stretch - 1) / stretch, |t| {
+                        let a = t * stretch;
+                        let n = (len - a).min(stretch);
+                        let (c0, c1, c2) = unsafe {
+                            (
+                                std::slice::from_raw_parts_mut((ptrs[0] as *mut f32).add(a), n),
+                                std::slice::from_raw_parts_mut((ptrs[1] as *mut f32).add(a), n),
+                                std::slice::from_raw_parts_mut((ptrs[2] as *mut f32).add(a), n),
+                            )
+                        };
+                        if reversible {
+                            // RCT (5-3 reversible)
+                            for i in 0..n {
+                                let y = c0[i] as i32;
+                                let cb = c1[i] as i32;
+                                let cr = c2[i] as i32;
+                                let g = y - ((cb + cr) >> 2);
+                                let r = cr + g;
+                                let b = cb + g;
+                                c0[i] = r as f32;
+                                c1[i] = g as f32;
+                                c2[i] = b as f32;
+                            }
+                        } else {
+                            // ICT (9-7 irreversible)
+                            for i in 0..n {
+                                let y = c0[i];
+                                let cb = c1[i];
+                                let cr = c2[i];
+                                c0[i] = y + 1.402f32 * cr;
+                                c1[i] = y - 0.344136f32 * cb - 0.714136f32 * cr;
+                                c2[i] = y + 1.772f32 * cb;
+                            }
                         }
-                    }
+                    });
                 }
             }
 
+            #[cfg(feature = "trace")]
+            drop(trace_mct);
+            #[cfg(feature = "trace")]
+            let _trace_place = crate::trace::Phase::new("jpx: level shift + place");
             // DC level shift & place each tile-component into output image planes (guarding 0-width planes!)
             let dst_tx0 = ceil_div_pow2(tx0, discard).saturating_sub(ox_base) as usize;
             let dst_ty0 = ceil_div_pow2(ty0, discard).saturating_sub(oy_base) as usize;
@@ -3272,6 +3407,8 @@ pub fn decode_jpx_image(
         }
     }
 
+    #[cfg(feature = "trace")]
+    let _trace_pack = crate::trace::Phase::new("jpx: pack bytes");
     // Pack into interleaved byte buffer at valid PDF `target_bpc` (`{1, 2, 4, 8, 16}`, `A2-ALTO-03`):
     // non-standard JPX depths like 5/6/10/12-bit normalize cleanly to 8 or 16 bit so `blit_image` renders them!
     let out_ncomp = final_planes.len();

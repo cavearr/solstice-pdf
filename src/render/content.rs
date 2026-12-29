@@ -9177,6 +9177,31 @@ impl<'a> Interpreter<'a> {
                         _ => None,
                     }
                 }
+                ImageJobKind::Jpx { hint, ncomp, bpc, name_colour_space } => {
+                    let payload = doc_ref.stream_decrypted_bytes(&job.st);
+                    match crate::filter::jpx::decode_jpx_image(&payload, hint, ncomp, bpc, 256 * 1024 * 1024) {
+                        Ok(img) if img.data.len() <= 24 * 1024 * 1024 => {
+                            // Without a /ColorSpace in the image dictionary, the components say.
+                            let cs_name: Option<&'static [u8]> = if name_colour_space {
+                                Some(match img.ncomp {
+                                    1 => b"DeviceGray",
+                                    4 => b"DeviceCMYK",
+                                    _ => b"DeviceRGB",
+                                })
+                            } else {
+                                None
+                            };
+                            Some(crate::render::CachedDecodedImage {
+                                data: Arc::from(img.data),
+                                width: img.width,
+                                height: img.height,
+                                bpc: Some(img.bpc),
+                                cs_name,
+                            })
+                        }
+                        _ => None,
+                    }
+                }
                 ImageJobKind::MaskFull { bpc } => match doc_ref.decode_stream(&job.st, 64 * 1024 * 1024) {
                     Ok(data) if data.len() <= 8 * 1024 * 1024 => Some(crate::render::CachedDecodedImage {
                         data: Arc::from(data),
@@ -9511,6 +9536,42 @@ impl<'a> Interpreter<'a> {
             _ => (false, 0),
         };
         if is_jpx {
+            // Decoded at the resolution its size on the page asks for, by the same rule as there.
+            let pdf_cs =
+                dict_get(&st.dict, b"ColorSpace").and_then(|cso| self.resolve_colorspace_cached(cso, resources).ok());
+            let colour_keyed = dict_get(&st.dict, b"Mask").is_some() && dict_get(&st.dict, b"SMask").is_none();
+            let hint = if colour_keyed || matches!(pdf_cs, Some(ColorSpace::Indexed { .. })) {
+                None
+            } else {
+                Some(
+                    ((screen_w.max(screen_h) * 0.80).ceil() as usize)
+                        .clamp(128, self.surface.width.max(self.surface.height).max(1024)),
+                )
+            };
+            let key: u8 = match hint {
+                None => 0,
+                Some(hv) => 0x80 | ((hv / 128).clamp(0, 127) as u8),
+            };
+            if !self.cache.decoded_images.contains_key(&(st.obj_num, key)) && !plan.seen.contains(&(st.obj_num, key)) {
+                let bpc = dict_get(&st.dict, b"BitsPerComponent")
+                    .and_then(|o| self.doc.resolve_i64(o))
+                    .map(|v| v.clamp(1, 16) as usize);
+                plan.push(
+                    ImageJob {
+                        st: st.clone(),
+                        key,
+                        kind: ImageJobKind::Jpx {
+                            hint,
+                            ncomp: pdf_cs.as_ref().map(|c| c.num_components()),
+                            bpc,
+                            name_colour_space: pdf_cs.is_none(),
+                        },
+                        w,
+                        h,
+                    },
+                    pixels,
+                );
+            }
             return;
         }
         let pdf_cs = if is_mask {
@@ -13950,6 +14011,8 @@ enum ImageJobKind {
     Full { cmyk_inv_mask: Option<u8>, max_out: usize },
     /// A JPEG reduced by `1 << shift` while it is decoded.
     Dct { shift: usize, flate_wrapped: bool, color_transform: Option<i64> },
+    /// A JPEG 2000 image at the resolution `hint` asks for (`decode_jpx_image`).
+    Jpx { hint: Option<usize>, ncomp: Option<usize>, bpc: Option<usize>, name_colour_space: bool },
     /// A soft mask through its filters.
     MaskFull { bpc: usize },
     /// A soft mask that is a plain JPEG, reduced by `1 << shift`.
