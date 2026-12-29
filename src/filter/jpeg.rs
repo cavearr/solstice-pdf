@@ -109,6 +109,33 @@ impl HuffTable {
         self.decode_slow(br)
     }
 
+    /// Next symbol, or `-1` if the bits ahead are no code of this table (no error value is built:
+    /// a speculative reader meets many of those before it falls into step).
+    #[inline(always)]
+    fn symbol(&self, br: &mut JpegBitReader<'_>) -> i32 {
+        if br.bits < 16 {
+            br.refill();
+        }
+        let entry = self.fast[(br.buf >> (64 - FAST_HUFF_BITS)) as usize];
+        if entry != 0 {
+            br.consume((entry >> 8) as u32);
+            return (entry & 0xff) as i32;
+        }
+        for l in (FAST_HUFF_BITS as usize + 1)..=16 {
+            let cnt = self.counts[l] as u32;
+            if cnt == 0 {
+                continue;
+            }
+            let code = (br.buf >> (64 - l as u32)) as u32;
+            if code >= self.first_code[l] && code - self.first_code[l] < cnt {
+                let idx = self.first_sym[l] as usize + (code - self.first_code[l]) as usize;
+                br.consume(l as u32);
+                return self.symbols.get(idx).map_or(-1, |&v| v as i32);
+            }
+        }
+        -1
+    }
+
     #[cold]
     #[inline(never)]
     fn decode_slow(&self, br: &mut JpegBitReader<'_>) -> Result<u8> {
@@ -318,6 +345,40 @@ impl<'a> JpegBitReader<'a> {
         }
     }
 
+    /// Position, in bits, of the next unread bit in the raw byte-stuffed data, or `u64::MAX` once
+    /// the reader has consumed bits past the end of the entropy-coded data.
+    fn raw_bit_pos(&self) -> u64 {
+        let phantom = (self.eof_zero_bytes as u64) * 8;
+        let bits = self.bits as u64;
+        if phantom > bits {
+            return u64::MAX;
+        }
+        // The unread real bits are the tail of the last data bytes loaded before `pos`; a stuffed
+        // `FF 00` pair is one data byte.
+        let real = bits - phantom;
+        let mut p = self.pos;
+        let mut need = (real + 7) / 8;
+        while need > 0 && p > 0 {
+            p -= 1;
+            if self.data[p] == 0x00 && p > 0 && self.data[p - 1] == 0xff {
+                p -= 1;
+            }
+            need -= 1;
+        }
+        (p as u64) * 8 + (8 - real % 8) % 8
+    }
+
+    /// A reader whose next bit is raw bit `bit` (a position returned by `raw_bit_pos`).
+    fn at_bit(data: &'a [u8], bit: u64) -> Self {
+        let mut br = Self::new(data, (bit / 8) as usize);
+        let skip = (bit % 8) as u32;
+        if skip > 0 {
+            br.refill();
+            br.consume(skip);
+        }
+        br
+    }
+
     fn sync_to_next_marker(&mut self) -> usize {
         if self.hit_marker.is_some() {
             return self.pos;
@@ -507,12 +568,494 @@ fn idct_box_2x2(block: &[i32; 64]) -> [u8; 4] {
     out
 }
 
+thread_local! {
+    /// How to read a scan without restart markers: 0, as it suits; 1, in order; 2, with the
+    /// parallel readers whenever the image is large enough.
+    static SCAN_MODE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static SCAN_WAS_PARALLEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For tests: decodes with the entropy-coded data read in order (`parallel == false`) or by the
+/// self-synchronising parallel readers; the last value tells whether those did the work.
+#[doc(hidden)]
+pub fn decode_jpeg_probe(
+    input: &[u8],
+    scale_shift: usize,
+    parallel: bool,
+) -> Result<(usize, usize, usize, Vec<u8>, bool)> {
+    SCAN_MODE.with(|m| m.set(if parallel { 2 } else { 1 }));
+    SCAN_WAS_PARALLEL.with(|m| m.set(false));
+    let res = decode_jpeg_inner(input, scale_shift.min(2), None, usize::MAX / 8);
+    SCAN_MODE.with(|m| m.set(0));
+    let was = SCAN_WAS_PARALLEL.with(|m| m.replace(false));
+    res.map(|(w, h, n, data)| (w, h, n, data, was))
+}
+
+/// One block of an MCU in scan order: its component and that component's tables.
+struct McuBlock<'a> {
+    ci: usize,
+    dc: &'a HuffTable,
+    ac: &'a HuffTable,
+}
+
+/// What decoding the MCUs of an interleaved baseline scan into the component planes needs.
+struct ScanTarget<'a> {
+    mcu_w: usize,
+    total_mcus: usize,
+    scan_comps: &'a [usize],
+    hts: &'a [(&'a HuffTable, &'a HuffTable)],
+    qts: &'a [&'a [i32; 64]],
+    /// Per component: plane address, plane width, horizontal and vertical sampling.
+    planes: &'a [(usize, usize, usize, usize)],
+    scale_shift: usize,
+    max_k: usize,
+}
+
+/// Reads one MCU without keeping its coefficients; every DC difference is added to its
+/// component's running sum. `false`: the bits ahead are not an MCU.
+#[inline]
+fn skip_mcu(br: &mut JpegBitReader<'_>, seq: &[McuBlock<'_>], dc_sum: &mut [i32; 4]) -> bool {
+    for b in seq {
+        let t = b.dc.symbol(br);
+        if !(0..=15).contains(&t) {
+            return false;
+        }
+        if t > 0 {
+            let t = t as u32;
+            if br.bits < t {
+                br.refill();
+            }
+            let v = (br.buf >> (64 - t)) as i32;
+            let neg_mask = !((br.buf as i64) >> 63) as i32;
+            br.consume(t);
+            let diff = v + (neg_mask & (-1i32).wrapping_shl(t).wrapping_add(1));
+            dc_sum[b.ci] = dc_sum[b.ci].wrapping_add(diff);
+        }
+        let mut k = 1usize;
+        while k < 64 {
+            if br.bits < 32 {
+                br.refill();
+            }
+            let fv = b.ac.fast_ac[(br.buf >> (64 - FAST_HUFF_BITS)) as usize];
+            if fv != 0 {
+                br.consume((fv & 0x0f) as u32);
+                if (fv & 0x100) != 0 {
+                    break;
+                }
+                k += ((fv >> 4) & 0x0f) as usize + 1;
+                continue;
+            }
+            let rs = b.ac.symbol(br);
+            if rs < 0 {
+                return false;
+            }
+            let r = (rs >> 4) as usize;
+            let sz = (rs & 0x0f) as u32;
+            if sz == 0 {
+                if r == 15 {
+                    k += 16;
+                } else {
+                    break;
+                }
+            } else {
+                k += r + 1;
+                if br.bits < sz {
+                    br.refill();
+                }
+                br.consume(sz);
+            }
+        }
+    }
+    br.eof_zero_bytes <= 16
+}
+
+/// Decodes MCUs `m_start..m_end` from `br`, each block dequantised, transformed and written to its
+/// place in the component planes. `false` on invalid data.
+fn decode_mcus_into_planes(
+    br: &mut JpegBitReader<'_>,
+    dc_preds: &mut [i32; 4],
+    m_start: usize,
+    m_end: usize,
+    g: &ScanTarget<'_>,
+) -> bool {
+    let max_k = g.max_k;
+    for mi in m_start..m_end {
+        let my = mi / g.mcu_w;
+        let mx = mi - my * g.mcu_w;
+        for (si, &ci) in g.scan_comps.iter().enumerate() {
+            let (dc_ht, ac_ht) = g.hts[si];
+            let qt = g.qts[si];
+            let (base_ptr, pw, hs, vs) = g.planes[ci];
+            let mut dc_pred = dc_preds[ci];
+            for vy in 0..vs {
+                let by = my * vs + vy;
+                for hx in 0..hs {
+                    let bx = mx * hs + hx;
+                    let mut deq = [0i32; 64];
+                    let Ok(t) = dc_ht.decode(br) else {
+                        return false;
+                    };
+                    if t > 15 {
+                        return false;
+                    }
+                    let Ok(diff) = br.receive_extend(t as u32) else {
+                        return false;
+                    };
+                    dc_pred += diff;
+                    deq[0] = dc_pred * qt[0];
+                    let mut k = 1usize;
+                    while k < 64 {
+                        if br.bits < 16 {
+                            br.refill();
+                        }
+                        let fv = ac_ht.fast_ac[(br.buf >> (64 - FAST_HUFF_BITS)) as usize];
+                        if fv != 0 {
+                            br.consume((fv & 0x0f) as u32);
+                            if (fv & 0x100) != 0 {
+                                break;
+                            }
+                            k += ((fv >> 4) & 0x0f) as usize;
+                            if k >= 64 {
+                                break;
+                            }
+                            if k <= max_k {
+                                let zz = ZIGZAG[k];
+                                deq[zz] = (fv >> 9) * qt[zz];
+                            }
+                            k += 1;
+                            continue;
+                        }
+                        let Ok(rs) = ac_ht.decode(br) else {
+                            return false;
+                        };
+                        let r = (rs >> 4) as usize;
+                        let s = (rs & 0x0f) as u32;
+                        if s == 0 {
+                            if r == 15 {
+                                k += 16;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            k += r;
+                            if k >= 64 {
+                                break;
+                            }
+                            if k <= max_k {
+                                let Ok(v) = br.receive_extend(s) else {
+                                    return false;
+                                };
+                                let zz = ZIGZAG[k];
+                                deq[zz] = v * qt[zz];
+                            } else if br.read_bits(s).is_err() {
+                                return false;
+                            }
+                            k += 1;
+                        }
+                    }
+                    unsafe {
+                        match g.scale_shift {
+                            0 => {
+                                let pix = idct_8x8(&deq);
+                                for y in 0..8 {
+                                    let dst = (base_ptr as *mut u8).add((by * 8 + y) * pw + bx * 8);
+                                    std::ptr::copy_nonoverlapping(pix.as_ptr().add(y * 8), dst, 8);
+                                }
+                            }
+                            1 => {
+                                let pix = idct_box_4x4(&deq);
+                                for y in 0..4 {
+                                    let dst = (base_ptr as *mut u8).add((by * 4 + y) * pw + bx * 4);
+                                    std::ptr::copy_nonoverlapping(pix.as_ptr().add(y * 4), dst, 4);
+                                }
+                            }
+                            _ => {
+                                let pix = idct_box_2x2(&deq);
+                                for y in 0..2 {
+                                    let dst = (base_ptr as *mut u8).add((by * 2 + y) * pw + bx * 2);
+                                    std::ptr::copy_nonoverlapping(pix.as_ptr().add(y * 2), dst, 2);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            dc_preds[ci] = dc_pred;
+        }
+    }
+    true
+}
+
+/// End of the entropy-coded data that starts at `from`: the offset of the first `FF` that opens a
+/// marker (`None` if a restart marker turns up, or no marker at all).
+fn find_scan_end(input: &[u8], from: usize) -> Option<usize> {
+    let mut p = from;
+    let n = input.len();
+    loop {
+        // Eight bytes at a time until one of them is `FF`.
+        while p + 8 <= n {
+            let w = u64::from_le_bytes([
+                input[p],
+                input[p + 1],
+                input[p + 2],
+                input[p + 3],
+                input[p + 4],
+                input[p + 5],
+                input[p + 6],
+                input[p + 7],
+            ]);
+            if ((!w).wrapping_sub(0x0101_0101_0101_0101) & w & 0x8080_8080_8080_8080) != 0 {
+                break;
+            }
+            p += 8;
+        }
+        while p < n && input[p] != 0xff {
+            p += 1;
+        }
+        if p + 1 >= n {
+            return None;
+        }
+        match input[p + 1] {
+            0x00 => p += 2,
+            0xff => p += 1,
+            0xd0..=0xd7 => return None,
+            _ => return Some(p),
+        }
+    }
+}
+
+/// A place where a speculative reader started an MCU: raw bit position, MCUs read so far and the
+/// sum of the DC differences of each component so far.
+#[derive(Clone, Copy)]
+struct McuMark {
+    pos: u64,
+    count: u32,
+    dc: [i32; 4],
+}
+
+/// Entropy-coded data of a baseline scan without restart markers, decoded on all cores.
+///
+/// Huffman-coded data can only be read in order, but it forgives: a reader started at any byte
+/// soon reads the very MCUs the real one reads. The data is cut into chunks. A reader starts at
+/// each cut, marks where its first MCUs begin, and reads on (coefficients are not kept) until it
+/// starts an MCU on a mark of the next chunk: from there both read the same bits. Following those
+/// meetings from the start of the scan gives, for every chunk, a bit position where an MCU truly
+/// starts, its index and the DC predictors there; with that each chunk is decoded for real, like a
+/// restart interval. `false` (nothing is assumed about the planes then) if some reader never met
+/// the next one or the data is damaged: the caller reads the scan in order instead.
+fn decode_scan_speculative(
+    input: &[u8],
+    scan_start: usize,
+    scan_end: usize,
+    seq: &[McuBlock<'_>],
+    g: &ScanTarget<'_>,
+) -> bool {
+    let scan_len = scan_end - scan_start;
+    let n = (crate::pool::num_threads() * 3)
+        .min(scan_len / (12 * 1024))
+        .min(g.total_mcus / 256);
+    if n < 4 {
+        return false;
+    }
+    let max_marks = ((g.total_mcus / n) / 3).clamp(48, 768);
+    let mut starts: Vec<usize> = Vec::with_capacity(n + 1);
+    starts.push(scan_start);
+    for i in 1..n {
+        let mut c = scan_start + ((scan_len as u64 * i as u64) / n as u64) as usize;
+        // Not on the second byte of a stuffed pair: every position must mean the same to all.
+        while c < scan_end && input[c - 1] == 0xff {
+            c += 1;
+        }
+        if c <= starts[i - 1] || c >= scan_end {
+            return false;
+        }
+        starts.push(c);
+    }
+    starts.push(scan_end);
+
+    struct Lead {
+        marks: Vec<McuMark>,
+        /// Where the reader stood when it stopped marking.
+        resume: McuMark,
+        alive: bool,
+    }
+    let leads: Vec<std::sync::Mutex<Option<Lead>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+
+    // 1) Every reader but the first marks the starts of its first MCUs.
+    crate::pool::parallel_for(n - 1, |t| {
+        let i = t + 1;
+        let mut br = JpegBitReader::new(input, starts[i]);
+        let mut cur = McuMark {
+            pos: (starts[i] as u64) * 8,
+            count: 0,
+            dc: [0; 4],
+        };
+        let mut marks = Vec::with_capacity(max_marks + 1);
+        marks.push(cur);
+        let mut alive = true;
+        while marks.len() <= max_marks {
+            let ok = skip_mcu(&mut br, seq, &mut cur.dc);
+            let pos = if ok { br.raw_bit_pos() } else { u64::MAX };
+            if pos == u64::MAX {
+                // Not an MCU: out of step still. Try from the next byte.
+                let mut byte = (cur.pos / 8) as usize + 1;
+                while byte < scan_end && input[byte - 1] == 0xff {
+                    byte += 1;
+                }
+                if byte >= scan_end {
+                    alive = false;
+                    break;
+                }
+                br = JpegBitReader::new(input, byte);
+                cur.pos = (byte as u64) * 8;
+            } else {
+                cur.count += 1;
+                cur.pos = pos;
+            }
+            marks.push(cur);
+        }
+        *leads[i].lock().unwrap() = Some(Lead {
+            marks,
+            resume: cur,
+            alive,
+        });
+    });
+    let leads: Vec<Option<Lead>> = leads.into_iter().map(|m| m.into_inner().unwrap()).collect();
+
+    // 2) Every reader but the last reads on until it starts an MCU on a mark of the next chunk.
+    //    `(index of that mark, MCUs read, DC sums)` in the reader's own count.
+    let meetings: Vec<std::sync::Mutex<Option<(usize, u32, [i32; 4])>>> =
+        (0..n - 1).map(|_| std::sync::Mutex::new(None)).collect();
+    let leads_ref = &leads;
+    let starts_ref = &starts;
+    crate::pool::parallel_for(n - 1, |i| {
+        let Some(next) = leads_ref[i + 1].as_ref() else {
+            return;
+        };
+        let next_marks = &next.marks;
+        let mut j = 0usize;
+        // Positions this reader marked itself come first (a dense chunk can be shorter than the
+        // stretch its reader marked).
+        let mut cur = McuMark {
+            pos: (starts_ref[i] as u64) * 8,
+            count: 0,
+            dc: [0; 4],
+        };
+        if i > 0 {
+            let Some(own) = leads_ref[i].as_ref() else {
+                return;
+            };
+            for m in &own.marks {
+                while j < next_marks.len() && next_marks[j].pos < m.pos {
+                    j += 1;
+                }
+                if j == next_marks.len() {
+                    return;
+                }
+                if next_marks[j].pos == m.pos {
+                    *meetings[i].lock().unwrap() = Some((j, m.count, m.dc));
+                    return;
+                }
+            }
+            if !own.alive {
+                return;
+            }
+            cur = own.resume;
+        }
+        let mut br = if i == 0 {
+            JpegBitReader::new(input, scan_start)
+        } else {
+            JpegBitReader::at_bit(input, cur.pos)
+        };
+        let next_start = starts_ref[i + 1];
+        loop {
+            if !skip_mcu(&mut br, seq, &mut cur.dc) {
+                return;
+            }
+            cur.count += 1;
+            if br.pos >= next_start {
+                let pos = br.raw_bit_pos();
+                if pos == u64::MAX {
+                    return;
+                }
+                while j < next_marks.len() && next_marks[j].pos < pos {
+                    j += 1;
+                }
+                if j == next_marks.len() {
+                    return;
+                }
+                if next_marks[j].pos == pos {
+                    *meetings[i].lock().unwrap() = Some((j, cur.count, cur.dc));
+                    return;
+                }
+            }
+        }
+    });
+
+    // 3) From the start of the scan, meeting by meeting: where each chunk truly starts.
+    //    `(bit position, MCU index, DC predictors)`.
+    let mut segs: Vec<(u64, usize, [i32; 4])> = Vec::with_capacity(n + 1);
+    segs.push(((scan_start as u64) * 8, 0, [0; 4]));
+    // The current chunk's own count and sums at its true start.
+    let mut base = McuMark {
+        pos: (scan_start as u64) * 8,
+        count: 0,
+        dc: [0; 4],
+    };
+    for i in 0..n - 1 {
+        let Some((j, count, dc)) = *meetings[i].lock().unwrap() else {
+            return false;
+        };
+        let Some(next) = leads[i + 1].as_ref() else {
+            return false;
+        };
+        let (_, m_here, d_here) = segs[i];
+        let (mark, m_next, d_next) = if next.marks[j].pos >= base.pos && count >= base.count {
+            let mut d = d_here;
+            for c in 0..4 {
+                d[c] = d[c].wrapping_add(dc[c].wrapping_sub(base.dc[c]));
+            }
+            (next.marks[j], m_here + (count - base.count) as usize, d)
+        } else {
+            // The two readers met while this one was still out of step: they read alike from
+            // there on, so this chunk's true start is a start for the next one too.
+            let Some(m) = next.marks.iter().find(|m| m.pos == base.pos) else {
+                return false;
+            };
+            (*m, m_here, d_here)
+        };
+        if m_next > g.total_mcus {
+            return false;
+        }
+        segs.push((mark.pos, m_next, d_next));
+        base = mark;
+    }
+
+    // 4) Every chunk for real, from its true start to the next one's.
+    let ok = std::sync::atomic::AtomicBool::new(true);
+    let segs_ref = &segs;
+    crate::pool::parallel_for(n, |i| {
+        let (pos, m_start, dc) = segs_ref[i];
+        let m_end = if i + 1 < n { segs_ref[i + 1].1 } else { g.total_mcus };
+        let mut br = JpegBitReader::at_bit(input, pos);
+        let mut dc_preds = dc;
+        let good = decode_mcus_into_planes(&mut br, &mut dc_preds, m_start, m_end, g)
+            && (i + 1 == n || br.raw_bit_pos() == segs_ref[i + 1].0);
+        if !good {
+            ok.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    ok.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn decode_jpeg_inner(
     input: &[u8],
     scale_shift: usize,
     color_transform: Option<i64>,
     max_out: usize,
 ) -> Result<(usize, usize, usize, Vec<u8>)> {
+    #[cfg(feature = "trace")]
+    let _trace_all = crate::trace::Phase::new("jpeg: whole decode");
     if input.len() < 4 {
         return Err(PdfError::Syntax("jpeg: too short".into()));
     }
@@ -931,115 +1474,25 @@ fn decode_jpeg_inner(
                                         spl.push((pw, ph, plane));
                                     }
                                     let seg_ref = &seg_starts;
-                                    let hts_ref = &scan_hts;
-                                    let qts_ref = &scan_qts;
-                                    let ptrs_ref = &ptrs;
-                                    let scan_c_ref = &scan_comps;
+                                    let target = ScanTarget {
+                                        mcu_w,
+                                        total_mcus,
+                                        scan_comps: &scan_comps,
+                                        hts: &scan_hts,
+                                        qts: &scan_qts,
+                                        planes: &ptrs,
+                                        scale_shift,
+                                        max_k,
+                                    };
+                                    let target_ref = &target;
                                     let ok_all = std::sync::atomic::AtomicBool::new(true);
                                     crate::pool::parallel_for(n_segs, |seg_i| {
                                         let mut lbr = JpegBitReader::new(input, seg_ref[seg_i]);
                                         let mut dc_preds = [0i32; 4];
                                         let m_start = seg_i * restart_interval;
                                         let m_end = (m_start + restart_interval).min(total_mcus);
-                                        for mi in m_start..m_end {
-                                            let my = mi / mcu_w;
-                                            let mx = mi - my * mcu_w;
-                                            for (si, &ci) in scan_c_ref.iter().enumerate() {
-                                                let (dc_ht, ac_ht) = hts_ref[si];
-                                                let qt = qts_ref[si];
-                                                let (base_ptr, pw, hs, vs) = ptrs_ref[ci];
-                                                let mut dc_pred = dc_preds[ci];
-                                                for vy in 0..vs {
-                                                    let by = my * vs + vy;
-                                                    for hx in 0..hs {
-                                                        let bx = mx * hs + hx;
-                                                        let mut deq = [0i32; 64];
-                                                        let Ok(t) = dc_ht.decode(&mut lbr) else {
-                                                            ok_all.store(false, std::sync::atomic::Ordering::Relaxed);
-                                                            return;
-                                                        };
-                                                        if t > 15 {
-                                                            ok_all.store(false, std::sync::atomic::Ordering::Relaxed);
-                                                            return;
-                                                        }
-                                                        let Ok(diff) = lbr.receive_extend(t as u32) else {
-                                                            ok_all.store(false, std::sync::atomic::Ordering::Relaxed);
-                                                            return;
-                                                        };
-                                                        dc_pred += diff;
-                                                        deq[0] = dc_pred * qt[0];
-                                                        let mut k = 1usize;
-                                                        while k < 64 {
-                                                            if lbr.bits < 16 {
-                                                                lbr.refill();
-                                                            }
-                                                            let fv = ac_ht.fast_ac[(lbr.buf >> (64 - FAST_HUFF_BITS)) as usize];
-                                                            if fv != 0 {
-                                                                lbr.consume((fv & 0x0f) as u32);
-                                                                if (fv & 0x100) != 0 { break; }
-                                                                k += ((fv >> 4) & 0x0f) as usize;
-                                                                if k >= 64 { break; }
-                                                                if k <= max_k {
-                                                                    let zz = ZIGZAG[k];
-                                                                    deq[zz] = (fv >> 9) * qt[zz];
-                                                                }
-                                                                k += 1;
-                                                                continue;
-                                                            }
-                                                            let Ok(rs) = ac_ht.decode(&mut lbr) else {
-                                                                ok_all.store(false, std::sync::atomic::Ordering::Relaxed);
-                                                                return;
-                                                            };
-                                                            let r = (rs >> 4) as usize;
-                                                            let s = (rs & 0x0f) as u32;
-                                                            if s == 0 {
-                                                                if r == 15 { k += 16; } else { break; }
-                                                            } else {
-                                                                k += r;
-                                                                if k >= 64 { break; }
-                                                                if k <= max_k {
-                                                                    let Ok(v) = lbr.receive_extend(s) else {
-                                                                        ok_all.store(false, std::sync::atomic::Ordering::Relaxed);
-                                                                        return;
-                                                                    };
-                                                                    let zz = ZIGZAG[k];
-                                                                    deq[zz] = v * qt[zz];
-                                                                } else if lbr.read_bits(s).is_err() {
-                                                                    ok_all.store(false, std::sync::atomic::Ordering::Relaxed);
-                                                                    return;
-                                                                }
-                                                                k += 1;
-                                                            }
-                                                        }
-                                                        unsafe {
-                                                            match scale_shift {
-                                                                0 => {
-                                                                    let pix = idct_8x8(&deq);
-                                                                    for y in 0..8 {
-                                                                        let dst = (base_ptr as *mut u8).add((by * 8 + y) * pw + bx * 8);
-                                                                        std::ptr::copy_nonoverlapping(pix.as_ptr().add(y * 8), dst, 8);
-                                                                    }
-                                                                }
-                                                                1 => {
-                                                                    let pix = idct_box_4x4(&deq);
-                                                                    for y in 0..4 {
-                                                                        let dst = (base_ptr as *mut u8).add((by * 4 + y) * pw + bx * 4);
-                                                                        std::ptr::copy_nonoverlapping(pix.as_ptr().add(y * 4), dst, 4);
-                                                                    }
-                                                                }
-                                                                _ => {
-                                                                    let pix = idct_box_2x2(&deq);
-                                                                    for y in 0..2 {
-                                                                        let dst = (base_ptr as *mut u8).add((by * 2 + y) * pw + bx * 2);
-                                                                        std::ptr::copy_nonoverlapping(pix.as_ptr().add(y * 2), dst, 2);
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                dc_preds[ci] = dc_pred;
-                                            }
+                                        if !decode_mcus_into_planes(&mut lbr, &mut dc_preds, m_start, m_end, target_ref) {
+                                            ok_all.store(false, std::sync::atomic::Ordering::Relaxed);
                                         }
                                     });
                                     if ok_all.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1047,6 +1500,64 @@ fn decode_jpeg_inner(
                                         br.pos = scan_p;
                                         did_stream = true;
                                     }
+                                }
+                            }
+                        }
+
+                        // No restart markers: readers started in the middle of the data fall into
+                        // step by themselves (see `decode_scan_speculative`).
+                        let scan_mode = SCAN_MODE.with(|m| m.get());
+                        if !did_stream
+                            && scan_comps.len() == comps.len()
+                            && scan_comps.len() <= 4
+                            && restart_interval == 0
+                            && total_mcus >= 2048
+                            && match scan_mode {
+                                0 => crate::pool::num_threads() >= 4 && crate::pool::idle_workers() >= 3,
+                                1 => false,
+                                _ => crate::pool::num_threads() >= 2,
+                            }
+                        {
+                            if let Some(scan_end) = find_scan_end(input, pos).filter(|&e| e >= pos + 64 * 1024) {
+                                let mut seq: Vec<McuBlock<'_>> = Vec::new();
+                                for (si, &ci) in scan_comps.iter().enumerate() {
+                                    for _ in 0..comps[ci].h_samp * comps[ci].v_samp {
+                                        seq.push(McuBlock {
+                                            ci,
+                                            dc: scan_hts[si].0,
+                                            ac: scan_hts[si].1,
+                                        });
+                                    }
+                                }
+                                // Every MCU writes its own blocks: the planes need no initial value
+                                // (and their pages are first touched by the workers, in parallel).
+                                let mut spl: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(comps.len());
+                                let mut ptrs: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(comps.len());
+                                for comp in &comps {
+                                    let pw = comp.blocks_w * blk;
+                                    let ph = comp.blocks_h * blk;
+                                    let mut plane: Vec<u8> = Vec::with_capacity(pw * ph);
+                                    unsafe {
+                                        plane.set_len(pw * ph);
+                                    }
+                                    ptrs.push((plane.as_mut_ptr() as usize, pw, comp.h_samp, comp.v_samp));
+                                    spl.push((pw, ph, plane));
+                                }
+                                let target = ScanTarget {
+                                    mcu_w,
+                                    total_mcus,
+                                    scan_comps: &scan_comps,
+                                    hts: &scan_hts,
+                                    qts: &scan_qts,
+                                    planes: &ptrs,
+                                    scale_shift,
+                                    max_k,
+                                };
+                                if decode_scan_speculative(input, pos, scan_end, &seq, &target) {
+                                    SCAN_WAS_PARALLEL.with(|m| m.set(true));
+                                    streamed_planes = Some(spl);
+                                    br.pos = scan_end;
+                                    did_stream = true;
                                 }
                             }
                         }
@@ -1064,25 +1575,128 @@ fn decode_jpeg_inner(
                                 let ph = comp.blocks_h * blk;
                                 spl.push((pw, ph, vec![128u8; pw * ph]));
                             }
-                            let use_batched_par_idct = scale_shift == 0
-                                && mcu_h >= 32
-                                && total_mcus >= 1024
+                            // Large images go through a two-stage pipeline: this thread only reads
+                            // the entropy-coded data (inherently serial) into small batches of raw
+                            // coefficients, and each finished batch is handed to the pool for
+                            // dequantisation and inverse transform while the next one is being read.
+                            let mut mcu_blks = 0usize;
+                            let mut comp_blk_off = [0usize; 4];
+                            for (si, &ci) in scan_comps.iter().enumerate() {
+                                comp_blk_off[si.min(3)] = mcu_blks;
+                                mcu_blks += comps[ci].h_samp * comps[ci].v_samp;
+                            }
+                            let row_blks = mcu_w * mcu_blks;
+                            let use_pipeline = scan_comps.len() <= 4
+                                && mcu_h >= 8
+                                && total_mcus.saturating_mul(mcu_blks) >= 2048
                                 && crate::pool::available_threads() >= 2;
-                            if use_batched_par_idct {
-                                const BATCH_ROWS: usize = 16;
-                                let mut mcu_blks = 0usize;
-                                let mut comp_blk_off = [0usize; 4];
-                                for (si, &ci) in scan_comps.iter().enumerate() {
-                                    comp_blk_off[si] = mcu_blks;
-                                    mcu_blks += comps[ci].h_samp * comps[ci].v_samp;
-                                }
-                                let row_blks = mcu_w * mcu_blks;
-                                let mut batch_buf: Vec<[i16; 64]> =
-                                    vec![[0i16; 64]; BATCH_ROWS * row_blks];
+                            if use_pipeline {
+                                // Natural-order coefficients kept per block: every one at full size,
+                                // rows 0..=6 for the half-size transform (zigzag 0..=27) and rows
+                                // 0..=2 for the quarter-size one (zigzag 0..=5).
+                                let stride: usize = match scale_shift {
+                                    0 => 64,
+                                    1 => 56,
+                                    _ => 24,
+                                };
+                                let batch_rows = (8192 / row_blks.max(1)).clamp(2, 32);
+                                let batch_len = batch_rows * row_blks * stride;
+                                let mut batch_a: Vec<i16> = vec![0i16; batch_len];
+                                let mut batch_b: Vec<i16> = vec![0i16; batch_len];
+                                let batch_ptrs =
+                                    [batch_a.as_mut_ptr() as usize, batch_b.as_mut_ptr() as usize];
+                                let batch_my0 = [
+                                    std::sync::atomic::AtomicUsize::new(0),
+                                    std::sync::atomic::AtomicUsize::new(0),
+                                ];
+                                let ptrs: Vec<(usize, usize, usize, usize)> = comps
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(ci, c)| {
+                                        (spl[ci].2.as_mut_ptr() as usize, spl[ci].0, c.h_samp, c.v_samp)
+                                    })
+                                    .collect();
+                                let qts_ref = &scan_qts;
+                                let sc_ref = &scan_comps;
+                                let ptrs_ref = &ptrs;
+                                let my0_ref = &batch_my0;
+                                // One MCU row of batch `which`: every block is written to its own
+                                // place in the component planes.
+                                let transform_row = |which: usize, dmy: usize| {
+                                    let my = my0_ref[which].load(std::sync::atomic::Ordering::Acquire) + dmy;
+                                    let coefs = batch_ptrs[which] as *const i16;
+                                    let row_base = dmy * row_blks;
+                                    for mx in 0..mcu_w {
+                                        let mcu_base = row_base + mx * mcu_blks;
+                                        for (si, &ci) in sc_ref.iter().enumerate() {
+                                            let qt = qts_ref[si];
+                                            let (base_ptr, pw, hs, vs) = ptrs_ref[ci];
+                                            let mut b_i = mcu_base + comp_blk_off[si];
+                                            for vy in 0..vs {
+                                                let by = my * vs + vy;
+                                                for hx in 0..hs {
+                                                    let bx = mx * hs + hx;
+                                                    let src = unsafe {
+                                                        std::slice::from_raw_parts(coefs.add(b_i * stride), stride)
+                                                    };
+                                                    let mut deq = [0i32; 64];
+                                                    for i in 0..stride {
+                                                        deq[i] = (src[i] as i32) * qt[i];
+                                                    }
+                                                    unsafe {
+                                                        match scale_shift {
+                                                            0 => {
+                                                                let pix = idct_8x8(&deq);
+                                                                for y in 0..8 {
+                                                                    let dst = (base_ptr as *mut u8).add((by * 8 + y) * pw + bx * 8);
+                                                                    std::ptr::copy_nonoverlapping(pix.as_ptr().add(y * 8), dst, 8);
+                                                                }
+                                                            }
+                                                            1 => {
+                                                                let pix = idct_box_4x4(&deq);
+                                                                for y in 0..4 {
+                                                                    let dst = (base_ptr as *mut u8).add((by * 4 + y) * pw + bx * 4);
+                                                                    std::ptr::copy_nonoverlapping(pix.as_ptr().add(y * 4), dst, 4);
+                                                                }
+                                                            }
+                                                            _ => {
+                                                                let pix = idct_box_2x2(&deq);
+                                                                for y in 0..2 {
+                                                                    let dst = (base_ptr as *mut u8).add((by * 2 + y) * pw + bx * 2);
+                                                                    std::ptr::copy_nonoverlapping(pix.as_ptr().add(y * 2), dst, 2);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    b_i += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                };
+                                let run_a = |dmy: usize| transform_row(0, dmy);
+                                let run_b = |dmy: usize| transform_row(1, dmy);
+                                // Declared after everything the jobs borrow: an early return joins
+                                // them before the batches and the planes go away.
+                                let mut job_a: Option<crate::pool::Fork<'_>> = None;
+                                let mut job_b: Option<crate::pool::Fork<'_>> = None;
                                 let mut dc_preds = [0i32; 4];
                                 let mut my0 = 0usize;
+                                let mut batch_no = 0usize;
+                                #[cfg(feature = "trace")]
+                                let _trace_scan = crate::trace::Phase::new("jpeg: scan (entropy + pipeline)");
                                 while my0 < mcu_h {
-                                    let rows_this = (mcu_h - my0).min(BATCH_ROWS);
+                                    let which = batch_no & 1;
+                                    // The batch is free again once the pool has finished with it.
+                                    if which == 0 {
+                                        job_a = None;
+                                    } else {
+                                        job_b = None;
+                                    }
+                                    let rows_this = (mcu_h - my0).min(batch_rows);
+                                    let batch_buf: &mut [i16] = unsafe {
+                                        std::slice::from_raw_parts_mut(batch_ptrs[which] as *mut i16, batch_len)
+                                    };
                                     for dmy in 0..rows_this {
                                         let row_base = dmy * row_blks;
                                         for mx in 0..mcu_w {
@@ -1096,67 +1710,67 @@ fn decode_jpeg_inner(
                                             let mcu_base = row_base + mx * mcu_blks;
                                             for (si, &ci) in scan_comps.iter().enumerate() {
                                                 let (dc_ht, ac_ht) = scan_hts[si];
-                                                let hs = comps[ci].h_samp;
-                                                let vs = comps[ci].v_samp;
+                                                let n_blocks = comps[ci].h_samp * comps[ci].v_samp;
                                                 let mut dc_pred = dc_preds[ci];
-                                                let mut b_i = mcu_base + comp_blk_off[si];
-                                                for _vy in 0..vs {
-                                                    for _hx in 0..hs {
-                                                        let blk_dst = &mut batch_buf[b_i];
-                                                        *blk_dst = [0i16; 64];
-                                                        let t = dc_ht.decode(&mut br)? as u32;
-                                                        if t > 15 {
-                                                            return Err(PdfError::Syntax(
-                                                                "jpeg: bad DC cat".into(),
-                                                            ));
+                                                let b0 = mcu_base + comp_blk_off[si];
+                                                for b_i in b0..b0 + n_blocks {
+                                                    let blk_dst = &mut batch_buf[b_i * stride..(b_i + 1) * stride];
+                                                    blk_dst.fill(0);
+                                                    let t = dc_ht.decode(&mut br)? as u32;
+                                                    if t > 15 {
+                                                        return Err(PdfError::Syntax(
+                                                            "jpeg: bad DC cat".into(),
+                                                        ));
+                                                    }
+                                                    let diff = br.receive_extend(t)?;
+                                                    dc_pred += diff;
+                                                    blk_dst[0] = dc_pred
+                                                        .clamp(i16::MIN as i32, i16::MAX as i32)
+                                                        as i16;
+                                                    let mut k = 1usize;
+                                                    while k < 64 {
+                                                        if br.bits < 16 {
+                                                            br.refill();
                                                         }
-                                                        let diff = br.receive_extend(t)?;
-                                                        dc_pred += diff;
-                                                        blk_dst[0] = dc_pred
-                                                            .clamp(i16::MIN as i32, i16::MAX as i32)
-                                                            as i16;
-                                                        let mut k = 1usize;
-                                                        while k < 64 {
-                                                            if br.bits < 16 {
-                                                                br.refill();
+                                                        let fv = ac_ht.fast_ac
+                                                            [(br.buf >> (64 - FAST_HUFF_BITS)) as usize];
+                                                        if fv != 0 {
+                                                            br.consume((fv & 0x0f) as u32);
+                                                            if (fv & 0x100) != 0 {
+                                                                break;
                                                             }
-                                                            let fv = ac_ht.fast_ac
-                                                                [(br.buf >> (64 - FAST_HUFF_BITS))
-                                                                    as usize];
-                                                            if fv != 0 {
-                                                                br.consume((fv & 0x0f) as u32);
-                                                                if (fv & 0x100) != 0 {
-                                                                    break;
-                                                                }
-                                                                k += ((fv >> 4) & 0x0f) as usize;
-                                                                if k >= 64 {
-                                                                    break;
-                                                                }
-                                                                blk_dst[ZIGZAG[k]] =
-                                                                    (fv >> 9) as i16;
-                                                                k += 1;
-                                                                continue;
+                                                            k += ((fv >> 4) & 0x0f) as usize;
+                                                            if k >= 64 {
+                                                                break;
                                                             }
-                                                            let rs = ac_ht.decode(&mut br)?;
-                                                            let r = (rs >> 4) as usize;
-                                                            let s = (rs & 0x0f) as u32;
-                                                            if s == 0 {
-                                                                if r == 15 {
-                                                                    k += 16;
-                                                                } else {
-                                                                    break;
-                                                                }
+                                                            if k <= max_k {
+                                                                blk_dst[ZIGZAG[k]] = (fv >> 9) as i16;
+                                                            }
+                                                            k += 1;
+                                                            continue;
+                                                        }
+                                                        let rs = ac_ht.decode(&mut br)?;
+                                                        let r = (rs >> 4) as usize;
+                                                        let s = (rs & 0x0f) as u32;
+                                                        if s == 0 {
+                                                            if r == 15 {
+                                                                k += 16;
                                                             } else {
-                                                                k += r;
-                                                                if k >= 64 {
-                                                                    break;
-                                                                }
+                                                                break;
+                                                            }
+                                                        } else {
+                                                            k += r;
+                                                            if k >= 64 {
+                                                                break;
+                                                            }
+                                                            if k <= max_k {
                                                                 blk_dst[ZIGZAG[k]] =
                                                                     br.receive_extend(s)? as i16;
-                                                                k += 1;
+                                                            } else {
+                                                                let _ = br.read_bits(s)?;
                                                             }
+                                                            k += 1;
                                                         }
-                                                        b_i += 1;
                                                     }
                                                 }
                                                 dc_preds[ci] = dc_pred;
@@ -1164,57 +1778,17 @@ fn decode_jpeg_inner(
                                             mcu_idx += 1;
                                         }
                                     }
-                                    // Parallel 10-core IDCT of all `rows_this` MCU rows right out of L2 cache!
-                                    let ptrs: Vec<(usize, usize, usize, usize)> = comps
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(ci, c)| {
-                                            (spl[ci].2.as_mut_ptr() as usize, spl[ci].0, c.h_samp, c.v_samp)
-                                        })
-                                        .collect();
-                                    let buf_ref = &batch_buf;
-                                    let qts_ref = &scan_qts;
-                                    let sc_ref = &scan_comps;
-                                    let ptrs_ref = &ptrs;
-                                    let cbo = comp_blk_off;
-                                    crate::pool::parallel_for(rows_this, |dmy| {
-                                        let my = my0 + dmy;
-                                        let row_base = dmy * row_blks;
-                                        for mx in 0..mcu_w {
-                                            let mcu_base = row_base + mx * mcu_blks;
-                                            for (si, &ci) in sc_ref.iter().enumerate() {
-                                                let qt = qts_ref[si];
-                                                let (base_ptr, pw, hs, vs) = ptrs_ref[ci];
-                                                let mut b_i = mcu_base + cbo[si];
-                                                for vy in 0..vs {
-                                                    let by = my * vs + vy;
-                                                    for hx in 0..hs {
-                                                        let bx = mx * hs + hx;
-                                                        let src = &buf_ref[b_i];
-                                                        let mut deq = [0i32; 64];
-                                                        for i in 0..64 {
-                                                            deq[i] = (src[i] as i32) * qt[i];
-                                                        }
-                                                        let pix = idct_8x8(&deq);
-                                                        unsafe {
-                                                            for y in 0..8 {
-                                                                let dst = (base_ptr as *mut u8)
-                                                                    .add((by * 8 + y) * pw + bx * 8);
-                                                                std::ptr::copy_nonoverlapping(
-                                                                    pix.as_ptr().add(y * 8),
-                                                                    dst,
-                                                                    8,
-                                                                );
-                                                            }
-                                                        }
-                                                        b_i += 1;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    });
+                                    batch_my0[which].store(my0, std::sync::atomic::Ordering::Release);
+                                    if which == 0 {
+                                        job_a = Some(crate::pool::fork(rows_this, &run_a));
+                                    } else {
+                                        job_b = Some(crate::pool::fork(rows_this, &run_b));
+                                    }
                                     my0 += rows_this;
+                                    batch_no += 1;
                                 }
+                                drop(job_a);
+                                drop(job_b);
                             } else {
                             let mut dc_preds = [0i32; 4];
                             for my in 0..mcu_h {
@@ -1802,6 +2376,8 @@ fn decode_jpeg_inner(
         }
     };
 
+    #[cfg(feature = "trace")]
+    let _trace_conv = crate::trace::Phase::new("jpeg: planes -> pixels");
     if out_w * out_h >= 100_000 && out_h >= 32 {
         let n_threads = crate::pool::available_threads().min(out_h);
         let rows_per = (out_h + n_threads - 1) / n_threads;

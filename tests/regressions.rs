@@ -380,6 +380,125 @@ fn build_progressive_jpeg(width: u16, height: u16, components: u8) -> Vec<u8> {
 
 // --- Minimal TrueType builder ---
 
+/// Baseline JPEG (4:2:0, three components, flat quantisation, no restart markers) with its own
+/// small Huffman tables, different for luminance and chrominance. The coefficients come from a
+/// deterministic generator: what matters is that the entropy-coded data is valid and long.
+fn build_baseline_jpeg(width: u16, height: u16, seed: u32) -> Vec<u8> {
+    // (code lengths count for 1..=16, symbols in code order)
+    fn table(counts: [u8; 16], symbols: &[u8]) -> ([u8; 16], Vec<u8>, Vec<(u16, u8)>) {
+        let mut codes = vec![(0u16, 0u8); 256];
+        let mut code = 0u16;
+        let mut k = 0usize;
+        for (l, &c) in counts.iter().enumerate() {
+            for _ in 0..c {
+                codes[symbols[k] as usize] = (code, l as u8 + 1);
+                code += 1;
+                k += 1;
+            }
+            code <<= 1;
+        }
+        (counts, symbols.to_vec(), codes)
+    }
+    let dc_syms: Vec<u8> = (0..9).collect();
+    let mut ac_syms: Vec<u8> = vec![0x00, 0xf0];
+    for run in 0..4u8 {
+        for size in 1..=4u8 {
+            ac_syms.push((run << 4) | size);
+        }
+    }
+    let dc_y = table([0, 1, 3, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &dc_syms);
+    let dc_c = table([0, 2, 2, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &dc_syms);
+    let ac_y = table([0, 1, 2, 3, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &ac_syms);
+    let ac_c = table([0, 1, 1, 4, 6, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &ac_syms);
+
+    let mut out = vec![0xff, 0xd8];
+    out.extend_from_slice(&[0xff, 0xdb, 0x00, 0x43, 0x00]);
+    out.extend_from_slice(&[8u8; 64]);
+    out.extend_from_slice(&[0xff, 0xc0, 0x00, 17, 8]);
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0]);
+    for (id, t) in [(0x00u8, &dc_y), (0x01, &dc_c), (0x10, &ac_y), (0x11, &ac_c)] {
+        out.extend_from_slice(&[0xff, 0xc4]);
+        out.extend_from_slice(&((2 + 1 + 16 + t.1.len()) as u16).to_be_bytes());
+        out.push(id);
+        out.extend_from_slice(&t.0);
+        out.extend_from_slice(&t.1);
+    }
+    out.extend_from_slice(&[0xff, 0xda, 0x00, 12, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0]);
+
+    let mut acc = 0u64;
+    let mut nbits = 0u32;
+    let mut put = |out: &mut Vec<u8>, code: u32, len: u32| {
+        acc = (acc << len) | code as u64;
+        nbits += len;
+        while nbits >= 8 {
+            let b = (acc >> (nbits - 8)) as u8;
+            out.push(b);
+            if b == 0xff {
+                out.push(0x00);
+            }
+            nbits -= 8;
+        }
+    };
+    let mut state = seed.wrapping_mul(2654435761).max(1);
+    let mut rnd = move |n: u32| -> u32 {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        (state >> 8) % n
+    };
+    let magnitude = |v: i32| -> (u32, u32) {
+        let size = 32 - (v.unsigned_abs()).leading_zeros();
+        let bits = if v < 0 { (v - 1) as u32 & ((1 << size) - 1) } else { v as u32 };
+        (size, bits)
+    };
+    let mcus = ((width as usize + 15) / 16) * ((height as usize + 15) / 16);
+    let mut pred = [0i32; 3];
+    for _ in 0..mcus {
+        for (comp, blocks) in [(0usize, 4), (1, 1), (2, 1)] {
+            let (dc, ac) = if comp == 0 { (&dc_y, &ac_y) } else { (&dc_c, &ac_c) };
+            for _ in 0..blocks {
+                let target = (rnd(161) as i32 - 80).clamp(pred[comp] - 100, pred[comp] + 100);
+                let diff = target - pred[comp];
+                pred[comp] = target;
+                let (size, bits) = if diff == 0 { (0, 0) } else { magnitude(diff) };
+                let (code, len) = dc.2[size as usize];
+                put(&mut out, code as u32, len as u32);
+                put(&mut out, bits, size);
+                let mut k = 1usize;
+                for _ in 0..rnd(8) {
+                    if rnd(40) == 0 && k + 16 < 63 {
+                        let (code, len) = ac.2[0xf0];
+                        put(&mut out, code as u32, len as u32);
+                        k += 16;
+                    }
+                    let run = rnd(4) as usize;
+                    if k + run > 63 {
+                        break;
+                    }
+                    let mut v = rnd(15) as i32 + 1;
+                    if rnd(2) == 0 {
+                        v = -v;
+                    }
+                    let (size, bits) = magnitude(v);
+                    let (code, len) = ac.2[(run << 4) | size as usize];
+                    put(&mut out, code as u32, len as u32);
+                    put(&mut out, bits, size);
+                    k += run + 1;
+                }
+                if k < 64 {
+                    let (code, len) = ac.2[0x00];
+                    put(&mut out, code as u32, len as u32);
+                }
+            }
+        }
+    }
+    put(&mut out, 0x7f, 7);
+    out.extend_from_slice(&[0xff, 0xd9]);
+    out
+}
+
 fn pad4(mut v: Vec<u8>) -> Vec<u8> {
     while v.len() % 4 != 0 {
         v.push(0);
@@ -1555,4 +1674,36 @@ fn regression_rotated_image_interpolates_each_texture_axis_on_its_own() {
     assert!(black <= 10, "upper (black) row is smeared near the row boundary: {black}");
     assert!(white >= 245, "lower (white) row is smeared near the row boundary: {white}");
     assert!(at(0.5, 0.9) <= 5 && at(0.5, 0.1) >= 250);
+}
+
+/// A baseline JPEG without restart markers is read by several readers at once, each started in
+/// the middle of the entropy-coded data and trusted only from where it meets the previous one.
+/// Whatever the data, the picture must be the one that reading it in order gives.
+#[test]
+fn regression_jpeg_parallel_entropy_readers_match_in_order_decoding() {
+    use solstice_pdf::filter::jpeg::decode_jpeg_probe;
+    let jpg = build_baseline_jpeg(1024, 768, 7);
+    assert!(jpg.len() > 80 * 1024, "the scan must be long enough to be split: {} bytes", jpg.len());
+    let many_cores = solstice_pdf::pool::available_threads() >= 2;
+    for shift in 0..=2usize {
+        let (w0, h0, n0, in_order, par0) = decode_jpeg_probe(&jpg, shift, false).expect("in order");
+        let (w1, h1, n1, parallel, par1) = decode_jpeg_probe(&jpg, shift, true).expect("parallel");
+        assert!(!par0);
+        assert!(par1 || !many_cores, "the parallel readers should have decoded this scan (shift {shift})");
+        assert_eq!((w0, h0, n0), (w1, h1, n1));
+        assert_eq!((w0, h0, n0), (1024 >> shift, 768 >> shift, 3));
+        assert!(in_order == parallel, "parallel readers changed the picture at shift {shift}");
+        // Not a flat picture: the generator really produced detail to get wrong.
+        assert!(in_order.iter().any(|&v| v < 96) && in_order.iter().any(|&v| v > 160));
+    }
+    // Damaged data in several places: same pixels or same refusal as in order.
+    for (k, at) in [jpg.len() / 3, jpg.len() / 2, jpg.len() * 4 / 5].into_iter().enumerate() {
+        let mut bad = jpg.clone();
+        for d in 0..6 {
+            bad[at + d * 7] = bad[at + d * 7].wrapping_mul(31).wrapping_add(k as u8 * 17 + 5) & 0x7f;
+        }
+        let a = decode_jpeg_probe(&bad, 0, false).map(|r| r.3).ok();
+        let b = decode_jpeg_probe(&bad, 0, true).map(|r| r.3).ok();
+        assert!(a == b, "damaged data at byte {at}: parallel readers and in-order reading disagree");
+    }
 }
