@@ -3456,11 +3456,10 @@ fn inflate_raw_parallel_chunks(input: &[u8], max_out: usize, n_threads: usize) -
     Ok(out_chunks)
 }
 
-/// A wave of chunks being inflated speculatively by the pool (see `inflate_zlib_wave_pooled`).
+/// A wave of chunks being inflated speculatively in the background while the resolved current wave
+/// is interpreted (`on_wave`), filling every serial section and E-core barrier tail with useful work.
 struct SpecWave<'p> {
-    /// Dropped first: that joins the job, before the closure it runs goes away.
     job: Option<crate::pool::Fork<'p>>,
-    /// Boxed twice so the pool can hold a thin pointer that stays put when this struct moves.
     #[allow(dead_code, clippy::type_complexity)]
     run: Box<Box<dyn Fn(usize) + Sync + 'p>>,
     #[allow(clippy::type_complexity)]
@@ -3469,9 +3468,6 @@ struct SpecWave<'p> {
 }
 
 impl<'p> SpecWave<'p> {
-    /// Opens the job that inflates chunks `w_start..w_end` (bit offsets in `starts`) into `bufs`.
-    /// With `known_first` the first chunk continues the stream exactly (from `first_win`, the 32 KB
-    /// before it, if it is not the start); the others start blind.
     #[allow(clippy::too_many_arguments)]
     fn start(
         payload: &'p [u8],
@@ -3482,17 +3478,41 @@ impl<'p> SpecWave<'p> {
         known_first: bool,
         first_win: Option<[u8; 32768]>,
         max_out: usize,
-        bufs: Vec<Vec<u8>>,
+        mut popped_desc: Vec<Vec<u8>>,
     ) -> Self {
         let k = starts.len();
         let b_len = w_end - w_start;
-        let in_bufs: Vec<std::sync::Mutex<Vec<u8>>> = bufs.into_iter().map(std::sync::Mutex::new).collect();
+        let mut order: Vec<usize> = (0..b_len).collect();
+        let bits_of = |ci: usize| {
+            if ci + 1 < k { starts[ci + 1] } else { total_bits }.saturating_sub(starts[ci])
+        };
+        order.sort_unstable_by(|&a, &b| bits_of(w_start + b).cmp(&bits_of(w_start + a)));
+
+        // Match largest recycled buffers (`~15 MB` `u16`) to largest `j >= 1` chunks, and smallest
+        // buffer (`~7.5 MB` `u8`) to `j == 0` when `known_first` is true!
+        let mut assigned_bufs: Vec<Vec<u8>> = (0..b_len).map(|_| Vec::new()).collect();
+        let small_buf_for_first = if known_first && b_len > 1 {
+            popped_desc.pop()
+        } else {
+            None
+        };
+        let mut pop_iter = popped_desc.into_iter();
+        for &j in &order {
+            if j == 0 && small_buf_for_first.is_some() {
+                continue;
+            }
+            if let Some(b) = pop_iter.next() {
+                assigned_bufs[j] = b;
+            }
+        }
+        if let Some(sb) = small_buf_for_first {
+            assigned_bufs[0] = sb;
+        }
+
+        let in_bufs: Vec<std::sync::Mutex<Vec<u8>>> =
+            assigned_bufs.into_iter().map(std::sync::Mutex::new).collect();
         let slots: std::sync::Arc<Vec<std::sync::Mutex<Option<Result<InplaceSpecChunk>>>>> =
             std::sync::Arc::new((0..b_len).map(|_| std::sync::Mutex::new(None)).collect());
-        // Longest chunks first, so the slow cores are not left with one at the end.
-        let mut order: Vec<usize> = (0..b_len).collect();
-        let bits_of = |ci: usize| if ci + 1 < k { starts[ci + 1] } else { total_bits }.saturating_sub(starts[ci]);
-        order.sort_unstable_by(|&a, &b| bits_of(w_start + b).cmp(&bits_of(w_start + a)));
         let slots_in = slots.clone();
         let run: Box<Box<dyn Fn(usize) + Sync + 'p>> = Box::new(Box::new(move |oi: usize| {
             let j = order[oi];
@@ -3520,7 +3540,6 @@ impl<'p> SpecWave<'p> {
             };
             *slots_in[j].lock().unwrap() = Some(res);
         }));
-        // The closure lives on the heap until `self.run` is dropped, after `self.job`.
         let f: &'p Box<dyn Fn(usize) + Sync + 'p> =
             unsafe { &*(&*run as *const Box<dyn Fn(usize) + Sync + 'p>) };
         let job = Some(crate::pool::fork(b_len, f));
@@ -3532,7 +3551,6 @@ impl<'p> SpecWave<'p> {
         }
     }
 
-    /// Waits for the wave (helping with it) and hands over one result per chunk.
     #[allow(clippy::type_complexity)]
     fn finish(self) -> Vec<std::sync::Mutex<Option<Result<InplaceSpecChunk>>>> {
         let SpecWave { job, run, slots, .. } = self;
@@ -3637,8 +3655,8 @@ where
         return on_wave(&mut cks, &mut recycle, true);
     }
 
-    // Reusable chunk buffer pool across all waves (eliminates 960 MB of kernel page faults & munmaps!)
-    let mut buf_pool: Vec<Vec<u8>> = Vec::with_capacity(wave_n + 8);
+    // Reusable chunk buffer pool across all waves (holds 2 waves of buffers for zero-fault pipelining!)
+    let mut buf_pool: Vec<Vec<u8>> = Vec::with_capacity(wave_n * 2 + 8);
     let mut recycle_bin: Vec<Vec<u8>> = Vec::with_capacity(wave_n);
     let mut win = [0u8; 32768];
     let mut win_len = 0usize;
@@ -3653,15 +3671,15 @@ where
         let w_end = (w_start + wave_n).min(k);
         let b_len = w_end - w_start;
 
-        // This wave was started while the previous one was being consumed, unless it is the first
-        // (or the previous one ended somewhere unexpected).
         #[cfg(feature = "trace")]
         let trace_spec = crate::trace::Phase::new("wave: speculative inflate (wait)");
         let wave = match pending.take() {
             Some(wv) if wv.w_start == w_start => wv,
             _ => {
                 let known_first = prev_hit_stop && (w_start == 0 || win_len == 32768);
-                let bufs: Vec<Vec<u8>> = (0..b_len).map(|_| buf_pool.pop().unwrap_or_default()).collect();
+                buf_pool.sort_unstable_by_key(|v| v.capacity());
+                let bufs: Vec<Vec<u8>> =
+                    (0..b_len).map(|_| buf_pool.pop().unwrap_or_default()).collect();
                 SpecWave::start(
                     payload,
                     &active_starts,
@@ -3770,29 +3788,10 @@ where
 
         #[cfg(feature = "trace")]
         drop(trace_chain);
-        // The window the next wave starts from is known now: the pool begins on that wave at once
-        // and goes on with it while this one is resolved and consumed. Each phase used to wait
-        // for its slowest chunk with most cores idle.
-        if w_end < k && !prev_hit_bfinal {
-            let next_end = (w_end + wave_n).min(k);
-            let known_first = prev_hit_stop && win_len == 32768;
-            let bufs: Vec<Vec<u8>> = (0..next_end - w_end).map(|_| buf_pool.pop().unwrap_or_default()).collect();
-            pending = Some(SpecWave::start(
-                payload,
-                &active_starts,
-                total_bits,
-                w_end,
-                next_end,
-                known_first,
-                if known_first { Some(win) } else { None },
-                max_out,
-                bufs,
-            ));
-        }
         #[cfg(feature = "trace")]
         let trace_res = crate::trace::Phase::new("wave: resolve u16 -> u8");
-        // Resolve `u16 -> u8` IN-PLACE in parallel using LPT scheduling (largest chunks first!)
-        // so P-cores grab the largest chunks immediately and E-cores never stall the tail!
+        // Resolve `u16 -> u8` IN-PLACE across all 10 undivided cores using LPT scheduling
+        // (largest chunks first) and a per-thread reusable 64 KB LUT (zero heap allocations!).
         if !to_resolve.is_empty() {
             let mut ptrs: Vec<usize> = Vec::with_capacity(to_resolve.len());
             let mut order: Vec<usize> = (0..to_resolve.len()).collect();
@@ -3809,38 +3808,43 @@ where
                 let base = ptrs_ref[ri] as *mut u8;
                 let sp = unsafe { (base as *const u16).add(32768) };
                 let dp = base;
-                // One table lookup per symbol, no branches: a literal maps to itself and a marker
-                // (`0x8000 | k`) to byte `k` of the window this chunk started with. In these streams
-                // a fifth to a half of the symbols are markers, spread over most groups of eight.
-                let mut lut = vec![0u8; 65536];
-                for (v, l) in lut[..256].iter_mut().enumerate() {
-                    *l = v as u8;
+                thread_local! {
+                    static WAVE_RESOLVE_LUT: std::cell::RefCell<Box<[u8]>> = std::cell::RefCell::new({
+                        let mut b = vec![0u8; 65536].into_boxed_slice();
+                        for j in 0..256usize {
+                            b[j] = j as u8;
+                        }
+                        b
+                    });
                 }
-                lut[32768..].copy_from_slice(&ew[..]);
-                let lp = lut.as_ptr();
-                let mut i = 0usize;
-                unsafe {
-                    // Writing byte `i` never overtakes the symbols still to read (`65536 + 2 * i`).
-                    while i + 8 <= n_syms {
-                        let v = (sp.add(i) as *const [u16; 8]).read_unaligned();
-                        let out8 = [
-                            *lp.add(v[0] as usize),
-                            *lp.add(v[1] as usize),
-                            *lp.add(v[2] as usize),
-                            *lp.add(v[3] as usize),
-                            *lp.add(v[4] as usize),
-                            *lp.add(v[5] as usize),
-                            *lp.add(v[6] as usize),
-                            *lp.add(v[7] as usize),
-                        ];
-                        (dp.add(i) as *mut [u8; 8]).write_unaligned(out8);
-                        i += 8;
+                WAVE_RESOLVE_LUT.with(|cell| {
+                    let mut lut = cell.borrow_mut();
+                    lut[32768..65536].copy_from_slice(&ew[..]);
+                    let lp = lut.as_ptr();
+                    let mut i = 0usize;
+                    unsafe {
+                        // Writing byte `i` never overtakes the symbols still to read (`65536 + 2 * i`).
+                        while i + 8 <= n_syms {
+                            let v = (sp.add(i) as *const [u16; 8]).read_unaligned();
+                            let out8 = [
+                                *lp.add(v[0] as usize),
+                                *lp.add(v[1] as usize),
+                                *lp.add(v[2] as usize),
+                                *lp.add(v[3] as usize),
+                                *lp.add(v[4] as usize),
+                                *lp.add(v[5] as usize),
+                                *lp.add(v[6] as usize),
+                                *lp.add(v[7] as usize),
+                            ];
+                            (dp.add(i) as *mut [u8; 8]).write_unaligned(out8);
+                            i += 8;
+                        }
+                        while i < n_syms {
+                            *dp.add(i) = *lp.add(sp.add(i).read_unaligned() as usize);
+                            i += 1;
+                        }
                     }
-                    while i < n_syms {
-                        *dp.add(i) = *lp.add(sp.add(i).read_unaligned() as usize);
-                        i += 1;
-                    }
-                }
+                });
             });
             for &(slot_idx, n_syms, _) in &to_resolve {
                 unsafe { wave_chunks[slot_idx].set_len(n_syms); }
@@ -3866,6 +3870,28 @@ where
 
         #[cfg(feature = "trace")]
         drop(trace_res);
+        // Launch speculative inflate of Wave `w + 1` AFTER `resolve u16 -> u8` completes on all 10
+        // undivided cores: LIFO `pool.jobs` ensures `on_wave`'s parallel batches take top priority
+        // while every serial merge/composite section and E-core barrier tail drains `SpecWave`!
+        if !is_last_wave {
+            let next_end = (w_end + wave_n).min(k);
+            let known_first = prev_hit_stop && win_len == 32768;
+            buf_pool.sort_unstable_by_key(|v| v.capacity());
+            let bufs: Vec<Vec<u8>> = (0..next_end - w_end)
+                .map(|_| buf_pool.pop().unwrap_or_default())
+                .collect();
+            pending = Some(SpecWave::start(
+                payload,
+                &active_starts,
+                total_bits,
+                w_end,
+                next_end,
+                known_first,
+                if known_first { Some(win) } else { None },
+                max_out,
+                bufs,
+            ));
+        }
         {
             #[cfg(feature = "trace")]
             let _trace_exec = crate::trace::Phase::new("wave: consumer (interpret)");
@@ -3874,7 +3900,7 @@ where
 
         // Recycle all returned buffers back into `buf_pool` (preserving heap allocations for next wave!)
         for v in wave_chunks.drain(..).chain(recycle_bin.drain(..)) {
-            if v.capacity() >= 256 * 1024 && buf_pool.len() < wave_n + 16 {
+            if v.capacity() >= 256 * 1024 && buf_pool.len() < wave_n * 2 + 8 {
                 buf_pool.push(v);
             }
         }

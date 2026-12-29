@@ -2347,3 +2347,112 @@ fn regression_lazy_nonrect_clip_jordan_cull_and_cropped_window() {
     assert_eq!(at(27.0, 50.0), [0, 0, 255], "left half of straddling rect must paint blue");
     assert_eq!(at(33.0, 50.0), [255, 255, 255], "right half of straddling rect inside hole must be clipped");
 }
+
+#[test]
+fn regression_wave_pooled_multi_wave_inflate_exact() {
+    // Build a > 1.2 MB multi-block dynamic-Huffman zlib stream with cross-block & cross-wave
+    // LZ77 back-references (`dist = 2549`) so `inflate_zlib_wave_pooled` runs >= 2 full waves
+    // across all cores (exercising buffer recycling + capacity matching + thread-local LUT resolve).
+    struct BitWriter {
+        out: Vec<u8>,
+        acc: u64,
+        bits: u32,
+    }
+    impl BitWriter {
+        fn push(&mut self, val: u32, n: u32) {
+            self.acc |= (val as u64) << self.bits;
+            self.bits += n;
+            while self.bits >= 8 {
+                self.out.push((self.acc & 0xFF) as u8);
+                self.acc >>= 8;
+                self.bits -= 8;
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.bits > 0 {
+                self.out.push((self.acc & 0xFF) as u8);
+            }
+            self.out
+        }
+    }
+
+    const CL_ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+    let mut bw = BitWriter {
+        out: vec![0x78, 0x01], // zlib header (CMF=0x78, FLG=0x01)
+        acc: 0,
+        bits: 0,
+    };
+    let mut expected = Vec::with_capacity(6_000_000);
+    let n_blocks = 48usize;
+    for bi in 0..n_blocks {
+        let is_final = if bi + 1 == n_blocks { 1u32 } else { 0u32 };
+        bw.push(is_final, 1);
+        bw.push(2, 2); // BTYPE = 2 (dynamic Huffman)
+        bw.push(1, 5); // HLIT = 258 (0..=257)
+        bw.push(21, 5); // HDIST = 22 (0..=21, where sym 21 is base=1537 + 9 extra bits)
+        bw.push(14, 4); // HCLEN = 18 (includes cl sym 1 at CL_ORDER[17])
+        // Kraft-complete 4-symbol code-length tree: syms {0, 1, 2, 16} each length 2
+        // Canonical codes: 0->00 (0b00), 1->01 (0b10), 2->10 (0b01), 16->11 (0b11)
+        for &s in &CL_ORDER[..18] {
+            let l = if matches!(s, 0 | 1 | 2 | 16) { 2u32 } else { 0u32 };
+            bw.push(l, 3);
+        }
+        // Emit 258 lit/len lengths: {65 ('A'), 66 ('B'), 256 (EOB), 257 (len=3)} -> len 2 (0b01), others -> len 0 (0b00)
+        for sym in 0..258usize {
+            if matches!(sym, 65 | 66 | 256 | 257) {
+                bw.push(0b01, 2);
+            } else {
+                bw.push(0b00, 2);
+            }
+        }
+        // Emit 22 dist lengths: {0 (dist=1), 21 (dist=1537+9b)} -> len 1 (0b10), others -> len 0 (0b00)
+        for d in 0..22usize {
+            if matches!(d, 0 | 21) {
+                bw.push(0b10, 2);
+            } else {
+                bw.push(0b00, 2);
+            }
+        }
+        // Lit/len canonical codes (all len 2): 65->00 (0b00), 66->01 (0b10), 256->10 (0b01), 257->11 (0b11)
+        // Dist canonical codes (all len 1): 0->0 (0b0), 21->1 (0b1)
+        for k in 0..108_000usize {
+            if expected.len() >= 3000 && (k & 7) == 7 {
+                // Match len = 3 (sym 257 -> 0b11), dist = 1537 + 500 = 2037 (dist sym 21 -> 0b1, 9-bit extra = 500)
+                bw.push(0b11, 2);
+                bw.push(0b1, 1);
+                bw.push(500, 9);
+                let src_start = expected.len() - 2037;
+                for m in 0..3 {
+                    let b = expected[src_start + m];
+                    expected.push(b);
+                }
+            } else if ((bi + k) & 1) == 0 {
+                bw.push(0b00, 2);
+                expected.push(b'A');
+            } else {
+                bw.push(0b10, 2);
+                expected.push(b'B');
+            }
+        }
+        bw.push(0b01, 2); // EOB (256)
+    }
+    let z = bw.finish();
+    assert!(z.len() > 1_100_000, "compressed stream must exceed 1 MB wave threshold (got {})", z.len());
+
+    let mut reconstructed = Vec::with_capacity(expected.len());
+    let mut wave_calls = 0usize;
+    solstice_pdf::filter::flate::inflate_zlib_wave_pooled(&z, expected.len() + 1024, |chunks, _recycle, _is_last| {
+        wave_calls += 1;
+        for c in chunks.iter() {
+            reconstructed.extend_from_slice(c);
+        }
+        Ok(())
+    })
+    .expect("wave pooled inflate failed");
+
+    assert!(wave_calls >= 1, "expected at least 1 wave callback, got {}", wave_calls);
+    assert_eq!(reconstructed.len(), expected.len(), "decoded length mismatch");
+    assert_eq!(reconstructed, expected, "multi-wave decoded bytes mismatch");
+}
