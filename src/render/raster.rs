@@ -133,6 +133,8 @@ fn has_mixed_winding_nonzero(subpaths: &[Subpath], rule: FillRule) -> bool {
     let mut neg_cnt = 0usize;
     let mut pos_bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     let mut neg_bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut pos_bbs: [[f64; 4]; 64] = [[0.0; 4]; 64];
+    let mut neg_bbs: [[f64; 4]; 64] = [[0.0; 4]; 64];
     for sp in subpaths {
         let n = sp.pts.len();
         if n < 3 {
@@ -153,12 +155,18 @@ fn has_mixed_winding_nonzero(subpaths: &[Subpath], rule: FillRule) -> bool {
             if p.1 > y1 { y1 = p.1; }
         }
         if a2 > 1e-9 {
+            if pos_cnt < 64 {
+                pos_bbs[pos_cnt] = [x0, y0, x1, y1];
+            }
             pos_cnt += 1;
             if x0 < pos_bb[0] { pos_bb[0] = x0; }
             if y0 < pos_bb[1] { pos_bb[1] = y0; }
             if x1 > pos_bb[2] { pos_bb[2] = x1; }
             if y1 > pos_bb[3] { pos_bb[3] = y1; }
         } else if a2 < -1e-9 {
+            if neg_cnt < 64 {
+                neg_bbs[neg_cnt] = [x0, y0, x1, y1];
+            }
             neg_cnt += 1;
             if x0 < neg_bb[0] { neg_bb[0] = x0; }
             if y0 < neg_bb[1] { neg_bb[1] = y0; }
@@ -177,23 +185,32 @@ fn has_mixed_winding_nonzero(subpaths: &[Subpath], rule: FillRule) -> bool {
     if !overlaps {
         return false;
     }
-    // Single outer contour enclosing all opposite-sign inner holes (`O`, `B`, `8`, `e`, frames):
-    // winding has one sign everywhere -> analytical signed area never cancels!
-    if pos_cnt == 1
-        && neg_bb[0] >= pos_bb[0] - 1e-6
-        && neg_bb[1] >= pos_bb[1] - 1e-6
-        && neg_bb[2] <= pos_bb[2] + 1e-6
-        && neg_bb[3] <= pos_bb[3] + 1e-6
-    {
-        return false;
-    }
-    if neg_cnt == 1
-        && pos_bb[0] >= neg_bb[0] - 1e-6
-        && pos_bb[1] >= neg_bb[1] - 1e-6
-        && pos_bb[2] <= neg_bb[2] + 1e-6
-        && pos_bb[3] <= neg_bb[3] + 1e-6
-    {
-        return false;
+    // Outer contours enclosing opposite-sign inner holes (`O`, `B`, `8`, `%`, `ö`, CJK/Khmer glyphs,
+    // multi-letter outlined words): if every minor-sign subpath bbox is enclosed inside at least one
+    // major-sign outer contour bbox, winding never reverses sign across freestanding neighbors!
+    if pos_cnt <= 64 && neg_cnt <= 64 {
+        let neg_are_holes = neg_bbs[..neg_cnt].iter().all(|nb| {
+            pos_bbs[..pos_cnt].iter().any(|pb| {
+                nb[0] >= pb[0] - 1e-4
+                    && nb[1] >= pb[1] - 1e-4
+                    && nb[2] <= pb[2] + 1e-4
+                    && nb[3] <= pb[3] + 1e-4
+            })
+        });
+        if neg_are_holes {
+            return false;
+        }
+        let pos_are_holes = pos_bbs[..pos_cnt].iter().all(|pb| {
+            neg_bbs[..neg_cnt].iter().any(|nb| {
+                pb[0] >= nb[0] - 1e-4
+                    && pb[1] >= nb[1] - 1e-4
+                    && pb[2] <= nb[2] + 1e-4
+                    && pb[3] <= nb[3] + 1e-4
+            })
+        });
+        if pos_are_holes {
+            return false;
+        }
     }
     true
 }
@@ -661,7 +678,12 @@ fn rasterize_exact_union_pass(
     const FIXED_SCALE: f64 = 32_767.0;
     const INV_FIXED_F32: f32 = 1.0 / 32_767.0;
 
-    let n_threads = crate::pool::available_threads().min(bh.max(1));
+    let do_par = bw.saturating_mul(bh) >= 16_384 || edges.len() >= 2_048;
+    let n_threads = if do_par {
+        crate::pool::available_threads().min((bh / 8).max(1))
+    } else {
+        1
+    };
     let rows_per = (bh + n_threads - 1) / n_threads;
 
     let mut mean_out = vec![0.0f32; bw * bh];
@@ -669,7 +691,7 @@ fn rasterize_exact_union_pass(
     let var_ptr = var_out.as_mut_ptr() as usize;
     let is_even_odd = matches!(rule, FillRule::EvenOdd);
 
-    crate::pool::parallel_chunks_mut(&mut mean_out, rows_per * bw, |tid, chunk| {
+    let run_band = |tid: usize, chunk: &mut [f32]| {
         let band_r0 = tid * rows_per;
         let band_h = chunk.len() / bw;
         let band_y0 = by0 + band_r0;
@@ -714,17 +736,19 @@ fn rasterize_exact_union_pass(
             cursors[rs] += 1;
         }
 
-        let mut active: Vec<ExactEdge> = Vec::with_capacity(4096);
-        let mut full_x: Vec<f64> = Vec::with_capacity(4096);
-        let mut full_dx: Vec<f64> = Vec::with_capacity(4096);
-        let mut full_dir: Vec<u16> = Vec::with_capacity(4096);
-        let mut part_edges: Vec<ExactEdge> = Vec::with_capacity(512);
+        let edge_cap = total_band.clamp(16, 4096);
+        let cross_cap = total_band.saturating_mul(sub).clamp(64, 16384);
+        let mut active: Vec<ExactEdge> = Vec::with_capacity(edge_cap);
+        let mut full_x: Vec<f64> = Vec::with_capacity(edge_cap);
+        let mut full_dx: Vec<f64> = Vec::with_capacity(edge_cap);
+        let mut full_dir: Vec<u16> = Vec::with_capacity(edge_cap);
+        let mut part_edges: Vec<ExactEdge> = Vec::with_capacity(edge_cap.min(512));
 
         let mut col_counts: Vec<u32> = vec![0; bw];
         let mut col_offs: Vec<usize> = vec![0; bw + 1];
         let mut col_cur: Vec<usize> = vec![0; bw];
-        let mut raw_cross: Vec<u32> = Vec::with_capacity(16384);
-        let mut buckets: Vec<u16> = Vec::with_capacity(16384);
+        let mut raw_cross: Vec<u32> = Vec::with_capacity(cross_cap);
+        let mut buckets: Vec<u16> = Vec::with_capacity(cross_cap);
         let mut radix_tmp: Vec<u16> = Vec::with_capacity(256);
         let mut row_sum: Vec<f32> = vec![0.0; bw];
         let mut row_sum2: Vec<f32> = if want_var { vec![0.0; bw] } else { Vec::new() };
@@ -925,7 +949,12 @@ fn rasterize_exact_union_pass(
                 }
             }
         }
-    });
+    };
+    if n_threads <= 1 {
+        run_band(0, &mut mean_out);
+    } else {
+        crate::pool::parallel_chunks_mut(&mut mean_out, rows_per * bw, run_band);
+    }
 
     (mean_out, var_out)
 }
