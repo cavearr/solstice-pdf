@@ -374,6 +374,15 @@ pub struct ClipMask {
     pub alpha: Vec<f32>,
 }
 
+impl Drop for ClipMask {
+    fn drop(&mut self) {
+        // A large bitmap is worth keeping for the next clip (see `raster::take_coverage_buffer`).
+        if self.alpha.capacity() >= 256 * 1024 {
+            crate::render::raster::recycle_coverage_buffer(std::mem::take(&mut self.alpha));
+        }
+    }
+}
+
 impl ClipMask {
     pub fn full(width: usize, height: usize) -> Self {
         Self {

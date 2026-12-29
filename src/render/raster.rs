@@ -29,6 +29,64 @@ pub struct CoverageMask {
     pub cov: Vec<f32>,
 }
 
+/// Large coverage buffers go back to a small pool when their mask (or the clip that took it over)
+/// is dropped. At 4000 px a page-sized mask is 45 MB, and memory fresh from the system is paid for
+/// page by page on first touch: with the sweep down to a plain fill, that was most of what a
+/// page-sized clip cost.
+static COVERAGE_POOL: std::sync::Mutex<Vec<Vec<f32>>> = std::sync::Mutex::new(Vec::new());
+const COVERAGE_POOL_MIN: usize = 256 * 1024;
+const COVERAGE_POOL_MAX_TOTAL: usize = 32 * 1024 * 1024;
+
+/// A buffer of `len` values with unspecified contents (the caller writes every one).
+fn take_coverage_buffer(len: usize) -> Vec<f32> {
+    if len >= COVERAGE_POOL_MIN {
+        let mut pool = COVERAGE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        // The smallest one that fits, unless it is far too large for the job.
+        let mut best: Option<usize> = None;
+        for (i, b) in pool.iter().enumerate() {
+            if b.capacity() >= len
+                && b.capacity() <= len.saturating_mul(4)
+                && best.map_or(true, |j| b.capacity() < pool[j].capacity())
+            {
+                best = Some(i);
+            }
+        }
+        if let Some(i) = best {
+            let mut v = pool.swap_remove(i);
+            drop(pool);
+            unsafe {
+                v.set_len(len);
+            }
+            return v;
+        }
+    }
+    let mut v = Vec::with_capacity(len);
+    unsafe {
+        v.set_len(len);
+    }
+    v
+}
+
+/// Hands a coverage buffer back for `take_coverage_buffer` to reuse (small ones are just freed).
+pub(crate) fn recycle_coverage_buffer(v: Vec<f32>) {
+    if v.capacity() < COVERAGE_POOL_MIN {
+        return;
+    }
+    let mut pool = COVERAGE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let held: usize = pool.iter().map(|b| b.capacity()).sum();
+    if pool.len() < 4 && held + v.capacity() <= COVERAGE_POOL_MAX_TOTAL {
+        pool.push(v);
+    }
+}
+
+impl Drop for CoverageMask {
+    fn drop(&mut self) {
+        if self.cov.capacity() >= COVERAGE_POOL_MIN {
+            recycle_coverage_buffer(std::mem::take(&mut self.cov));
+        }
+    }
+}
+
 /// Rasterize closed polygons into an exact analytical `CoverageMask` clipped to `clip_bbox`.
 pub fn rasterize_subpaths(
     subpaths: &[Subpath],
@@ -216,10 +274,7 @@ fn rasterize_subpaths_mode(
     // eliminates 84 MB DRAM `area+delta` allocations and runs 8-10x faster with bit-identical output!
     if bw.saturating_mul(bh) >= 300_000 && bh >= 64 && crate::pool::available_threads() >= 2 {
         const BAND_H: usize = 64;
-        let mut cov = Vec::with_capacity(bw * bh);
-        unsafe {
-            cov.set_len(bw * bh);
-        }
+        let mut cov = take_coverage_buffer(bw * bh);
         let saw_pos_a = std::sync::atomic::AtomicBool::new(false);
         let saw_neg_a = std::sync::atomic::AtomicBool::new(false);
         crate::pool::parallel_chunks_mut(&mut cov, BAND_H * bw, |bi, cov_band| {
@@ -1906,7 +1961,7 @@ pub fn intersect_clip_mask(
                 clip.origin_y = my0;
                 clip.mask_w = mw;
                 clip.mask_h = mh;
-                clip.alpha = mask.cov;
+                clip.alpha = std::mem::take(&mut mask.cov);
                 clip.row_x0 = row_x0;
                 clip.row_x1 = row_x1;
                 clip.bbox = if nx0 < nx1 && ny0 < ny1 { [nx0, ny0, nx1, ny1] } else { [0, 0, 0, 0] };

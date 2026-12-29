@@ -302,7 +302,7 @@ pub fn paint_pattern(
                     let ty = iy as f64 * ystep;
                     let tile_ctm = full_pat_ctm.concat(Matrix([1.0, 0.0, 0.0, 1.0, tx, ty]));
                     let bbox_subs = flatten_path(&tile_bbox_path, tile_ctm, 0.15);
-                    let Some(tile_cov) = rasterize_subpaths(&bbox_subs, w, h, mask_bb, FillRule::NonZero) else {
+                    let Some(mut tile_cov) = rasterize_subpaths(&bbox_subs, w, h, mask_bb, FillRule::NonZero) else {
                         continue;
                     };
                     let tbw = tile_cov.x1 - tile_cov.x0;
@@ -334,7 +334,7 @@ pub fn paint_pattern(
                         rect: None,
                         row_x0,
                         row_x1,
-                        alpha: tile_cov.cov,
+                        alpha: std::mem::take(&mut tile_cov.cov),
                     });
                     let mut st_tile = GraphicsState::new(tile_ctm);
                     st_tile.clip = Some(tile_clip);
