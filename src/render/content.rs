@@ -14034,7 +14034,13 @@ impl<'a> Interpreter<'a> {
         let fill_alpha = self.state.fill_alpha;
         let mode = self.state.blend_mode;
         let w_surf = self.surface.width;
-        let smask_ref = self.state.soft_mask.clone();
+        // ISO 32000-1 §8.9.5.1 Table 89 & §11.6.5.3: an Image XObject's own `/SMask` entry
+        // overrides the current soft mask in the graphics state (blend mode & `ca` remain active).
+        let smask_ref = if img_smask.is_some() && !smask_from_explicit {
+            None
+        } else {
+            self.state.soft_mask.clone()
+        };
 
         let mut raw_comp = [0u32; 8];
         let mut comp_vals = [0.0f64; 8];

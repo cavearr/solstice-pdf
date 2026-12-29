@@ -261,13 +261,13 @@ fn rasterize_subpaths_mode(
     let bw = bx1 - bx0;
     let bh = by1 - by0;
 
-    // For dense subpixel FILL/STROKE paths (below pathological multi-million-edge DoS bombs),
-    // or overlapping opposite-winding NonZero contours (where +0.5 and -0.5 sub-pixel strips can
-    // cancel to 0 inside a single pixel), use our parallel exact 1D interval-union rasterizer!
+    // For dense subpixel FILL/STROKE paths or overlapping opposite-winding NonZero contours
+    // (where +0.5 and -0.5 sub-pixel strips can cancel to 0 inside a single pixel), use our
+    // parallel exact 1D interval-union rasterizer!
     let mixed_winding = total_edges <= 250_000
         && bw.saturating_mul(bh) <= 2_500_000
         && has_mixed_winding_nonzero(subpaths, rule);
-    if (total_edges >= exact_union_min_edges && total_edges <= 250_000) || mixed_winding {
+    if total_edges >= exact_union_min_edges || mixed_winding {
         return Some(rasterize_exact_union_parallel(
             subpaths, bx0, by0, bx1, by1, rule,
         ));
@@ -2142,7 +2142,12 @@ pub fn intersect_clip_mask(
                 || total_edges >= 4096)
         {
             let rect_opt = clip.rect;
-            if let Some(mut mask) = rasterize_subpaths(subpaths, w, h, [bx0, by0, bx1, by1], rule) {
+            let clip_cov = if total_edges > 250_000 {
+                rasterize_subpaths_analytical(subpaths, w, h, [bx0, by0, bx1, by1], rule)
+            } else {
+                rasterize_subpaths(subpaths, w, h, [bx0, by0, bx1, by1], rule)
+            };
+            if let Some(mut mask) = clip_cov {
                 let mx0 = mask.x0;
                 let my0 = mask.y0;
                 let mx1 = mask.x1;
@@ -2304,7 +2309,12 @@ pub fn intersect_clip_mask(
             clip.sub_bits.clear();
             return;
         }
-        if let Some(mask) = rasterize_subpaths(subpaths, w, h, [bx0, by0, bx1, by1], rule) {
+        let clip_cov = if total_edges > 250_000 {
+            rasterize_subpaths_analytical(subpaths, w, h, [bx0, by0, bx1, by1], rule)
+        } else {
+            rasterize_subpaths(subpaths, w, h, [bx0, by0, bx1, by1], rule)
+        };
+        if let Some(mask) = clip_cov {
             let ox = clip.origin_x;
             let oy = clip.origin_y;
             let mw = clip.mask_w;

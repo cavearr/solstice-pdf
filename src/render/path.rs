@@ -25,7 +25,7 @@ pub struct Path {
     pub has_cur: bool,
 }
 
-const MAX_PATH_OPS: usize = 2_000_000;
+const MAX_PATH_OPS: usize = 4_000_000;
 
 impl Path {
     pub fn new() -> Self {

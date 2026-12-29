@@ -2650,3 +2650,31 @@ fn regression_predefined_cjk_cmaps_and_consecutive_moveto_collapse() {
     );
     assert_eq!(sjis.decode_cids(&[0x93, 0xFA]), vec![(0x93FA, 3284)]);
 }
+
+#[test]
+fn regression_image_smask_overrides_graphics_state_smask_iso_8_9_5_1() {
+    // 1) Graphics-state CMYK `/Luminosity` `/SMask` without `/BC` has initial backdrop black (0.0),
+    //    so a plain vector fill on the left half (`x = 0..50`) is completely masked out (stays white).
+    // 2) Per ISO 32000-1 §8.9.5.1 Table 89 & §11.6.5.3, an Image XObject with its own `/SMask`
+    //    drawn on the right half (`x = 50..100`) overrides the graphics-state `/SMask` (`issue14200`).
+    let content = b"1 1 1 rg 0 0 100 100 re f /GS1 gs 0 0.8 0 rg 0 0 50 100 re f q 50 0 0 100 50 0 cm /Im0 Do Q";
+    let red_img = [220u8, 30, 40];
+    let full_alpha = [255u8];
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /ExtGState << /GS1 << /BM /Normal /SMask << /S /Luminosity /G 5 0 R >> >> >> /XObject << /Im0 6 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", content),
+        stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceCMYK >>", b"q Q"),
+        stream_obj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 7 0 R", &red_img),
+        stream_obj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &full_alpha),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    let left = px_rgb(&pix, 25, 50);
+    let right = px_rgb(&pix, 75, 50);
+    assert_eq!(left, [255, 255, 255], "vector fill under empty CMYK luminosity SMask must be masked out: got {left:?}");
+    assert!(
+        (right[0] as i32 - 220).abs() <= 2 && (right[1] as i32 - 30).abs() <= 2 && (right[2] as i32 - 40).abs() <= 2,
+        "image XObject with its own /SMask must override graphics-state /SMask (ISO 32000-1 §8.9.5.1): got {right:?}"
+    );
+}
