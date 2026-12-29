@@ -7422,10 +7422,14 @@ impl<'a> Interpreter<'a> {
         // A transparency group that paints one object and nothing else is that object painted with
         // the opacity, blend mode and soft mask the group is invoked with: no surface of its own,
         // no compositing pass. (Illustrator wraps every translucent shape in such a group.)
+        // Not when painting it straight would turn the 8-bit page canvas into a float one (a blend
+        // mode or a soft mask does that): a small group surface is far cheaper than that.
         if st.obj_num != 0
             && st.data_len <= 64 * 1024
             && !self.gs_opacity_locked
             && dict_get(&st.dict, b"Group").is_some()
+            && (self.surface.rgb8.is_none()
+                || (self.state.blend_mode == BlendMode::Normal && self.state.soft_mask.is_none()))
             && self
                 .form_layer_plan(st, parent_res)
                 .map_or(false, |plan| plan.1.len() == 1)
