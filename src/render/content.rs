@@ -87,6 +87,9 @@ pub struct Interpreter<'a> {
     pub active_font: Option<(usize, Vec<u8>, Arc<PdfFont>)>,
     /// Reusable flattening scratch buffer (eliminates 1M+ `Vec<Subpath>` heap allocs in `abismo`/`cebolla`!).
     pub flat_scratch: Vec<Subpath>,
+    /// Set while a single-object transparency group is drawn as that object: the opacity, blend
+    /// mode and soft mask in force outside it stay in force (see `draw_form_xobject`).
+    gs_opacity_locked: bool,
     /// Reusable text byte buffer for zero-alloc `(str) Tj` / `[ (str) ] TJ` fast paths!
     pub str_scratch: Vec<u8>,
     /// Persistent pooled per-worker `(area, delta)` buffers for parallel giant-path strokes
@@ -284,6 +287,7 @@ impl<'a> Interpreter<'a> {
             in_type3_d1: false,
             active_font: None,
             flat_scratch: Vec::with_capacity(8),
+            gs_opacity_locked: false,
             str_scratch: Vec::with_capacity(128),
             stroke_pool: Vec::new(),
             fill_batch: Vec::new(),
@@ -2254,6 +2258,7 @@ impl<'a> Interpreter<'a> {
                     in_type3_d1: false,
                     active_font: None,
                     flat_scratch: Vec::with_capacity(8),
+                    gs_opacity_locked: false,
                     str_scratch: Vec::with_capacity(128),
                     stroke_pool: Vec::new(),
                     fill_batch: Vec::new(),
@@ -3216,6 +3221,7 @@ impl<'a> Interpreter<'a> {
                     in_type3_d1: false,
                     active_font: None,
                     flat_scratch: Vec::with_capacity(8),
+                    gs_opacity_locked: false,
                     str_scratch: Vec::with_capacity(128),
                     stroke_pool: Vec::new(),
                     fill_batch: Vec::new(),
@@ -6581,11 +6587,16 @@ impl<'a> Interpreter<'a> {
             return;
         };
 
-        if let Some(ca) = gs.dict_get(b"ca").and_then(|o| self.doc.resolve_f64(o)) {
-            self.state.fill_alpha = ca.clamp(0.0, 1.0) as f32;
-        }
-        if let Some(ca) = gs.dict_get(b"CA").and_then(|o| self.doc.resolve_f64(o)) {
-            self.state.stroke_alpha = ca.clamp(0.0, 1.0) as f32;
+        // Inside a single-object group drawn as that object these four only restate the group's
+        // initial values (that was checked), and what counts is what the group was invoked with.
+        let opacity_locked = self.gs_opacity_locked;
+        if !opacity_locked {
+            if let Some(ca) = gs.dict_get(b"ca").and_then(|o| self.doc.resolve_f64(o)) {
+                self.state.fill_alpha = ca.clamp(0.0, 1.0) as f32;
+            }
+            if let Some(ca) = gs.dict_get(b"CA").and_then(|o| self.doc.resolve_f64(o)) {
+                self.state.stroke_alpha = ca.clamp(0.0, 1.0) as f32;
+            }
         }
         if let Some(lw) = gs.dict_get(b"LW").and_then(|o| self.doc.resolve_f64(o)) {
             self.state.line_width = lw.max(0.0);
@@ -6636,7 +6647,7 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
-        if let Some(bm_obj) = gs.dict_get(b"BM") {
+        if let Some(bm_obj) = gs.dict_get(b"BM").filter(|_| !opacity_locked) {
             if let Ok(bm_res) = self.doc.resolve(bm_obj) {
                 let chosen = match &bm_res {
                     PdfObj::Name(n) => Some(BlendMode::from_name(n)),
@@ -6745,7 +6756,7 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
-        if let Some(sm_raw) = gs.dict_get(b"SMask") {
+        if let Some(sm_raw) = gs.dict_get(b"SMask").filter(|_| !opacity_locked) {
             if let Ok(sm_obj) = self.doc.resolve(sm_raw) {
                 if sm_obj.as_name() == Some(b"None") || sm_obj.is_null() {
                     self.state.soft_mask = None;
@@ -7408,6 +7419,54 @@ impl<'a> Interpreter<'a> {
     }
 
     fn draw_form_xobject(&mut self, st: &PdfStream, parent_res: &PdfObj) {
+        // A transparency group that paints one object and nothing else is that object painted with
+        // the opacity, blend mode and soft mask the group is invoked with: no surface of its own,
+        // no compositing pass. (Illustrator wraps every translucent shape in such a group.)
+        if st.obj_num != 0
+            && st.data_len <= 64 * 1024
+            && !self.gs_opacity_locked
+            && dict_get(&st.dict, b"Group").is_some()
+            && self
+                .form_layer_plan(st, parent_res)
+                .map_or(false, |plan| plan.1.len() == 1)
+        {
+            self.gs_opacity_locked = true;
+            self.draw_form_xobject_as(st, parent_res, true);
+            self.gs_opacity_locked = false;
+            return;
+        }
+        self.draw_form_xobject_as(st, parent_res, false);
+    }
+
+    /// The content of a Form made only of path painting with neutral graphics states, cut after
+    /// each painting operator (`None` for any other Form). Remembered per Form.
+    #[allow(clippy::type_complexity)]
+    fn form_layer_plan(
+        &mut self,
+        st: &PdfStream,
+        parent_res: &PdfObj,
+    ) -> Option<Arc<(Vec<u8>, Vec<(usize, bool)>)>> {
+        if let Some(p) = self.cache.form_layer_plans.get(&st.obj_num) {
+            return p.clone();
+        }
+        let form_res = dict_get(&st.dict, b"Resources").and_then(|r| self.doc.resolve_arc(r).ok());
+        let res: &PdfObj = form_res.as_deref().unwrap_or(parent_res);
+        let plan = if st.data_len <= 1024 * 1024 {
+            self.doc
+                .decode_stream(st, 4 * 1024 * 1024)
+                .ok()
+                .and_then(|body| plain_form_layer_cuts(self.doc, &body, res).map(|cuts| Arc::new((body, cuts))))
+        } else {
+            None
+        };
+        if self.cache.form_layer_plans.len() < 4096 {
+            self.cache.form_layer_plans.insert(st.obj_num, plan.clone());
+        }
+        plan
+    }
+
+    /// `as_plain`: draw a transparency group as an ordinary Form (see `draw_form_xobject`).
+    fn draw_form_xobject_as(&mut self, st: &PdfStream, parent_res: &PdfObj, as_plain: bool) {
         if self.form_depth >= MAX_FORM_DEPTH {
             return;
         }
@@ -7422,7 +7481,7 @@ impl<'a> Interpreter<'a> {
 
         let group_info = dict_get(&st.dict, b"Group")
             .and_then(|o| self.doc.resolve(o).ok())
-            .filter(|g| g.dict_get(b"S").and_then(|o| o.as_name()) == Some(b"Transparency"));
+            .filter(|g| !as_plain && g.dict_get(b"S").and_then(|o| o.as_name()) == Some(b"Transparency"));
 
         // Empty non-group Form XObject is a strict no-op (makes `bbox_repetida` 100k calls O(1)!)
         if st.data_len == 0 && group_info.is_none() {
@@ -7431,6 +7490,7 @@ impl<'a> Interpreter<'a> {
 
         // A plain Form repeated inside a cached group DAG: one texture per painted object.
         if group_info.is_none()
+            && !as_plain
             && st.obj_num != 0
             && self.screen_scale < 0.999
             && self.form_depth >= 1
@@ -7966,27 +8026,7 @@ impl<'a> Interpreter<'a> {
         let pick = |texels: f64| -> usize { ((texels - 1e-6).ceil().max(64.0) as usize).next_power_of_two().min(2048) };
         let (rw, rh) = (pick(edge_w), pick(edge_h));
 
-        let plan = match self.cache.form_layer_plans.get(&st.obj_num) {
-            Some(p) => p.clone(),
-            None => {
-                let form_res = dict_get(&st.dict, b"Resources")
-                    .and_then(|r| self.doc.resolve_arc(r).ok());
-                let res: &PdfObj = form_res.as_deref().unwrap_or(parent_res);
-                let plan = if st.data_len <= 1024 * 1024 {
-                    self.doc
-                        .decode_stream(st, 4 * 1024 * 1024)
-                        .ok()
-                        .and_then(|body| plain_form_layer_cuts(self.doc, &body, res).map(|cuts| Arc::new((body, cuts))))
-                } else {
-                    None
-                };
-                if self.cache.form_layer_plans.len() < 4096 {
-                    self.cache.form_layer_plans.insert(st.obj_num, plan.clone());
-                }
-                plan
-            }
-        };
-        let Some(plan) = plan else {
+        let Some(plan) = self.form_layer_plan(st, parent_res) else {
             return false;
         };
 
@@ -14428,6 +14468,7 @@ fn plain_form_layer_cuts(doc: &Document, body: &[u8], resources: &PdfObj) -> Opt
                                 b"ca" | b"CA" => v.as_f64().map_or(false, |a| a >= 1.0),
                                 b"BM" => v.as_name() == Some(b"Normal") || v.as_name() == Some(b"Compatible"),
                                 b"SMask" => v.as_name() == Some(b"None"),
+                                b"AIS" => v.as_bool() == Some(false),
                                 _ => false,
                             },
                         };

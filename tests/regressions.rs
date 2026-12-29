@@ -1707,3 +1707,55 @@ fn regression_jpeg_parallel_entropy_readers_match_in_order_decoding() {
         assert!(a == b, "damaged data at byte {at}: parallel readers and in-order reading disagree");
     }
 }
+
+/// A transparency group holding a single object is drawn as that object, with the opacity and
+/// blend mode the group is invoked with (the graphics state it sets inside only restates the
+/// group's initial values). A group holding two overlapping objects is not: they are composited
+/// with each other first, so where they overlap the group is no more opaque than elsewhere.
+#[test]
+fn regression_single_object_group_is_drawn_with_the_groups_own_opacity() {
+    let group = |body: &[u8]| {
+        stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >> \
+             /Resources << /ExtGState << /N << /Type /ExtGState /AIS false /BM /Normal /CA 1.0 /ca 1.0 /SMask /None >> >> >>",
+            body,
+        )
+    };
+    let page = |contents: &[u8], forms: Vec<Vec<u8>>| {
+        let mut objs = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /F 5 0 R >> \
+              /ExtGState << /H << /Type /ExtGState /ca 0.5 >> /S << /Type /ExtGState /ca 0.5 /BM /Screen >> >> >> /Contents 4 0 R >>"
+                .to_vec(),
+            stream_obj("", contents),
+        ];
+        objs.extend(forms);
+        render_mem_pdf(build_pdf(&objs), 100)
+    };
+    let near = |got: [u8; 3], want: [i32; 3]| (0..3).all(|c| (got[c] as i32 - want[c]).abs() <= 3);
+
+    // One red square at 50 % over a blue page.
+    let pix = page(
+        b"0 0 1 rg 0 0 100 100 re f q /H gs /F Do Q",
+        vec![group(b"/N gs 1 0 0 rg 20 20 60 60 re f")],
+    );
+    assert!(near(px_rgb(&pix, 50, 50), [128, 0, 128]), "single-object group lost its opacity: {:?}", px_rgb(&pix, 50, 50));
+    assert!(near(px_rgb(&pix, 10, 10), [0, 0, 255]), "outside the object: {:?}", px_rgb(&pix, 10, 10));
+
+    // The same with a blend mode: Screen of red over blue is magenta; at 50 %, halfway there.
+    let pix = page(
+        b"0 0 1 rg 0 0 100 100 re f q /S gs /F Do Q",
+        vec![group(b"/N gs 1 0 0 rg 20 20 60 60 re f")],
+    );
+    assert!(near(px_rgb(&pix, 50, 50), [128, 0, 255]), "single-object group lost its blend mode: {:?}", px_rgb(&pix, 50, 50));
+
+    // Two overlapping squares in one group at 50 %: the overlap looks like the rest.
+    let pix = page(
+        b"0 0 1 rg 0 0 100 100 re f q /H gs /F Do Q",
+        vec![group(b"/N gs 1 0 0 rg 10 10 50 50 re f 40 40 50 50 re f")],
+    );
+    let (alone, overlap) = (px_rgb(&pix, 20, 80), px_rgb(&pix, 50, 50));
+    assert!(near(alone, [128, 0, 128]), "one of two objects in a group: {alone:?}");
+    assert!(near(overlap, [128, 0, 128]), "two objects of one group were composited separately: {overlap:?}");
+}
