@@ -216,6 +216,9 @@ pub struct RenderCache {
     pub pattern_tiles: HashMap<(u32, usize, usize, i64, [u16; 3]), Arc<CachedPatternTile>>,
     /// Cached decoded `/Image` XObjects keyed by `(obj_num, scale_shift)` (`scale_shift=0` = full res).
     pub decoded_images: HashMap<(u32, u8), CachedDecodedImage>,
+    /// Whether an `/XObject` resource dictionary (by object number) leads to any image, directly
+    /// or through its Form XObjects: pages without one skip the image predecoding pass.
+    pub xobjects_with_images: HashMap<u32, bool>,
     /// Approximate heap bytes currently held in form/mask/glyph/tile caches (capped at 384 MB).
     pub total_bytes: usize,
     /// Reusable page pixel buffer (eliminates OS `mmap` page faults across pages in `scroll`!).

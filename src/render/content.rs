@@ -9030,6 +9030,8 @@ impl<'a> Interpreter<'a> {
     /// then decoded together. The pass only has to be right for speed: a decoding nobody asks for
     /// is merely wasted, and one that is missing is done when the image is drawn.
     fn predecode_invoked_images(&mut self, stream: &[u8], resources: &PdfObj) {
+        #[cfg(feature = "trace")]
+        let _trace_pre = crate::trace::Phase::new("images: plan + predecode");
         if stream.len() > 256 * 1024
             || crate::pool::available_threads() < 2
             || self.cache.decoded_images.len() >= 112
@@ -9038,6 +9040,9 @@ impl<'a> Interpreter<'a> {
         }
         // Nothing to do on the many pages that draw no XObject at all.
         if !stream.windows(2).any(|w| w == b"Do") {
+            return;
+        }
+        if !self.resources_may_draw_images(resources, 0) {
             return;
         }
         let mut plan = ImagePlan::default();
@@ -9158,6 +9163,59 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+    }
+
+    /// Whether the XObjects of `resources` include an image, or a Form that may draw one. Decided
+    /// from the resource dictionaries alone and remembered per dictionary: a document that stamps
+    /// the same image-free Form on every page pays for this once.
+    fn resources_may_draw_images(&mut self, resources: &PdfObj, depth: usize) -> bool {
+        let Some(xobj_raw) = resources.dict_get(b"XObject") else {
+            return false;
+        };
+        let dict_num = xobj_raw.as_ref().map(|(n, _)| n);
+        if let Some(n) = dict_num {
+            if let Some(&known) = self.cache.xobjects_with_images.get(&n) {
+                return known;
+            }
+        }
+        let Ok(xobj_dict) = self.doc.resolve_arc(xobj_raw) else {
+            return false;
+        };
+        let Some(entries) = xobj_dict.as_dict() else {
+            return false;
+        };
+        let mut found = false;
+        for (_, val) in entries.iter().take(256) {
+            let Ok(obj) = self.doc.resolve_arc(val) else {
+                continue;
+            };
+            let Some(st) = obj.as_stream() else {
+                continue;
+            };
+            found = match dict_get(&st.dict, b"Subtype").and_then(|o| o.as_name()) {
+                Some(b"Image") => true,
+                Some(b"Form") => match dict_get(&st.dict, b"Resources").and_then(|r| self.doc.resolve_arc(r).ok()) {
+                    // Its own resources say (past a few levels, assume so). Without any it draws
+                    // with the ones being examined here, which adds nothing.
+                    Some(form_res) if depth < 3 => self.resources_may_draw_images(&form_res, depth + 1),
+                    Some(_) => true,
+                    None => false,
+                },
+                _ => false,
+            };
+            if found {
+                break;
+            }
+        }
+        if entries.len() > 256 {
+            found = true;
+        }
+        if let Some(n) = dict_num {
+            if self.cache.xobjects_with_images.len() < 4096 {
+                self.cache.xobjects_with_images.insert(n, found);
+            }
+        }
+        found
     }
 
     /// Follows `q`, `Q`, `cm` and `Do` through `stream` and notes, for every image it would draw,
@@ -9331,14 +9389,21 @@ impl<'a> Interpreter<'a> {
             {
                 plan.forms_left -= 1;
                 let form_ctm = ctm.concat(read_form_matrix(self.doc, st));
+                let form_res = dict_get(&st.dict, b"Resources").and_then(|r| self.doc.resolve_arc(r).ok());
+                // Nothing to learn from a Form whose resources hold no image: its content is not read.
+                if let Some(fr) = form_res.as_ref() {
+                    if !self.resources_may_draw_images(fr, depth + 1) {
+                        return;
+                    }
+                }
                 let Ok(body) = self.doc.decode_stream(st, 1024 * 1024) else {
                     return;
                 };
                 if body.len() > 256 * 1024 {
                     return;
                 }
-                match dict_get(&st.dict, b"Resources").and_then(|r| self.doc.resolve_arc(r).ok()) {
-                    Some(form_res) => self.plan_stream_images(&body, &form_res, form_ctm, depth + 1, plan),
+                match form_res {
+                    Some(fr) => self.plan_stream_images(&body, &fr, form_ctm, depth + 1, plan),
                     None => self.plan_stream_images(&body, resources, form_ctm, depth + 1, plan),
                 }
             }
