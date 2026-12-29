@@ -29,6 +29,7 @@ pub fn paint_pattern(
     opacity: f32,
     is_stroke: bool,
 ) -> Result<()> {
+    interp.ensure_clip_materialized();
     let (pat_obj_num, pat_obj_owned);
     let pat_obj: &PdfObj = if let Some(ref arc) = bound.obj {
         pat_obj_num = bound.obj_num;

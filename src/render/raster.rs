@@ -2227,7 +2227,7 @@ pub fn intersect_clip_mask(
                 clip.row_x0 = row_x0;
                 clip.row_x1 = row_x1;
                 clip.sub_bits.clear();
-                clip.first_clip_geom = if total_edges <= 2048 {
+                clip.first_clip_geom = if total_edges <= 2048 && mw.saturating_mul(mh) <= 2_200_000 {
                     Some((subpaths.to_vec(), rule))
                 } else {
                     None
@@ -2407,7 +2407,13 @@ pub fn intersect_clip_mask(
 
     // Exact 8x8 (`u64`) subpixel bitmask intersection for multi-clip chains (`!parent_was_rect`)
     // and deferred shrinking clip-fill chains (`cebolla`), eliminating `min(old, new)` border error!
-    let use_subpixel_bits = deferred.pending_fill.is_some() || !parent_was_rect || !clip.sub_bits.is_empty();
+    // Gated to `<= 2.2M` mask pixels so `@4000` full-page zooms never fault 96 MB `Vec<u64>` buffers.
+    let use_subpixel_bits = clip.alpha.len() <= 2_200_000
+        && (deferred.pending_fill.is_some() || !parent_was_rect || !clip.sub_bits.is_empty());
+    if !use_subpixel_bits {
+        clip.sub_bits.clear();
+        clip.first_clip_geom = None;
+    }
     if use_subpixel_bits {
         if clip.sub_bits.len() != clip.alpha.len() {
             clip.sub_bits.clear();

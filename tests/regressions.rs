@@ -2174,3 +2174,176 @@ fn regression_multi_chunk_deferred_clip_no_midstream_double_blend() {
         "deferred_clip flushed mid-stream across chunks causing double Porter-Duff blend: {p:?}"
     );
 }
+
+#[test]
+fn regression_png_up_and_mixed_wavefront_predictors_exact() {
+    // Exercise both parallel Path 2 (`None` + `Up` only, `/Predictor 12`) and Path 3
+    // (mixed `None`, `Sub`, `Up`, `Average`, `Paeth`, `/Predictor 15`) on >= 256 KB images
+    // so multi-core column-stripe and 2D wavefront unfiltering are bit-for-bit identical!
+    let zlib_stored = |data: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() + (data.len() / 65535 + 2) * 5 + 6);
+        out.push(0x78);
+        out.push(0x01);
+        let mut a = 1u32;
+        let mut b = 0u32;
+        for &byte in data {
+            adler32_step(&mut a, &mut b, byte);
+        }
+        let chunks: Vec<&[u8]> = if data.is_empty() {
+            vec![&[]]
+        } else {
+            data.chunks(65535).collect()
+        };
+        for (ci, ch) in chunks.iter().enumerate() {
+            let final_bit = if ci + 1 == chunks.len() { 1u8 } else { 0u8 };
+            out.push(final_bit); // BTYPE = 00 (stored)
+            let len = ch.len() as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(ch);
+        }
+        out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        out
+    };
+    let w = 601usize;
+    let h = 180usize;
+    let bpp = 3usize;
+    let row_bytes = w * bpp;
+    let mut orig = vec![0u8; row_bytes * h];
+    for (i, b) in orig.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(73) ^ (i >> 7).wrapping_mul(199)) & 0xFF) as u8;
+    }
+    let paeth = |a: i32, b: i32, c: i32| -> u8 {
+        let p = a + b - c;
+        let (pa, pb, pc) = ((p - a).abs(), (p - b).abs(), (p - c).abs());
+        if pa <= pb && pa <= pc {
+            a as u8
+        } else if pb <= pc {
+            b as u8
+        } else {
+            c as u8
+        }
+    };
+
+    for mode in 0..2 {
+        let mut raw = Vec::with_capacity((row_bytes + 1) * h);
+        for r in 0..h {
+            let filt = if mode == 0 {
+                if r % 5 == 0 { 0u8 } else { 2u8 }
+            } else {
+                (r % 5) as u8
+            };
+            raw.push(filt);
+            let cur = &orig[r * row_bytes..(r + 1) * row_bytes];
+            let prev = if r > 0 {
+                Some(&orig[(r - 1) * row_bytes..r * row_bytes])
+            } else {
+                None
+            };
+            for x in 0..row_bytes {
+                let a = if x >= bpp { cur[x - bpp] } else { 0 };
+                let b = prev.map_or(0, |p| p[x]);
+                let c = if x >= bpp {
+                    prev.map_or(0, |p| p[x - bpp])
+                } else {
+                    0
+                };
+                let pred = match filt {
+                    0 => 0,
+                    1 => a,
+                    2 => b,
+                    3 => ((a as u16 + b as u16) >> 1) as u8,
+                    4 => paeth(a as i32, b as i32, c as i32),
+                    _ => 0,
+                };
+                raw.push(cur[x].wrapping_sub(pred));
+            }
+        }
+        let zstream = zlib_stored(&raw);
+        let dict_str = format!(
+            "/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB \
+             /BitsPerComponent 8 /Filter /FlateDecode \
+             /DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns {w} >>"
+        );
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Resources << /XObject << /Im 5 0 R >> >> /Contents 4 0 R >>").into_bytes(),
+            stream_obj("", format!("q {w} 0 0 {h} 0 0 cm /Im Do Q").as_bytes()),
+            stream_obj(&dict_str, &zstream),
+        ]);
+        let pix = render_mem_pdf(pdf, w);
+        assert_eq!(pix.width, w);
+        assert_eq!(pix.height, h);
+        assert_eq!(
+            pix.rgb, orig,
+            "parallel PNG predictor mode={mode} differed from exact reference"
+        );
+    }
+}
+
+#[test]
+fn regression_explicit_1bit_mask_and_nonrect_clip_batch_order() {
+    // 1) Explicit 1-bit `/Mask` (`/ImageMask true`, left half 0 = visible, right half 1 = masked)
+    //    on an RGB image painted over a batched red fill under a non-rectangular triangle clip `W n`!
+    // 2) Followed by a batched blue fill under a second non-rectangular clip `W n` without flushing
+    //    in between, verifying both explicit-mask fast path and non-rect clip batch painter's order.
+    let img_rgb = [0u8, 200, 0, 0, 200, 0, 0, 200, 0, 0, 200, 0]; // 2x2 green
+    let mask_bits = [0x40u8, 0x40u8]; // 2x2 1-bit: bit7=0 (visible), bit6=1 (masked out) per row
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj(
+            "",
+            b"q 0 0 m 100 0 l 100 100 l 0 99 l h W n 1 0 0 rg 0 0 100 100 re f Q \
+              q 0 0 m 60 0 l 59 100 l 0 100 l h W n 0 0 1 rg 0 0 100 100 re f Q \
+              q 40 0 0 40 40 30 cm /Im Do Q",
+        ),
+        stream_obj(
+            "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Mask 6 0 R",
+            &img_rgb,
+        ),
+        stream_obj(
+            "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ImageMask true /BitsPerComponent 1",
+            &mask_bits,
+        ),
+    ]);
+    let pix = render_mem_pdf(pdf, 800);
+    let at = |x_pt: f64, y_pt: f64| px_rgb(&pix, (x_pt * 8.0) as usize, ((100.0 - y_pt) * 8.0) as usize);
+    assert_eq!(at(20.0, 50.0), [0, 0, 255], "second non-rect clipped blue over first red");
+    assert_eq!(at(85.0, 50.0), [255, 0, 0], "first non-rect clipped red outside blue clip");
+    assert_eq!(at(50.0, 50.0), [0, 200, 0], "left half of image visible through explicit 1-bit mask");
+    assert_eq!(at(70.0, 50.0), [255, 0, 0], "right half of image masked out showing red beneath");
+}
+
+#[test]
+fn regression_lazy_nonrect_clip_jordan_cull_and_cropped_window() {
+    // Full-page EvenOdd clip (`W* n`) with a central cutout hole `[30, 30, 70, 70]`:
+    // 1) A red rect `[40, 40, 60, 60]` strictly inside the hole has 0 crossing edges and winding 0
+    //    -> culled in 50 ns by Jordan test (must remain white!).
+    // 2) A green rect `[5, 5, 20, 20]` strictly inside the solid frame has 0 crossing edges and winding 1
+    //    -> promoted to unclipped in 50 ns (must paint solid green!).
+    // 3) A blue rect `[25, 40, 35, 60]` straddling the cutout edge materializes a tight cropped clip mask
+    //    -> left half `[25..30]` blue, right half `[30..35]` clipped out (white!).
+    let content = b"q \
+        0 0 m 100 0 l 100 100 l 0 100 l h \
+        30 30 m 70 30 l 70 70 l 30 70 l h \
+        W* n \
+        1 0 0 rg 40 40 20 20 re f \
+        0 1 0 rg 5 5 15 15 re f \
+        0 0 1 rg 25 40 10 20 re f \
+        Q";
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>".to_vec(),
+        stream_obj("", content),
+    ]);
+    let pix = render_mem_pdf(pdf, 1000);
+    let at = |x_pt: f64, y_pt: f64| px_rgb(&pix, (x_pt * 10.0) as usize, ((100.0 - y_pt) * 10.0) as usize);
+    assert_eq!(at(50.0, 50.0), [255, 255, 255], "rect inside EvenOdd hole must be culled");
+    assert_eq!(at(12.0, 12.0), [0, 255, 0], "rect strictly inside EvenOdd frame must paint unclipped");
+    assert_eq!(at(27.0, 50.0), [0, 0, 255], "left half of straddling rect must paint blue");
+    assert_eq!(at(33.0, 50.0), [255, 255, 255], "right half of straddling rect inside hole must be clipped");
+}

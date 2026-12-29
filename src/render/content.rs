@@ -127,6 +127,7 @@ enum BandCmd {
         rgb: [f32; 3],
         opacity: f32,
         clip: Option<Arc<ClipMask>>,
+        lazy_clips: Option<Arc<crate::render::state::LazyClipChain>>,
         clip_bbox: [usize; 4],
     },
     Stroke {
@@ -139,6 +140,7 @@ enum BandCmd {
         rgb: [f32; 3],
         opacity: f32,
         clip: Option<Arc<ClipMask>>,
+        lazy_clips: Option<Arc<crate::render::state::LazyClipChain>>,
         clip_bbox: [usize; 4],
     },
     GlyphBlit {
@@ -152,6 +154,7 @@ enum BandCmd {
         rgb: [f32; 3],
         opacity: f32,
         clip: Option<Arc<ClipMask>>,
+        lazy_clips: Option<Arc<crate::render::state::LazyClipChain>>,
     },
     DeferredGlyph {
         job_idx: usize,
@@ -161,6 +164,7 @@ enum BandCmd {
         rgb: [f32; 3],
         opacity: f32,
         clip: Option<Arc<ClipMask>>,
+        lazy_clips: Option<Arc<crate::render::state::LazyClipChain>>,
     },
 }
 
@@ -442,17 +446,76 @@ impl<'a> Interpreter<'a> {
             self.flush_fill_batch();
         }
         if self.dash_layer.active {
+            self.ensure_clip_materialized();
             self.surface.ensure_bg();
             self.dash_layer
                 .flush(&mut self.surface, self.state.clip.as_deref());
         }
         if self.deferred_clip.is_active() {
+            self.ensure_clip_materialized();
             self.surface.ensure_bg();
             flush_clip_pending_fill(
                 &mut self.deferred_clip,
                 self.state.clip.as_deref(),
                 &mut self.surface,
             );
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ensure_clip_materialized(&mut self) {
+        let Some(lc) = self.state.lazy_clips.take() else {
+            return;
+        };
+        let base_bb = match &self.state.clip {
+            Some(c) => c.bbox,
+            None => [0, 0, self.surface.width, self.surface.height],
+        };
+        let win = [
+            base_bb[0].max(lc.bbox[0]),
+            base_bb[1].max(lc.bbox[1]),
+            base_bb[2].min(lc.bbox[2]),
+            base_bb[3].min(lc.bbox[3]),
+        ];
+        self.state.clip = materialize_lazy_clip_window(
+            self.surface.width,
+            self.surface.height,
+            self.state.clip.as_deref(),
+            &lc,
+            win,
+            &mut self.clip_scratch,
+        );
+    }
+
+    /// Resolve the active clip (including any deferred `lazy_clips`) strictly over `win` without
+    /// mutating `self.state.lazy_clips`: returns `Ok(None)` when `win` is 100% covered (unclipped!),
+    /// `Err(())` when `win` is 100% clipped out (`cov == 0` everywhere), or `Ok(Some(mask))` cropped to `win`.
+    fn resolve_clip_window(&mut self, win: [usize; 4]) -> std::result::Result<Option<Arc<ClipMask>>, ()> {
+        let Some(ref lc) = self.state.lazy_clips else {
+            if let Some(ref cl) = self.state.clip {
+                if cl.is_empty()
+                    || win[0] >= cl.bbox[2]
+                    || win[2] <= cl.bbox[0]
+                    || win[1] >= cl.bbox[3]
+                    || win[3] <= cl.bbox[1]
+                {
+                    return Err(());
+                }
+            }
+            return Ok(self.state.clip.clone());
+        };
+        let lc_clone = Arc::clone(lc);
+        let res = materialize_lazy_clip_window(
+            self.surface.width,
+            self.surface.height,
+            self.state.clip.as_deref(),
+            &lc_clone,
+            win,
+            &mut self.clip_scratch,
+        );
+        match res {
+            Some(ref m) if m.is_empty() => Err(()),
+            other => Ok(other),
         }
     }
 
@@ -516,31 +579,67 @@ impl<'a> Interpreter<'a> {
             let mut subs = std::mem::take(&mut self.flat_scratch);
             for item in items {
                 match item {
-                    BandCmd::Fill { path, ctm, rule, rgb, opacity, clip, clip_bbox } => {
+                    BandCmd::Fill { path, ctm, rule, rgb, opacity, clip, lazy_clips, clip_bbox } => {
                         if path.ops.len() <= 6 {
                             if let Some([rx0, ry0, rx1, ry1]) = extract_axis_aligned_rect(&path, ctm) {
-                                fill_rect_fast(&mut self.surface, rx0, ry0, rx1, ry1, rgb, opacity, clip_bbox, clip.as_deref());
+                                let bx0 = (rx0.floor().max(0.0) as usize).max(clip_bbox[0]).min(clip_bbox[2]);
+                                let by0 = (ry0.floor().max(0.0) as usize).max(clip_bbox[1]).min(clip_bbox[3]);
+                                let bx1 = (rx1.ceil().max(0.0) as usize).max(bx0).min(clip_bbox[2]);
+                                let by1 = (ry1.ceil().max(0.0) as usize).max(by0).min(clip_bbox[3]);
+                                if bx0 < bx1 && by0 < by1 {
+                                    let eff_clip = match lazy_clips {
+                                        Some(ref lc) => materialize_lazy_clip_window(w, h, clip.as_deref(), lc, [bx0, by0, bx1, by1], &mut self.clip_scratch),
+                                        None => clip,
+                                    };
+                                    if eff_clip.as_ref().map_or(false, |c| c.is_empty()) {
+                                        continue;
+                                    }
+                                    fill_rect_fast(&mut self.surface, rx0, ry0, rx1, ry1, rgb, opacity, [bx0, by0, bx1, by1], eff_clip.as_deref());
+                                }
                                 continue;
                             }
                         }
                         flatten_path_into(&path, ctm, flat_tol, &mut subs);
-                        if !fill_subpaths_micro_direct(&mut self.surface, &subs, clip_bbox, rule, rgb, opacity, clip.as_deref()) {
-                            if let Some(mask) = rasterize_subpaths(&subs, w, h, clip_bbox, rule) {
-                                fill_surface_solid(&mut self.surface, &mask, rgb, opacity, BlendMode::Normal, clip.as_deref(), None);
+                        let Some(pbox) = subpaths_clamped_bbox(&subs, clip_bbox) else { continue; };
+                        let eff_clip = match lazy_clips {
+                            Some(ref lc) => materialize_lazy_clip_window(w, h, clip.as_deref(), lc, pbox, &mut self.clip_scratch),
+                            None => clip,
+                        };
+                        if eff_clip.as_ref().map_or(false, |c| c.is_empty()) {
+                            continue;
+                        }
+                        if !fill_subpaths_micro_direct(&mut self.surface, &subs, pbox, rule, rgb, opacity, eff_clip.as_deref()) {
+                            if let Some(mask) = rasterize_subpaths(&subs, w, h, pbox, rule) {
+                                fill_surface_solid(&mut self.surface, &mask, rgb, opacity, BlendMode::Normal, eff_clip.as_deref(), None);
                             }
                         }
                     }
-                    BandCmd::Stroke { path, ctm, lw_px, cap, join, miter, rgb, opacity, clip, clip_bbox } => {
+                    BandCmd::Stroke { path, ctm, lw_px, cap, join, miter, rgb, opacity, clip, lazy_clips, clip_bbox } => {
                         flatten_path_into(&path, ctm, 0.15, &mut subs);
                         let polys = stroke_to_polygons(&subs, lw_px, cap, join, miter);
-                        if let Some(mask) = rasterize_subpaths_analytical(&polys, w, h, clip_bbox, FillRule::NonZero) {
-                            fill_surface_solid(&mut self.surface, &mask, rgb, opacity, BlendMode::Normal, clip.as_deref(), None);
+                        let Some(pbox) = subpaths_clamped_bbox(&polys, clip_bbox) else { continue; };
+                        let eff_clip = match lazy_clips {
+                            Some(ref lc) => materialize_lazy_clip_window(w, h, clip.as_deref(), lc, pbox, &mut self.clip_scratch),
+                            None => clip,
+                        };
+                        if eff_clip.as_ref().map_or(false, |c| c.is_empty()) {
+                            continue;
+                        }
+                        if let Some(mask) = rasterize_subpaths_analytical(&polys, w, h, pbox, FillRule::NonZero) {
+                            fill_surface_solid(&mut self.surface, &mask, rgb, opacity, BlendMode::Normal, eff_clip.as_deref(), None);
                         }
                     }
-                    BandCmd::GlyphBlit { mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, clip } => {
-                        blit_glyph_mask_serial(&mut self.surface, &mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, clip.as_deref());
+                    BandCmd::GlyphBlit { mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, clip, lazy_clips } => {
+                        let eff_clip = match lazy_clips {
+                            Some(ref lc) => materialize_lazy_clip_window(w, h, clip.as_deref(), lc, [dx_lo, dy_lo, dx_hi, dy_hi], &mut self.clip_scratch),
+                            None => clip,
+                        };
+                        if eff_clip.as_ref().map_or(false, |c| c.is_empty()) {
+                            continue;
+                        }
+                        blit_glyph_mask_serial(&mut self.surface, &mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, eff_clip.as_deref());
                     }
-                    BandCmd::DeferredGlyph { job_idx, ix, iy, bbox, rgb, opacity, clip } => {
+                    BandCmd::DeferredGlyph { job_idx, ix, iy, bbox, rgb, opacity, clip, lazy_clips } => {
                         let mask = &resolved_masks[job_idx];
                         if mask.w > 0 && mask.h > 0 {
                             let gx0 = (ix as i64).saturating_add(mask.dx as i64);
@@ -550,7 +649,14 @@ impl<'a> Interpreter<'a> {
                             let dx_lo = gx0.max(bbox[0] as i64).min(bbox[2] as i64) as usize;
                             let dx_hi = gx0.saturating_add(mask.w as i64).max(bbox[0] as i64).min(bbox[2] as i64) as usize;
                             if dy_lo < dy_hi && dx_lo < dx_hi {
-                                blit_glyph_mask_serial(&mut self.surface, mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, clip.as_deref());
+                                let eff_clip = match lazy_clips {
+                                    Some(ref lc) => materialize_lazy_clip_window(w, h, clip.as_deref(), lc, [dx_lo, dy_lo, dx_hi, dy_hi], &mut self.clip_scratch),
+                                    None => clip,
+                                };
+                                if eff_clip.as_ref().map_or(false, |c| c.is_empty()) {
+                                    continue;
+                                }
+                                blit_glyph_mask_serial(&mut self.surface, mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, eff_clip.as_deref());
                             }
                         }
                     }
@@ -569,6 +675,7 @@ impl<'a> Interpreter<'a> {
                 rgb: [f32; 3],
                 opacity: f32,
                 clip: Option<Arc<ClipMask>>,
+                lazy_clips: Option<Arc<crate::render::state::LazyClipChain>>,
                 bbox: [usize; 4],
             },
             Rect {
@@ -579,6 +686,7 @@ impl<'a> Interpreter<'a> {
                 rgb: [f32; 3],
                 opacity: f32,
                 clip: Option<Arc<ClipMask>>,
+                lazy_clips: Option<Arc<crate::render::state::LazyClipChain>>,
                 bbox: [usize; 4],
             },
             Glyph {
@@ -592,6 +700,7 @@ impl<'a> Interpreter<'a> {
                 rgb: [f32; 3],
                 opacity: f32,
                 clip: Option<Arc<ClipMask>>,
+                lazy_clips: Option<Arc<crate::render::state::LazyClipChain>>,
             },
         }
 
@@ -611,7 +720,7 @@ impl<'a> Interpreter<'a> {
             let mut subs_scratch = std::mem::take(&mut self.flat_scratch);
             for cmd in items {
                 let res = match cmd {
-                    BandCmd::Fill { path, ctm, rule, rgb, opacity, clip, clip_bbox } => {
+                    BandCmd::Fill { path, ctm, rule, rgb, opacity, clip, lazy_clips, clip_bbox } => {
                         if path.ops.len() <= 6 {
                             if let Some([rx0, ry0, rx1, ry1]) = extract_axis_aligned_rect(&path, ctm) {
                                 let bx0 = (rx0.floor().max(0.0) as usize).max(clip_bbox[0]).min(clip_bbox[2]);
@@ -621,7 +730,7 @@ impl<'a> Interpreter<'a> {
                                 if bx0 < bx1 && by0 < by1 {
                                     Some(PrepCmd::Rect {
                                         rx0, ry0, rx1, ry1,
-                                        rgb, opacity, clip,
+                                        rgb, opacity, clip, lazy_clips,
                                         bbox: [bx0, by0, bx1, by1],
                                     })
                                 } else {
@@ -631,31 +740,31 @@ impl<'a> Interpreter<'a> {
                                 flatten_path_into(&path, ctm, flat_tol, &mut subs_scratch);
                                 let subs = std::mem::take(&mut subs_scratch);
                                 subpaths_clamped_bbox(&subs, clip_bbox).map(|bbox| PrepCmd::Poly {
-                                    subs, rule, analytical: false, rgb, opacity, clip, bbox,
+                                    subs, rule, analytical: false, rgb, opacity, clip, lazy_clips, bbox,
                                 })
                             }
                         } else {
                             flatten_path_into(&path, ctm, flat_tol, &mut subs_scratch);
                             let subs = std::mem::take(&mut subs_scratch);
                             subpaths_clamped_bbox(&subs, clip_bbox).map(|bbox| PrepCmd::Poly {
-                                subs, rule, analytical: false, rgb, opacity, clip, bbox,
+                                subs, rule, analytical: false, rgb, opacity, clip, lazy_clips, bbox,
                             })
                         }
                     }
-                    BandCmd::Stroke { path, ctm, lw_px, cap, join, miter, rgb, opacity, clip, clip_bbox } => {
+                    BandCmd::Stroke { path, ctm, lw_px, cap, join, miter, rgb, opacity, clip, lazy_clips, clip_bbox } => {
                         flatten_path_into(&path, ctm, 0.15, &mut subs_scratch);
                         let polys = stroke_to_polygons(&subs_scratch, lw_px, cap, join, miter);
                         subpaths_clamped_bbox(&polys, clip_bbox).map(|bbox| PrepCmd::Poly {
                             subs: polys, rule: FillRule::NonZero, analytical: true,
-                            rgb, opacity, clip, bbox,
+                            rgb, opacity, clip, lazy_clips, bbox,
                         })
                     }
-                    BandCmd::GlyphBlit { mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, clip } => {
+                    BandCmd::GlyphBlit { mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, clip, lazy_clips } => {
                         Some(PrepCmd::Glyph {
-                            mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, clip,
+                            mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, clip, lazy_clips,
                         })
                     }
-                    BandCmd::DeferredGlyph { job_idx, ix, iy, bbox, rgb, opacity, clip } => {
+                    BandCmd::DeferredGlyph { job_idx, ix, iy, bbox, rgb, opacity, clip, lazy_clips } => {
                         let mask = &resolved_masks[job_idx];
                         if mask.w > 0 && mask.h > 0 {
                             let gx0 = (ix as i64).saturating_add(mask.dx as i64);
@@ -668,7 +777,7 @@ impl<'a> Interpreter<'a> {
                                 Some(PrepCmd::Glyph {
                                     mask: Arc::clone(mask),
                                     gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi,
-                                    rgb, opacity, clip,
+                                    rgb, opacity, clip, lazy_clips,
                                 })
                             } else {
                                 None
@@ -702,7 +811,7 @@ impl<'a> Interpreter<'a> {
                 for (j, slot) in sl.iter_mut().enumerate() {
                     let cmd = &items_ref[base + j];
                     *slot = match cmd {
-                        BandCmd::Fill { path, ctm, rule, rgb, opacity, clip, clip_bbox } => {
+                        BandCmd::Fill { path, ctm, rule, rgb, opacity, clip, lazy_clips, clip_bbox } => {
                             if path.ops.len() <= 6 {
                                 if let Some([rx0, ry0, rx1, ry1]) = extract_axis_aligned_rect(path, *ctm) {
                                     let bx0 = (rx0.floor().max(0.0) as usize).max(clip_bbox[0]).min(clip_bbox[2]);
@@ -712,7 +821,7 @@ impl<'a> Interpreter<'a> {
                                     if bx0 < bx1 && by0 < by1 {
                                         Some(PrepCmd::Rect {
                                             rx0, ry0, rx1, ry1,
-                                            rgb: *rgb, opacity: *opacity, clip: clip.clone(),
+                                            rgb: *rgb, opacity: *opacity, clip: clip.clone(), lazy_clips: lazy_clips.clone(),
                                             bbox: [bx0, by0, bx1, by1],
                                         })
                                     } else {
@@ -722,35 +831,35 @@ impl<'a> Interpreter<'a> {
                                     let subs = flatten_path(path, *ctm, flat_tol);
                                     subpaths_clamped_bbox(&subs, *clip_bbox).map(|bbox| PrepCmd::Poly {
                                         subs, rule: *rule, analytical: false,
-                                        rgb: *rgb, opacity: *opacity, clip: clip.clone(), bbox,
+                                        rgb: *rgb, opacity: *opacity, clip: clip.clone(), lazy_clips: lazy_clips.clone(), bbox,
                                     })
                                 }
                             } else {
                                 let subs = flatten_path(path, *ctm, flat_tol);
                                 subpaths_clamped_bbox(&subs, *clip_bbox).map(|bbox| PrepCmd::Poly {
                                     subs, rule: *rule, analytical: false,
-                                    rgb: *rgb, opacity: *opacity, clip: clip.clone(), bbox,
+                                    rgb: *rgb, opacity: *opacity, clip: clip.clone(), lazy_clips: lazy_clips.clone(), bbox,
                                 })
                             }
                         }
-                        BandCmd::Stroke { path, ctm, lw_px, cap, join, miter, rgb, opacity, clip, clip_bbox } => {
+                        BandCmd::Stroke { path, ctm, lw_px, cap, join, miter, rgb, opacity, clip, lazy_clips, clip_bbox } => {
                             let subs = flatten_path(path, *ctm, 0.15);
                             let polys = stroke_to_polygons(&subs, *lw_px, *cap, *join, *miter);
                             subpaths_clamped_bbox(&polys, *clip_bbox).map(|bbox| PrepCmd::Poly {
                                 subs: polys, rule: FillRule::NonZero, analytical: true,
-                                rgb: *rgb, opacity: *opacity, clip: clip.clone(), bbox,
+                                rgb: *rgb, opacity: *opacity, clip: clip.clone(), lazy_clips: lazy_clips.clone(), bbox,
                             })
                         }
-                        BandCmd::GlyphBlit { mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, clip } => {
+                        BandCmd::GlyphBlit { mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, clip, lazy_clips } => {
                             Some(PrepCmd::Glyph {
                                 mask: Arc::clone(mask),
                                 gx0: *gx0, gy0: *gy0,
                                 dx_lo: *dx_lo, dx_hi: *dx_hi,
                                 dy_lo: *dy_lo, dy_hi: *dy_hi,
-                                rgb: *rgb, opacity: *opacity, clip: clip.clone(),
+                                rgb: *rgb, opacity: *opacity, clip: clip.clone(), lazy_clips: lazy_clips.clone(),
                             })
                         }
-                        BandCmd::DeferredGlyph { job_idx, ix, iy, bbox, rgb, opacity, clip } => {
+                        BandCmd::DeferredGlyph { job_idx, ix, iy, bbox, rgb, opacity, clip, lazy_clips } => {
                             let mask = &resolved_ref[*job_idx];
                             if mask.w > 0 && mask.h > 0 {
                                 let gx0 = (*ix as i64).saturating_add(mask.dx as i64);
@@ -763,7 +872,7 @@ impl<'a> Interpreter<'a> {
                                     Some(PrepCmd::Glyph {
                                         mask: Arc::clone(mask),
                                         gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi,
-                                        rgb: *rgb, opacity: *opacity, clip: clip.clone(),
+                                        rgb: *rgb, opacity: *opacity, clip: clip.clone(), lazy_clips: lazy_clips.clone(),
                                     })
                                 } else {
                                     None
@@ -791,6 +900,153 @@ impl<'a> Interpreter<'a> {
         }
         if cmds.is_empty() || min_y >= max_y {
             return;
+        }
+
+        // Stage 1.5: Resolve deferred non-rectangular `lazy_clips` via O(V) Liang-Barsky + Jordan
+        // culling (50 ns unclipped/culled fast-path!) and parallel cropped union-bbox materialization!
+        let has_any_lazy = cmds.iter().any(|c| match c {
+            PrepCmd::Poly { lazy_clips, .. }
+            | PrepCmd::Rect { lazy_clips, .. }
+            | PrepCmd::Glyph { lazy_clips, .. } => lazy_clips.is_some(),
+        });
+        if has_any_lazy {
+            struct LazyGroup {
+                base_ptr: usize,
+                lc_ptr: usize,
+                base_clip: Option<Arc<ClipMask>>,
+                lc: Arc<crate::render::state::LazyClipChain>,
+                union_win: [usize; 4],
+                cmd_indices: Vec<usize>,
+            }
+            let mut groups: Vec<LazyGroup> = Vec::new();
+            let mut culled = vec![false; cmds.len()];
+
+            for (ci, cmd) in cmds.iter_mut().enumerate() {
+                let (cbox, clip_slot, lc_slot) = match cmd {
+                    PrepCmd::Poly { bbox, clip, lazy_clips, .. }
+                    | PrepCmd::Rect { bbox, clip, lazy_clips, .. } => (*bbox, clip, lazy_clips),
+                    PrepCmd::Glyph { dx_lo, dy_lo, dx_hi, dy_hi, clip, lazy_clips, .. } => {
+                        ([*dx_lo, *dy_lo, *dx_hi, *dy_hi], clip, lazy_clips)
+                    }
+                };
+                let Some(lc) = lc_slot.take() else {
+                    continue;
+                };
+                let mut any_outside = false;
+                let mut any_crossing = false;
+                for (poly, rule) in &lc.polys {
+                    match classify_poly_vs_window(poly, *rule, cbox) {
+                        PolyWinRel::Outside => {
+                            any_outside = true;
+                            break;
+                        }
+                        PolyWinRel::Inside => {}
+                        PolyWinRel::Crossing => {
+                            any_crossing = true;
+                        }
+                    }
+                }
+                if any_outside {
+                    culled[ci] = true;
+                    continue;
+                }
+                if !any_crossing {
+                    // Every polygon in `lc` covers `cbox` with solid coverage `1.0` -> keep `base_clip` only!
+                    continue;
+                }
+                let base_ptr = clip_slot.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize);
+                let lc_ptr = Arc::as_ptr(&lc) as usize;
+                if let Some(g) = groups.iter_mut().find(|g| g.base_ptr == base_ptr && g.lc_ptr == lc_ptr) {
+                    g.union_win[0] = g.union_win[0].min(cbox[0]);
+                    g.union_win[1] = g.union_win[1].min(cbox[1]);
+                    g.union_win[2] = g.union_win[2].max(cbox[2]);
+                    g.union_win[3] = g.union_win[3].max(cbox[3]);
+                    g.cmd_indices.push(ci);
+                } else {
+                    groups.push(LazyGroup {
+                        base_ptr,
+                        lc_ptr,
+                        base_clip: clip_slot.clone(),
+                        lc,
+                        union_win: cbox,
+                        cmd_indices: vec![ci],
+                    });
+                }
+            }
+
+            if !groups.is_empty() {
+                #[cfg(feature = "trace")]
+                let _trace_clip = crate::trace::Phase::new("clip: path -> mask");
+                let ng = groups.len();
+                let mut built: Vec<Option<Option<Arc<ClipMask>>>> = vec![None; ng];
+                if ng >= 2 && crate::pool::available_threads() >= 2 {
+                    let groups_ref = &groups;
+                    crate::pool::parallel_chunks_mut(&mut built, 1, |gi, slot| {
+                        let g = &groups_ref[gi];
+                        let mut scratch = ClipScratch::new();
+                        slot[0] = Some(materialize_lazy_clip_window(
+                            w,
+                            h,
+                            g.base_clip.as_deref(),
+                            &g.lc,
+                            g.union_win,
+                            &mut scratch,
+                        ));
+                    });
+                } else {
+                    for (gi, g) in groups.iter().enumerate() {
+                        built[gi] = Some(materialize_lazy_clip_window(
+                            w,
+                            h,
+                            g.base_clip.as_deref(),
+                            &g.lc,
+                            g.union_win,
+                            &mut self.clip_scratch,
+                        ));
+                    }
+                }
+                for (g, res_opt) in groups.into_iter().zip(built.into_iter()) {
+                    let mat = res_opt.unwrap_or(None);
+                    let is_empty = mat.as_ref().map_or(false, |m| m.is_empty());
+                    for ci in g.cmd_indices {
+                        if is_empty {
+                            culled[ci] = true;
+                        } else {
+                            match &mut cmds[ci] {
+                                PrepCmd::Poly { clip, .. }
+                                | PrepCmd::Rect { clip, .. }
+                                | PrepCmd::Glyph { clip, .. } => {
+                                    *clip = mat.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if culled.iter().any(|&c| c) {
+                let mut keep_i = 0usize;
+                cmds.retain(|_| {
+                    let k = !culled[keep_i];
+                    keep_i += 1;
+                    k
+                });
+                min_y = h;
+                max_y = 0;
+                for c in &cmds {
+                    let (cy0, cy1) = match c {
+                        PrepCmd::Poly { bbox, .. } | PrepCmd::Rect { bbox, .. } => (bbox[1], bbox[3]),
+                        PrepCmd::Glyph { dy_lo, dy_hi, .. } => (*dy_lo, *dy_hi),
+                    };
+                    if cy0 < cy1 {
+                        min_y = min_y.min(cy0);
+                        max_y = max_y.max(cy1);
+                    }
+                }
+                if cmds.is_empty() || min_y >= max_y {
+                    return;
+                }
+            }
         }
 
         // Stage 2: O(N) 64-row horizontal band binning + 10-core L2-cache band rasterization & compositing!
@@ -828,7 +1084,7 @@ impl<'a> Interpreter<'a> {
 
             for &ci in bin {
                 match &cmds_ref[ci as usize] {
-                    PrepCmd::Rect { rx0, ry0, rx1, ry1, rgb, opacity, clip, bbox } => {
+                    PrepCmd::Rect { rx0, ry0, rx1, ry1, rgb, opacity, clip, bbox, .. } => {
                         let lo = r0.max(bbox[1]);
                         let hi = r1.min(bbox[3]);
                         if lo >= hi { continue; }
@@ -995,7 +1251,7 @@ impl<'a> Interpreter<'a> {
                             }
                         }
                     }
-                    PrepCmd::Poly { subs, rule, analytical, rgb, opacity, clip, bbox } => {
+                    PrepCmd::Poly { subs, rule, analytical, rgb, opacity, clip, bbox, .. } => {
                         let lo = r0.max(bbox[1]);
                         let hi = r1.min(bbox[3]);
                         if lo >= hi { continue; }
@@ -1075,7 +1331,7 @@ impl<'a> Interpreter<'a> {
                             }
                         }
                     }
-                    PrepCmd::Glyph { mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, clip } => {
+                    PrepCmd::Glyph { mask, gx0, gy0, dx_lo, dx_hi, dy_lo, dy_hi, rgb, opacity, clip, .. } => {
                         let lo = r0.max(*dy_lo);
                         let hi = r1.min(*dy_hi);
                         if lo >= hi { continue; }
@@ -1195,6 +1451,15 @@ impl<'a> Interpreter<'a> {
     /// stack `[f64; 8]` array with ZERO `PdfObj` allocations, falling back seamlessly to `Lexer` for
     /// names, strings, arrays, dicts, and inline images.
     pub fn execute_stream(&mut self, data: &[u8], resources: &PdfObj) -> Result<()> {
+        self.execute_stream_with_mode(data, resources, false)
+    }
+
+    fn execute_stream_with_mode(
+        &mut self,
+        data: &[u8],
+        resources: &PdfObj,
+        keep_batch: bool,
+    ) -> Result<()> {
         // Invalidate raw-pointer font cache across stream boundaries: nested forms, soft masks,
         // Type 3 glyphs, and patterns pass stack-allocated `PdfObj` resources that can reuse the
         // exact same stack address across sequential invocations.
@@ -1213,7 +1478,7 @@ impl<'a> Interpreter<'a> {
         } else {
             self.execute_stream_serial(data, resources)
         };
-        if self.spec.is_none() {
+        if self.spec.is_none() && (!keep_batch || cfg!(feature = "legacy-flush")) {
             self.flush_pending_clip_fill();
         }
         self.active_font = None;
@@ -2177,6 +2442,7 @@ impl<'a> Interpreter<'a> {
             if !self.fill_batch.is_empty() {
                 self.flush_fill_batch();
             }
+            self.ensure_clip_materialized();
             if self.deferred_clip.is_active() {
                 self.surface.ensure_bg();
                 flush_clip_pending_fill(
@@ -3019,9 +3285,11 @@ impl<'a> Interpreter<'a> {
         self.path.clear();
         if duty > 0.0 {
             if self.dash_layer.active {
+                self.ensure_clip_materialized();
                 self.dash_layer.flush(&mut self.surface, self.state.clip.as_deref());
             }
             self.flush_pending_clip_fill();
+            self.ensure_clip_materialized();
             let rgb = self.state.stroke_rgb();
             if self.surface.rgb8.is_some()
                 && self.state.blend_mode == BlendMode::Normal
@@ -3193,6 +3461,7 @@ impl<'a> Interpreter<'a> {
             }
 
             self.flush_pending_clip_fill();
+            self.ensure_clip_materialized();
 
             // Reserve empty slots (each worker allocates & faults its own 16 MB buffer IN PARALLEL!)
             while layer_pool.len() < run_len {
@@ -3607,6 +3876,10 @@ impl<'a> Interpreter<'a> {
                         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                         (None, None) => true,
                         _ => false,
+                    } && match (&self.state.lazy_clips, &prev.lazy_clips) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
                     };
                     // Queued fills and glyphs carry their own clip, so only the layers that are
                     // resolved against the live clip have to be flushed before it changes.
@@ -3688,6 +3961,7 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 if !self.text_clip_path.is_empty() {
+                    self.ensure_clip_materialized();
                     let subs = flatten_path(&self.text_clip_path, Matrix::IDENTITY, 0.15);
                     if self.state.clip.as_ref().map_or(false, |c| Arc::strong_count(c) > 1) {
                         self.flush_pending_clip_fill();
@@ -3920,6 +4194,10 @@ impl<'a> Interpreter<'a> {
             b"Q" => {
                 if let Some(prev) = self.stack.pop() {
                     let same_clip = match (&self.state.clip, &prev.clip) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    } && match (&self.state.lazy_clips, &prev.lazy_clips) {
                         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                         (None, None) => true,
                         _ => false,
@@ -4266,7 +4544,6 @@ impl<'a> Interpreter<'a> {
             }
             b"Do" if !args.is_empty() => {
                 if self.hidden_depth == 0 {
-                    self.flush_pending_clip_fill();
                     if let Some(name) = args[0].as_name() {
                         self.exec_xobject(name, resources);
                     }
@@ -4280,6 +4557,7 @@ impl<'a> Interpreter<'a> {
             }
             b"ET" => {
                 if !self.text_clip_path.is_empty() {
+                    self.ensure_clip_materialized();
                     let subs = flatten_path(&self.text_clip_path, Matrix::IDENTITY, 0.15);
                     if self.state.clip.as_ref().map_or(false, |c| Arc::strong_count(c) > 1) {
                         self.flush_pending_clip_fill();
@@ -4394,9 +4672,18 @@ impl<'a> Interpreter<'a> {
     }
 
     fn clip_bbox(&self) -> [usize; 4] {
-        match &self.state.clip {
+        let base = match &self.state.clip {
             Some(c) => c.bbox,
             None => [0, 0, self.surface.width, self.surface.height],
+        };
+        if let Some(ref lc) = self.state.lazy_clips {
+            let x0 = base[0].max(lc.bbox[0]);
+            let y0 = base[1].max(lc.bbox[1]);
+            let x1 = base[2].min(lc.bbox[2]).max(x0);
+            let y1 = base[3].min(lc.bbox[3]).max(y0);
+            [x0, y0, x1, y1]
+        } else {
+            base
         }
     }
 
@@ -4606,6 +4893,7 @@ impl<'a> Interpreter<'a> {
                 if !self.fill_batch.is_empty() {
                     self.flush_fill_batch();
                 }
+                self.ensure_clip_materialized();
                 // Ultra-fast O(1) subpixel ink density loop: flat 4 KB L1D metrics + same-pixel batching!
                 let [a, b_m, c_m, d_m, mut tx, mut ty] = trm0.0;
                 let g00 = a * 0.001;
@@ -4822,6 +5110,7 @@ impl<'a> Interpreter<'a> {
                         if !interp.fill_batch.is_empty() {
                             interp.flush_fill_batch();
                         }
+                        interp.ensure_clip_materialized();
                         // Exact analytical O(1) subpixel ink density (zero flatten/raster/alloc!)
                         let cx_g = 0.5 * (cg.bbox[0] + cg.bbox[2]);
                         let cy_g = 0.5 * (cg.bbox[1] + cg.bbox[3]);
@@ -4935,6 +5224,7 @@ impl<'a> Interpreter<'a> {
                                             rgb,
                                             opacity,
                                             clip: interp.state.clip.clone(),
+                                            lazy_clips: interp.state.lazy_clips.clone(),
                                         });
                                         if interp.fill_batch.len() >= 4096 {
                                             interp.flush_fill_batch();
@@ -4943,6 +5233,7 @@ impl<'a> Interpreter<'a> {
                                         if !interp.fill_batch.is_empty() {
                                             interp.flush_fill_batch();
                                         }
+                                        interp.ensure_clip_materialized();
                                         let clip_ref = interp.state.clip.as_deref();
                                         let mr_start = (dy_lo as i64 - gy0) as usize;
                                         let mc_start = (dx_lo as i64 - gx0) as usize;
@@ -5090,6 +5381,7 @@ impl<'a> Interpreter<'a> {
                                 rgb,
                                 opacity,
                                 clip: interp.state.clip.clone(),
+                                lazy_clips: interp.state.lazy_clips.clone(),
                             });
                             if interp.fill_batch.len() >= 4096 || interp.pending_glyphs.len() >= 512 {
                                 interp.flush_fill_batch();
@@ -5134,6 +5426,7 @@ impl<'a> Interpreter<'a> {
                                     if !interp.fill_batch.is_empty() {
                                         interp.flush_fill_batch();
                                     }
+                                    interp.ensure_clip_materialized();
                                     blit_glyph_mask_serial(
                                         &mut interp.surface,
                                         &gmask,
@@ -5208,6 +5501,7 @@ impl<'a> Interpreter<'a> {
                 if !self.fill_batch.is_empty() {
                     self.flush_fill_batch();
                 }
+                self.ensure_clip_materialized();
                 let subs = flatten_path(&combined_dev_path, Matrix::IDENTITY, 0.15);
                 if do_fill {
                     if let Some(mask) = rasterize_subpaths(
@@ -5269,6 +5563,7 @@ impl<'a> Interpreter<'a> {
         }
 
         // Type 3 font fallback
+        self.ensure_clip_materialized();
         let glyphs = font.decode_glyphs(bytes);
         let mut combined_dev_path = Path::new();
 
@@ -5477,6 +5772,7 @@ impl<'a> Interpreter<'a> {
                                     shift_ctm.0[5] -= gy0 as f64;
                                     self.state.ctm = shift_ctm;
                                     self.state.clip = None;
+                                    self.state.lazy_clips = None;
                                     self.state.soft_mask = None;
                                     self.state.fill_alpha = 1.0;
                                     self.state.stroke_alpha = 1.0;
@@ -5737,6 +6033,7 @@ impl<'a> Interpreter<'a> {
     }
 
     fn exec_shading(&mut self, name: &[u8], resources: &PdfObj) {
+        self.ensure_clip_materialized();
         self.surface.ensure_bg();
         let Some(sh_dict_raw) = resources.dict_get(b"Shading") else {
             return;
@@ -5894,9 +6191,18 @@ impl<'a> Interpreter<'a> {
             && self.state.soft_mask.is_none()
             && self.surface.isolated
             && !self.surface.knockout
-            && self.state.clip.is_some()
+            && (self.state.clip.is_some() || self.state.lazy_clips.is_some())
             && path_covers_bbox(&self.path, self.state.ctm, bbox)
         {
+            if !self.fill_batch.is_empty() {
+                self.flush_fill_batch();
+            }
+            self.ensure_clip_materialized();
+            if self.dash_layer.active {
+                self.surface.ensure_bg();
+                self.dash_layer
+                    .flush(&mut self.surface, self.state.clip.as_deref());
+            }
             self.deferred_clip.pending_fill = Some(self.state.fill_rgb());
             return;
         }
@@ -5932,6 +6238,7 @@ impl<'a> Interpreter<'a> {
                     if !self.fill_batch.is_empty() {
                         self.flush_fill_batch();
                     }
+                    self.ensure_clip_materialized();
                     if self.deferred_clip.is_active() {
                         self.surface.ensure_bg();
                         flush_clip_pending_fill(
@@ -5962,6 +6269,7 @@ impl<'a> Interpreter<'a> {
             && self.surface.pending_bg.is_some()
             && self.state.fill_alpha >= 0.9999
             && self.state.clip.is_none()
+            && self.state.lazy_clips.is_none()
             && self.path.ops.len() <= 6;
         if allow_batch
             && fast_solid
@@ -5974,11 +6282,13 @@ impl<'a> Interpreter<'a> {
             && self.spec.is_none()
         {
             if self.dash_layer.active {
+                self.ensure_clip_materialized();
                 self.surface.ensure_bg();
                 self.dash_layer
                     .flush(&mut self.surface, self.state.clip.as_deref());
             }
             if self.deferred_clip.is_active() {
+                self.ensure_clip_materialized();
                 self.surface.ensure_bg();
                 flush_clip_pending_fill(
                     &mut self.deferred_clip,
@@ -5993,6 +6303,7 @@ impl<'a> Interpreter<'a> {
                 rgb: self.state.fill_rgb(),
                 opacity: self.state.fill_alpha,
                 clip: self.state.clip.clone(),
+                lazy_clips: self.state.lazy_clips.clone(),
                 clip_bbox: bbox,
             });
             if self.fill_batch.len() >= 2048 {
@@ -6002,6 +6313,7 @@ impl<'a> Interpreter<'a> {
         }
 
         self.flush_pending_clip_fill();
+        self.ensure_clip_materialized();
 
         // Fast-path axis-aligned single rectangle fill (zero mask allocation + deferred full-page bg!)
         // A single rectangle NEVER has > 6 PathOps -> skip scanning 8+ vertex polygons!
@@ -6190,6 +6502,7 @@ impl<'a> Interpreter<'a> {
                 rgb: self.state.stroke_rgb(),
                 opacity: self.state.stroke_alpha,
                 clip: self.state.clip.clone(),
+                lazy_clips: self.state.lazy_clips.clone(),
                 clip_bbox: bbox,
             });
             if self.fill_batch.len() >= 2048 {
@@ -6202,6 +6515,7 @@ impl<'a> Interpreter<'a> {
         if !self.fill_batch.is_empty() {
             self.flush_fill_batch();
         }
+        self.ensure_clip_materialized();
 
         // Direct zero-length & ultra-short round-cap disk stamper (ISO 32000 §8.5.3.2):
         // Handles BOTH single-disk (`ops.len() == 2`) AND multi-disk zero-length `S` paths,
@@ -6605,6 +6919,7 @@ impl<'a> Interpreter<'a> {
                 return;
             }
             if !self.deferred_clip.is_active()
+                && self.state.lazy_clips.is_none()
                 && self.state.clip.as_ref().map_or(true, |c| c.is_rect())
             {
                 // A rectangular clip costs nothing to copy: queued fills and glyphs keep the clip
@@ -6633,7 +6948,27 @@ impl<'a> Interpreter<'a> {
                 return;
             }
         }
-        if !self.fill_batch.is_empty() {
+        // Queued fills, strokes, and glyphs in `self.fill_batch` carry their own `Arc<ClipMask>`
+        // snapshot: keep the batch alive across non-rectangular `W`/`W* n` clips unless a live-clip
+        // layer (`dash_layer` / `deferred_clip`) is active or `fill_batch` is the sole extra owner
+        // of a large bitmap `ClipMask` not already shared on `self.stack`.
+        let batch_sole_large_clip_owner = !self.fill_batch.is_empty()
+            && self.state.clip.as_ref().map_or(false, |c| {
+                !c.is_rect()
+                    && c.alpha.len() >= 250_000
+                    && Arc::strong_count(c) > 1
+                    && !self
+                        .stack
+                        .iter()
+                        .rev()
+                        .any(|s| s.clip.as_ref().map_or(false, |sc| Arc::ptr_eq(sc, c)))
+            });
+        if (cfg!(feature = "legacy-flush")
+            || self.dash_layer.active
+            || self.deferred_clip.is_active()
+            || batch_sole_large_clip_owner)
+            && !self.fill_batch.is_empty()
+        {
             self.flush_fill_batch();
         }
         if self.dash_layer.active {
@@ -6644,7 +6979,35 @@ impl<'a> Interpreter<'a> {
         let mut subs = std::mem::take(&mut self.flat_scratch);
         let clip_tol = if self.path.ops.len() <= 32 { 0.04 } else { 0.15 };
         flatten_path_into(&self.path, self.state.ctm, clip_tol, &mut subs);
-        if self.state.clip.as_ref().map_or(false, |c| Arc::strong_count(c) > 1) {
+        let total_edges: usize = subs.iter().map(|sp| sp.pts.len()).sum();
+
+        // Defer non-rectangular clip mask rasterization (`lazy_clips`) when no live-clip layer is
+        // active: paints will cull in 50 ns via O(V) Liang-Barsky + Jordan winding or materialize
+        // strictly over the tight union bbox of crossing paints (60x smaller than full-page @4000!).
+        if !cfg!(feature = "legacy-flush")
+            && !self.deferred_clip.is_active()
+            && !self.dash_layer.active
+            && total_edges <= 1024
+        {
+            let new_bb = subpaths_clamped_bbox(&subs, cur_bbox).unwrap_or([0, 0, 0, 0]);
+            let poly_arc = Arc::new(subs);
+            if let Some(ref mut lc_arc) = self.state.lazy_clips {
+                let lc = Arc::make_mut(lc_arc);
+                lc.bbox = new_bb;
+                lc.polys.push((poly_arc, rule));
+            } else {
+                self.state.lazy_clips = Some(Arc::new(crate::render::state::LazyClipChain {
+                    bbox: new_bb,
+                    polys: vec![(poly_arc, rule)],
+                }));
+            }
+            return;
+        }
+
+        self.ensure_clip_materialized();
+        if self.deferred_clip.is_active()
+            && self.state.clip.as_ref().map_or(false, |c| Arc::strong_count(c) > 1)
+        {
             self.flush_pending_clip_fill();
         }
         let clip_arc = self
@@ -7068,7 +7431,9 @@ impl<'a> Interpreter<'a> {
             }
         }
 
-        let data: Vec<u8> = if st.obj_num != 0 {
+        let cached_arc: Option<Arc<Vec<u8>>>;
+        let owned_data: Vec<u8>;
+        let data: &[u8] = if st.obj_num != 0 {
             if let Some(hit) = self.cache.decoded_images.get(&(st.obj_num, 0)).cloned() {
                 // A converted cache entry (`bpc` / `cs_name`) is no longer raw DeviceGray samples.
                 if hit.bpc.is_none()
@@ -7077,7 +7442,8 @@ impl<'a> Interpreter<'a> {
                     && hit.height == ih
                     && hit.data.len() >= iw * ih
                 {
-                    hit.data.to_vec()
+                    cached_arc = Some(hit.data);
+                    cached_arc.as_ref().unwrap().as_slice()
                 } else {
                     return None;
                 }
@@ -7102,7 +7468,8 @@ impl<'a> Interpreter<'a> {
                 if nf != 1 || dw != iw || dh != ih || dec.len() < iw * ih {
                     return None;
                 }
-                dec
+                owned_data = dec;
+                &owned_data
             } else {
                 let row = iw;
                 let max_out = ih.saturating_mul(row + 4).saturating_add(65_536).min(64 * 1024 * 1024);
@@ -7110,7 +7477,8 @@ impl<'a> Interpreter<'a> {
                 if dec.len() < iw * ih {
                     return None;
                 }
-                dec
+                owned_data = dec;
+                &owned_data
             }
         } else {
             return None;
@@ -7144,6 +7512,9 @@ impl<'a> Interpreter<'a> {
             let b = p[2] * a + bc[2] * (1.0 - a);
             Some((0.3 * r + 0.59 * g + 0.11 * b).clamp(0.0, 1.0))
         };
+        let run_par_mask = dst_h.saturating_mul(dst_w) >= 32_768
+            && dst_h >= 16
+            && crate::pool::available_threads() >= 2;
         if use_box {
             let mut box_x = Vec::with_capacity(dst_w);
             let py_mid = y0 as f64 + 0.5;
@@ -7165,12 +7536,8 @@ impl<'a> Interpreter<'a> {
                 }
             }
             let box_x = &box_x;
-            let data = &data;
             let tbl = &tbl;
-            crate::pool::parallel_chunks_mut(&mut alpha, cw, |py, row| {
-                if py < y0 || py >= y1 {
-                    return;
-                }
+            let eval_box_row = |py: usize, row: &mut [f32]| {
                 let (_, b0) = inv.transform(x0 as f64 + 0.5, py as f64);
                 let (_, b1) = inv.transform(x0 as f64 + 0.5, (py + 1) as f64);
                 let span = (b1 - b0).abs();
@@ -7226,14 +7593,22 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 }
-            });
+            };
+            let active_slice = &mut alpha[y0 * cw..y1 * cw];
+            if run_par_mask {
+                crate::pool::parallel_chunks_mut(active_slice, cw, |dy, row| {
+                    eval_box_row(y0 + dy, row);
+                });
+            } else {
+                for (dy, row) in active_slice.chunks_mut(cw).enumerate() {
+                    eval_box_row(y0 + dy, row);
+                }
+            }
         } else {
-            let data = &data;
             let lut = &lut;
-            crate::pool::parallel_chunks_mut(&mut alpha, cw, |py, row| {
+            let eval_nn_row = |py: usize, row: &mut [f32]| {
                 let (_, v) = inv.transform(x0 as f64 + 0.5, py as f64 + 0.5);
-                let row_ok = v >= 0.0 && v <= 1.0 && py >= y0 && py < y1;
-                if !row_ok {
+                if !(0.0..=1.0).contains(&v) {
                     return;
                 }
                 let iy = (((1.0 - v) * ih as f64).floor() as usize).min(ih - 1);
@@ -7246,7 +7621,7 @@ impl<'a> Interpreter<'a> {
                         continue;
                     }
                     let (u, _) = inv.transform(px as f64 + 0.5, py as f64 + 0.5);
-                    if u < 0.0 || u > 1.0 {
+                    if !(0.0..=1.0).contains(&u) {
                         continue;
                     }
                     let ix = ((u * iw as f64).floor() as usize).min(iw - 1);
@@ -7257,7 +7632,17 @@ impl<'a> Interpreter<'a> {
                     let b = g * c + bc[2] * (1.0 - c);
                     row[px] = (0.3 * r + 0.59 * gg + 0.11 * b).clamp(0.0, 1.0);
                 }
-            });
+            };
+            let active_slice = &mut alpha[y0 * cw..y1 * cw];
+            if run_par_mask {
+                crate::pool::parallel_chunks_mut(active_slice, cw, |dy, row| {
+                    eval_nn_row(y0 + dy, row);
+                });
+            } else {
+                for (dy, row) in active_slice.chunks_mut(cw).enumerate() {
+                    eval_nn_row(y0 + dy, row);
+                }
+            }
         }
         Some(alpha)
     }
@@ -7800,7 +8185,10 @@ impl<'a> Interpreter<'a> {
         let subtype = dict_get(&st.dict, b"Subtype").and_then(|o| o.as_name());
         match subtype {
             Some(b"Form") => self.draw_form_xobject(st, resources),
-            Some(b"Image") => self.draw_image_xobject(st, resources),
+            Some(b"Image") => {
+                self.flush_pending_clip_fill();
+                self.draw_image_xobject(st, resources);
+            }
             _ => {}
         }
     }
@@ -8389,9 +8777,11 @@ impl<'a> Interpreter<'a> {
                                         None => parent_res.clone(),
                                     };
                                     self.flush_pending_clip_fill();
+                                    let Ok(clip_arc) = self.resolve_clip_window([vis_x0, vis_y0, vis_x1, vis_y1]) else {
+                                        return;
+                                    };
                                     let opacity = self.state.fill_alpha;
                                     let mode = self.state.blend_mode;
-                                    let clip_arc = self.state.clip.clone();
                                     let smask_arc = self.state.soft_mask.clone();
                                     self.surface.ensure_bg();
                                     if mode != BlendMode::Normal
@@ -8459,6 +8849,7 @@ impl<'a> Interpreter<'a> {
                                         let mut child_state = saved_state.clone();
                                         child_state.ctm = strip_ctm;
                                         child_state.clip = None;
+            child_state.lazy_clips = None;
                                         child_state.fill_alpha = 1.0;
                                         child_state.stroke_alpha = 1.0;
                                         child_state.blend_mode = BlendMode::Normal;
@@ -8747,6 +9138,7 @@ impl<'a> Interpreter<'a> {
                                     let mut child_state = saved_state.clone();
                                     child_state.ctm = strip_ctm;
                                     child_state.clip = None;
+            child_state.lazy_clips = None;
                                     child_state.fill_alpha = 1.0;
                                     child_state.stroke_alpha = 1.0;
                                     child_state.blend_mode = BlendMode::Normal;
@@ -8819,6 +9211,7 @@ impl<'a> Interpreter<'a> {
                                 let mut child_state = saved_state.clone();
                                 child_state.ctm = local_ctm;
                                 child_state.clip = None;
+            child_state.lazy_clips = None;
                                 child_state.fill_alpha = 1.0;
                                 child_state.stroke_alpha = 1.0;
                                 child_state.blend_mode = BlendMode::Normal;
@@ -8863,6 +9256,8 @@ impl<'a> Interpreter<'a> {
                             entry
                         };
 
+                        self.flush_pending_clip_fill();
+                        self.ensure_clip_materialized();
                         blit_cached_form(
                             &mut self.surface,
                             &cached,
@@ -8913,6 +9308,7 @@ impl<'a> Interpreter<'a> {
             && self.state.stroke_pattern.is_none()
             && self.surface.width * self.surface.height <= 4_000_000
             && self.state.clip.is_none()
+            && self.state.lazy_clips.is_none()
             && self.state.soft_mask.is_none()
             && self.state.blend_mode == BlendMode::Normal
             && self.state.fill_alpha >= 0.999
@@ -8922,6 +9318,7 @@ impl<'a> Interpreter<'a> {
             let state_hash = inherited_form_state_hash(&self.state);
             let key = (st.obj_num, self.surface.width, self.surface.height, ctm_q, state_hash);
             if let Some(stamp) = self.cache.page_forms.get(&key).cloned() {
+                self.flush_pending_clip_fill();
                 blit_compact_stamp(&mut self.surface, &stamp);
                 return;
             }
@@ -9007,7 +9404,6 @@ impl<'a> Interpreter<'a> {
         }
 
         if let Some(gdict) = group_info {
-            self.flush_pending_clip_fill();
             let isolated = gdict.dict_get(b"I").and_then(|o| o.as_bool()).unwrap_or(false);
             let knockout = gdict.dict_get(b"K").and_then(|o| o.as_bool()).unwrap_or(false);
             let group_opacity = saved_state.fill_alpha;
@@ -9015,12 +9411,6 @@ impl<'a> Interpreter<'a> {
             let group_smask = saved_state.soft_mask.clone();
 
             // ISO 32000-1 §11.4.4–§11.4.6 Exact Transparency Group Pass-Through Elision:
-            // When `group_opacity == 1.0`, `group_mode == Normal`, `group_smask == None`, and `!parent.knockout`:
-            // - A non-isolated non-knockout group is ALGEBRAICALLY IDENTICAL to direct painting.
-            // - An isolated non-knockout group with Normal-only interior is ALGEBRAICALLY IDENTICAL (SrcOver associativity).
-            // - A non-isolated knockout group (`K=true, I=false`) whose interior is 100% opaque Normal
-            //   (no XObjects/Patterns/Shadings, all ExtGStates have `ca=CA=1, BM=Normal, SMask=None`, e.g.
-            //   Acrobat/Nature Watermark `5612807`) has zero translucent overlap to knock out -> exact direct painting!
             let can_elide_group = !self.surface.knockout
                 && group_opacity >= 0.9999
                 && group_mode == BlendMode::Normal
@@ -9047,7 +9437,7 @@ impl<'a> Interpreter<'a> {
                 self.state.stroke_alpha = 1.0;
                 self.state.blend_mode = BlendMode::Normal;
                 self.state.soft_mask = None;
-                let _ = self.render_form_body(st, parent_res);
+                let _ = self.render_form_body_with_mode(st, parent_res, true);
                 if st.obj_num != 0 {
                     self.active_forms.pop();
                 }
@@ -9057,6 +9447,7 @@ impl<'a> Interpreter<'a> {
                 self.pending_clip = saved_clip;
                 return;
             }
+            self.flush_pending_clip_fill();
 
             // Tightly crop the transparency group surface to the Form's transformed /BBox
             // intersected with the active clip bbox (works for BOTH rectangular AND arbitrary/rounded clips)!
@@ -9096,6 +9487,16 @@ impl<'a> Interpreter<'a> {
                     self.pending_clip = saved_clip;
                     return;
                 }
+                let Ok(cropped_parent_clip) = self.resolve_clip_window([ox, oy, ox + gw, oy + gh]) else {
+                    if st.obj_num != 0 {
+                        self.active_forms.pop();
+                    }
+                    self.form_depth -= 1;
+                    self.state = saved_state;
+                    self.path = saved_path;
+                    self.pending_clip = saved_clip;
+                    return;
+                };
                 #[cfg(feature = "trace")]
                 let _trace_galloc = crate::trace::Phase::new("group: alloc cropped");
                 let child_surf =
@@ -9117,9 +9518,8 @@ impl<'a> Interpreter<'a> {
                     sp.anchor_base_ctm.0[4] -= ox as f64;
                     sp.anchor_base_ctm.0[5] -= oy as f64;
                 }
-                if let Some(ref cl) = self.state.clip {
-                    self.state.clip = cl.translated_crop(ox, oy, gw, gh).map(Arc::new);
-                }
+                self.state.lazy_clips = None;
+                self.state.clip = cropped_parent_clip.and_then(|cl| cl.translated_crop(ox, oy, gw, gh).map(Arc::new));
                 self.state.fill_alpha = 1.0;
                 self.state.stroke_alpha = 1.0;
                 self.state.blend_mode = BlendMode::Normal;
@@ -9140,6 +9540,7 @@ impl<'a> Interpreter<'a> {
                     group_smask.as_deref(),
                 );
             } else {
+                self.ensure_clip_materialized();
                 let child_surf = Surface::new_group(&self.surface, isolated, knockout);
                 let parent_surf = std::mem::replace(&mut self.surface, child_surf);
 
@@ -9159,7 +9560,7 @@ impl<'a> Interpreter<'a> {
                 );
             }
         } else {
-            let _ = self.render_form_body(st, parent_res);
+            let _ = self.render_form_body_with_mode(st, parent_res, true);
         }
 
         if st.obj_num != 0 {
@@ -9249,6 +9650,7 @@ impl<'a> Interpreter<'a> {
             let mut child_state = saved_state.clone();
             child_state.ctm = local_ctm;
             child_state.clip = None;
+            child_state.lazy_clips = None;
             child_state.fill_alpha = 1.0;
             child_state.stroke_alpha = 1.0;
             child_state.blend_mode = BlendMode::Normal;
@@ -9297,6 +9699,8 @@ impl<'a> Interpreter<'a> {
             entry
         };
 
+        self.flush_pending_clip_fill();
+        self.ensure_clip_materialized();
         for (layer, is_stroke) in layers.iter() {
             let alpha = if *is_stroke { self.state.stroke_alpha } else { self.state.fill_alpha };
             blit_cached_form(
@@ -9314,6 +9718,15 @@ impl<'a> Interpreter<'a> {
     }
 
     fn render_form_body(&mut self, st: &PdfStream, parent_res: &PdfObj) -> Result<()> {
+        self.render_form_body_with_mode(st, parent_res, false)
+    }
+
+    fn render_form_body_with_mode(
+        &mut self,
+        st: &PdfStream,
+        parent_res: &PdfObj,
+        keep_batch: bool,
+    ) -> Result<()> {
         if let Some(m) = read_form_matrix_opt(self.doc, st) {
             self.state.ctm = self.state.ctm.concat(m);
         }
@@ -9340,16 +9753,21 @@ impl<'a> Interpreter<'a> {
                 false
             };
             if !is_noop_bbox {
-                if !self.fill_batch.is_empty() {
+                if cfg!(feature = "legacy-flush") && !self.fill_batch.is_empty() {
                     self.flush_fill_batch();
                 }
                 if self.dash_layer.active {
+                    if !self.fill_batch.is_empty() {
+                        self.flush_fill_batch();
+                    }
+                    self.ensure_clip_materialized();
                     self.surface.ensure_bg();
                     self.dash_layer
                         .flush(&mut self.surface, self.state.clip.as_deref());
                 }
                 if let Some(rect) = axis_aligned_rect {
                     if !self.deferred_clip.is_active()
+                        && self.state.lazy_clips.is_none()
                         && self.state.clip.as_ref().map_or(true, |c| c.is_rect())
                     {
                         if let Some(ref mut clip_arc) = self.state.clip {
@@ -9361,7 +9779,27 @@ impl<'a> Interpreter<'a> {
                                 rect,
                             )));
                         }
+                    } else if !cfg!(feature = "legacy-flush") && !self.deferred_clip.is_active() {
+                        let mut p = Path::new();
+                        p.rect(x0, y0, x1 - x0, y1 - y0);
+                        let subs = flatten_path(&p, self.state.ctm, 0.15);
+                        let new_bb = subpaths_clamped_bbox(&subs, self.clip_bbox()).unwrap_or([0, 0, 0, 0]);
+                        let poly_arc = Arc::new(subs);
+                        if let Some(ref mut lc_arc) = self.state.lazy_clips {
+                            let lc = Arc::make_mut(lc_arc);
+                            lc.bbox = new_bb;
+                            lc.polys.push((poly_arc, FillRule::NonZero));
+                        } else {
+                            self.state.lazy_clips = Some(Arc::new(crate::render::state::LazyClipChain {
+                                bbox: new_bb,
+                                polys: vec![(poly_arc, FillRule::NonZero)],
+                            }));
+                        }
                     } else {
+                        if !self.fill_batch.is_empty() {
+                            self.flush_fill_batch();
+                        }
+                        self.ensure_clip_materialized();
                         let mut p = Path::new();
                         p.rect(x0, y0, x1 - x0, y1 - y0);
                         let subs = flatten_path(&p, self.state.ctm, 0.15);
@@ -9377,7 +9815,27 @@ impl<'a> Interpreter<'a> {
                             Some(&mut self.surface),
                         );
                     }
+                } else if !cfg!(feature = "legacy-flush") && !self.deferred_clip.is_active() {
+                    let mut p = Path::new();
+                    p.rect(x0, y0, x1 - x0, y1 - y0);
+                    let subs = flatten_path(&p, self.state.ctm, 0.15);
+                    let new_bb = subpaths_clamped_bbox(&subs, self.clip_bbox()).unwrap_or([0, 0, 0, 0]);
+                    let poly_arc = Arc::new(subs);
+                    if let Some(ref mut lc_arc) = self.state.lazy_clips {
+                        let lc = Arc::make_mut(lc_arc);
+                        lc.bbox = new_bb;
+                        lc.polys.push((poly_arc, FillRule::NonZero));
+                    } else {
+                        self.state.lazy_clips = Some(Arc::new(crate::render::state::LazyClipChain {
+                            bbox: new_bb,
+                            polys: vec![(poly_arc, FillRule::NonZero)],
+                        }));
+                    }
                 } else {
+                    if !self.fill_batch.is_empty() {
+                        self.flush_fill_batch();
+                    }
+                    self.ensure_clip_materialized();
                     let mut p = Path::new();
                     p.rect(x0, y0, x1 - x0, y1 - y0);
                     let subs = flatten_path(&p, self.state.ctm, 0.15);
@@ -9453,7 +9911,7 @@ impl<'a> Interpreter<'a> {
                         self.preparse_invoked_fonts(&chunks[0], form_res);
                         self.predecode_invoked_images(&chunks[0], form_res);
                     }
-                    self.execute_stream(&chunks[0], form_res)
+                    self.execute_stream_with_mode(&chunks[0], form_res, keep_batch)
                 } else if chunks.len() >= 2 {
                     self.execute_stream_chunks(&mut chunks, form_res)
                 } else {
@@ -9467,7 +9925,7 @@ impl<'a> Interpreter<'a> {
                     self.preparse_invoked_fonts(&chunks[0], form_res);
                     self.predecode_invoked_images(&chunks[0], form_res);
                 }
-                self.execute_stream(&chunks[0], form_res)
+                self.execute_stream_with_mode(&chunks[0], form_res, keep_batch)
             } else if chunks.len() >= 2 {
                 self.execute_stream_chunks(&mut chunks, form_res)
             } else {
@@ -9475,9 +9933,31 @@ impl<'a> Interpreter<'a> {
             }
         };
         self.base_ctm = saved_base;
-        // Glyphs (and any other queued work) on this Form's surface must land before the caller
-        // composites or samples it.
-        self.flush_pending_clip_fill();
+        if keep_batch && !cfg!(feature = "legacy-flush") {
+            if self.dash_layer.active {
+                if !self.fill_batch.is_empty() {
+                    self.flush_fill_batch();
+                }
+                self.ensure_clip_materialized();
+                self.surface.ensure_bg();
+                self.dash_layer
+                    .flush(&mut self.surface, self.state.clip.as_deref());
+            }
+            if self.deferred_clip.is_active() {
+                if !self.fill_batch.is_empty() {
+                    self.flush_fill_batch();
+                }
+                self.ensure_clip_materialized();
+                self.surface.ensure_bg();
+                flush_clip_pending_fill(
+                    &mut self.deferred_clip,
+                    self.state.clip.as_deref(),
+                    &mut self.surface,
+                );
+            }
+        } else {
+            self.flush_pending_clip_fill();
+        }
         res
     }
 
@@ -9672,7 +10152,7 @@ impl<'a> Interpreter<'a> {
                 self.cache.decoded_images.insert(
                     (st.obj_num, jpx_key),
                     crate::render::CachedDecodedImage {
-                        data: Arc::from(jpx_img.data),
+                        data: Arc::new(jpx_img.data),
                         width: jpx_img.width,
                         height: jpx_img.height,
                         bpc: Some(jpx_img.bpc),
@@ -9712,6 +10192,7 @@ impl<'a> Interpreter<'a> {
                             && self.surface.group_alpha.is_none()
                         {
                             self.flush_pending_clip_fill();
+                            self.ensure_clip_materialized();
                             fill_rect_fast(
                                 &mut self.surface,
                                 r[0],
@@ -9735,6 +10216,7 @@ impl<'a> Interpreter<'a> {
                         FillRule::NonZero,
                     ) {
                         self.flush_pending_clip_fill();
+                        self.ensure_clip_materialized();
                         fill_surface_solid(
                             &mut self.surface,
                             &mask,
@@ -9981,7 +10463,7 @@ impl<'a> Interpreter<'a> {
                                 self.cache.decoded_images.insert(
                                     (sm_st.obj_num, sm_shift as u8),
                                     crate::render::CachedDecodedImage {
-                                        data: Arc::from(sdec.as_slice()),
+                                        data: Arc::new(sdec),
                                         width: sdw,
                                         height: sdh,
                                         bpc: Some(8),
@@ -10009,7 +10491,7 @@ impl<'a> Interpreter<'a> {
                             self.cache.decoded_images.insert(
                                 (st.obj_num, s_key),
                                 crate::render::CachedDecodedImage {
-                                    data: Arc::from(data),
+                                    data: Arc::new(data),
                                     width: dw,
                                     height: dh,
                                     bpc: None,
@@ -10116,7 +10598,7 @@ impl<'a> Interpreter<'a> {
             self.cache.decoded_images.insert(
                 (st.obj_num, 0),
                 crate::render::CachedDecodedImage {
-                    data: Arc::from(decoded),
+                    data: Arc::new(decoded),
                     width: w as usize,
                     height: h as usize,
                     bpc: None,
@@ -10374,7 +10856,7 @@ fn decode_planned_image(
                                 dst.copy_from_slice(&c);
                             }
                             Some(crate::render::CachedDecodedImage {
-                                data: Arc::from(rgb),
+                                data: Arc::new(rgb),
                                 width: job.w,
                                 height: job.h,
                                 bpc: Some(8),
@@ -10382,7 +10864,7 @@ fn decode_planned_image(
                             })
                         }
                         _ if data.len() <= 24 * 1024 * 1024 => Some(crate::render::CachedDecodedImage {
-                            data: Arc::from(data),
+                            data: Arc::new(data),
                             width: job.w,
                             height: job.h,
                             bpc: None,
@@ -10409,7 +10891,7 @@ fn decode_planned_image(
                     ) {
                         Ok((dw, dh, _nf, data)) if data.len() <= 16 * 1024 * 1024 => {
                             Some(crate::render::CachedDecodedImage {
-                                data: Arc::from(data),
+                                data: Arc::new(data),
                                 width: dw,
                                 height: dh,
                                 bpc: None,
@@ -10434,7 +10916,7 @@ fn decode_planned_image(
                                 None
                             };
                             Some(crate::render::CachedDecodedImage {
-                                data: Arc::from(img.data),
+                                data: Arc::new(img.data),
                                 width: img.width,
                                 height: img.height,
                                 bpc: Some(img.bpc),
@@ -10446,7 +10928,7 @@ fn decode_planned_image(
                 }
                 ImageJobKind::MaskFull { bpc } => match doc_ref.decode_stream(&job.st, 64 * 1024 * 1024) {
                     Ok(data) if data.len() <= 8 * 1024 * 1024 => Some(crate::render::CachedDecodedImage {
-                        data: Arc::from(data),
+                        data: Arc::new(data),
                         width: job.w,
                         height: job.h,
                         bpc: Some(bpc),
@@ -10459,7 +10941,7 @@ fn decode_planned_image(
                     match crate::filter::jpeg::decode_jpeg_scaled_with_ct(&raw, shift, None, 64 * 1024 * 1024) {
                         Ok((dw, dh, 1, data)) if data.len() >= dw * dh && data.len() <= 8 * 1024 * 1024 => {
                             Some(crate::render::CachedDecodedImage {
-                                data: Arc::from(data),
+                                data: Arc::new(data),
                                 width: dw,
                                 height: dh,
                                 bpc: Some(8),
@@ -11809,10 +12291,12 @@ impl<'a> Interpreter<'a> {
 
         // Composite accumulated exact box-filtered image onto `self.surface`
         self.flush_pending_clip_fill();
+        let Ok(clip_ref) = self.resolve_clip_window([dx0, dy0, dx0 + dst_w, dy0 + dst_h]) else {
+            return true;
+        };
         let w_surf = self.surface.width;
         let opacity = self.state.fill_alpha;
         let mode = self.state.blend_mode;
-        let clip_ref = self.state.clip.clone();
         let smask_ref = self.state.soft_mask.clone();
         for dr in 0..dst_h {
             let py = dy0 + dr;
@@ -12589,11 +13073,13 @@ impl<'a> Interpreter<'a> {
         }
 
         self.flush_pending_clip_fill();
+        let Ok(clip_ref) = self.resolve_clip_window([x0, y0, x1, y1]) else {
+            return;
+        };
         let w_surf = self.surface.width;
         let fill_rgb = self.state.fill_rgb();
         let fill_alpha = self.state.fill_alpha;
         let mode = self.state.blend_mode;
-        let clip_ref = self.state.clip.clone();
         let smask_ref = self.state.soft_mask.clone();
         let mask_pat_name = self.state.fill_pattern.clone();
         let dst_w = x1 - x0;
@@ -12792,19 +13278,33 @@ impl<'a> Interpreter<'a> {
         let max_y = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
 
         let cb = self.clip_bbox();
-        let x0 = (min_x.floor().max(0.0) as usize).max(cb[0]).min(cb[2]);
-        let x1 = (max_x.ceil().max(0.0) as usize).min(cb[2]);
-        let y0 = (min_y.floor().max(0.0) as usize).max(cb[1]).min(cb[3]);
-        let y1 = (max_y.ceil().max(0.0) as usize).min(cb[3]);
+        let mut x0 = (min_x.floor().max(0.0) as usize).max(cb[0]).min(cb[2]);
+        let mut x1 = (max_x.ceil().max(0.0) as usize).min(cb[2]);
+        let mut y0 = (min_y.floor().max(0.0) as usize).max(cb[1]).min(cb[3]);
+        let mut y1 = (max_y.ceil().max(0.0) as usize).min(cb[3]);
         if x0 >= x1 || y0 >= y1 {
             return;
+        }
+        // Resolve deferred `lazy_clips` over `[x0, y0, x1, y1]` before decoding `/SMask` or `/Mask`
+        // (50 ns Jordan culling when outside, and tightens `[x0, y0, x1, y1]` to exact visible mask rows).
+        let Ok(clip_ref) = self.resolve_clip_window([x0, y0, x1, y1]) else {
+            return;
+        };
+        if let Some(ref cl) = clip_ref {
+            x0 = x0.max(cl.bbox[0]).min(cl.bbox[2]);
+            x1 = x1.min(cl.bbox[2]);
+            y0 = y0.max(cl.bbox[1]).min(cl.bbox[3]);
+            y1 = y1.min(cl.bbox[3]);
+            if x0 >= x1 || y0 >= y1 {
+                return;
+            }
         }
         let dst_w = x1 - x0;
         let dst_h = y1 - y0;
 
         // Optional /SMask image (soft mask on image, stored compactly as u8 0..=255) + optional /Matte
         let mut img_matte: Option<[f32; 3]> = None;
-        let img_smask: Option<(usize, usize, Vec<u8>)> = dict_get(dict, b"SMask")
+        let mut img_smask: Option<(usize, usize, Arc<Vec<u8>>)> = dict_get(dict, b"SMask")
             .and_then(|o| self.doc.resolve(o).ok())
             .and_then(|o| o.as_stream().cloned())
             .and_then(|sm_st| {
@@ -12876,7 +13376,7 @@ impl<'a> Interpreter<'a> {
                     if let Some(hit) = cache_hit {
                         sw = hit.width;
                         sh = hit.height;
-                        hit.data.to_vec()
+                        hit.data
                     } else {
                         let raw = self.doc.stream_decrypted_bytes(&sm_st);
                         if let Ok((dw, dh, nf, dec)) = crate::filter::jpeg::decode_jpeg_scaled_with_ct(
@@ -12888,12 +13388,13 @@ impl<'a> Interpreter<'a> {
                             if nf == 1 && dec.len() >= dw * dh {
                                 sw = dw;
                                 sh = dh;
-                                if sm_st.obj_num != 0 && dec.len() <= 8 * 1024 * 1024 && self.cache.decoded_images.len() < 64 {
-                                    self.cache.charge_bytes(dec.len() + 64);
+                                let arc = Arc::new(dec);
+                                if sm_st.obj_num != 0 && arc.len() <= 8 * 1024 * 1024 && self.cache.decoded_images.len() < 64 {
+                                    self.cache.charge_bytes(arc.len() + 64);
                                     self.cache.decoded_images.insert(
                                         (sm_st.obj_num, s_shift as u8),
                                         crate::render::CachedDecodedImage {
-                                            data: Arc::from(dec.as_slice()),
+                                            data: Arc::clone(&arc),
                                             width: dw,
                                             height: dh,
                                             bpc: Some(8),
@@ -12901,27 +13402,28 @@ impl<'a> Interpreter<'a> {
                                         },
                                     );
                                 }
-                                dec
+                                arc
                             } else {
-                                self.doc.decode_stream(&sm_st, 64 * 1024 * 1024).ok()?
+                                Arc::new(self.doc.decode_stream(&sm_st, 64 * 1024 * 1024).ok()?)
                             }
                         } else {
-                            self.doc.decode_stream(&sm_st, 64 * 1024 * 1024).ok()?
+                            Arc::new(self.doc.decode_stream(&sm_st, 64 * 1024 * 1024).ok()?)
                         }
                     }
                 } else if sm_st.obj_num != 0 {
                     if let Some(hit) = self.cache.decoded_images.get(&(sm_st.obj_num, 0)).cloned() {
                         sw = hit.width;
                         sh = hit.height;
-                        hit.data.to_vec()
+                        hit.data
                     } else {
                         let dec = self.doc.decode_stream(&sm_st, 64 * 1024 * 1024).ok()?;
-                        if dec.len() <= 8 * 1024 * 1024 && self.cache.decoded_images.len() < 64 {
-                            self.cache.charge_bytes(dec.len() + 64);
+                        let arc = Arc::new(dec);
+                        if arc.len() <= 8 * 1024 * 1024 && self.cache.decoded_images.len() < 64 {
+                            self.cache.charge_bytes(arc.len() + 64);
                             self.cache.decoded_images.insert(
                                 (sm_st.obj_num, 0),
                                 crate::render::CachedDecodedImage {
-                                    data: Arc::from(dec.as_slice()),
+                                    data: Arc::clone(&arc),
                                     width: sw,
                                     height: sh,
                                     bpc: Some(sbpc),
@@ -12929,10 +13431,10 @@ impl<'a> Interpreter<'a> {
                                 },
                             );
                         }
-                        dec
+                        arc
                     }
                 } else {
-                    self.doc.decode_stream(&sm_st, 64 * 1024 * 1024).ok()?
+                    Arc::new(self.doc.decode_stream(&sm_st, 64 * 1024 * 1024).ok()?)
                 };
                 let srow_bytes = (sw.saturating_mul(sbpc).saturating_add(7)) / 8;
                 let std_dec = (sd0 - 0.0).abs() < 1e-6 && (sd1 - 1.0).abs() < 1e-6;
@@ -12961,7 +13463,7 @@ impl<'a> Interpreter<'a> {
                             }
                         }
                     }
-                    Some((sw, sh, alphas))
+                    Some((sw, sh, Arc::new(alphas)))
                 } else {
                     // Box-downsample huge /SMask streams (e.g. 34862×4332 1-bit) smoothly into <= 2048px!
                     let scale = (2048.0 / sw.max(sh) as f64).min(1.0);
@@ -12997,7 +13499,7 @@ impl<'a> Interpreter<'a> {
                             };
                         }
                     }
-                    Some((tw, th, alphas))
+                    Some((tw, th, Arc::new(alphas)))
                 }
             });
 
@@ -13021,7 +13523,7 @@ impl<'a> Interpreter<'a> {
                     })
                     .collect()
             });
-        let explicit_mask: Option<(usize, usize, Vec<u8>)> = mask_resolved
+        let explicit_mask: Option<(usize, usize, Arc<Vec<u8>>)> = mask_resolved
             .as_ref()
             .and_then(|o| o.as_stream().cloned())
             .and_then(|m_st| {
@@ -13055,19 +13557,63 @@ impl<'a> Interpreter<'a> {
                 let is_img_mask = dict_get(&m_st.dict, b"ImageMask")
                     .and_then(|o| o.as_bool())
                     .unwrap_or(false);
-                let mut vis = Vec::with_capacity(mw * mh);
-                for y in 0..mh {
-                    for x in 0..mw {
-                        let s = read_pixel_component(&mdata, y * mrow_bytes, x, mbpc) as f64;
-                        let v = md0 + (s / maxv) * (md1 - md0);
-                        // ISO 32000-1 §8.9.6.4: when /ImageMask true, decoded 0 paints (visible) and 1 masks out;
-                        // non-conformant /Mask streams without /ImageMask true (e.g. DeviceGray mask) use 1 = visible.
-                        let visible = if is_img_mask { v < 0.5 } else { v >= 0.5 };
-                        vis.push(if visible { 1 } else { 0 });
+                // Precompute 0/255 visibility LUT for all `2^mbpc` sample values (`mbpc in 1..=8`):
+                // ISO 32000-1 §8.9.6.4 `/ImageMask true` paints where decoded < 0.5; otherwise >= 0.5.
+                let mut vis_lut = [0u8; 256];
+                for s in 0..(1usize << mbpc) {
+                    let v = md0 + (s as f64 / maxv) * (md1 - md0);
+                    let visible = if is_img_mask { v < 0.5 } else { v >= 0.5 };
+                    vis_lut[s] = if visible { 255 } else { 0 };
+                }
+                let mut vis = vec![0u8; mw * mh];
+                if mbpc == 1 {
+                    let v0 = vis_lut[0];
+                    let v1 = vis_lut[1];
+                    let full_bytes = mw >> 3;
+                    let rem_bits = mw & 7;
+                    for y in 0..mh {
+                        let roff = y * mrow_bytes;
+                        let doff = y * mw;
+                        for bx in 0..full_bytes {
+                            let b = mdata.get(roff + bx).copied().unwrap_or(0);
+                            let dst = &mut vis[doff + (bx << 3)..doff + (bx << 3) + 8];
+                            dst[0] = if (b & 0x80) != 0 { v1 } else { v0 };
+                            dst[1] = if (b & 0x40) != 0 { v1 } else { v0 };
+                            dst[2] = if (b & 0x20) != 0 { v1 } else { v0 };
+                            dst[3] = if (b & 0x10) != 0 { v1 } else { v0 };
+                            dst[4] = if (b & 0x08) != 0 { v1 } else { v0 };
+                            dst[5] = if (b & 0x04) != 0 { v1 } else { v0 };
+                            dst[6] = if (b & 0x02) != 0 { v1 } else { v0 };
+                            dst[7] = if (b & 0x01) != 0 { v1 } else { v0 };
+                        }
+                        if rem_bits > 0 {
+                            let b = mdata.get(roff + full_bytes).copied().unwrap_or(0);
+                            for k in 0..rem_bits {
+                                vis[doff + (full_bytes << 3) + k] =
+                                    if ((b >> (7 - k)) & 1) != 0 { v1 } else { v0 };
+                            }
+                        }
+                    }
+                } else {
+                    for y in 0..mh {
+                        let roff = y * mrow_bytes;
+                        let doff = y * mw;
+                        for x in 0..mw {
+                            let s = read_pixel_component(&mdata, roff, x, mbpc) as usize;
+                            vis[doff + x] = vis_lut[s & 255];
+                        }
                     }
                 }
-                Some((mw, mh, vis))
+                Some((mw, mh, Arc::new(vis)))
             });
+        // On non-knockout surfaces, an explicit `/Mask` with `{0, 255}` samples composes identically
+        // to `img_smask`, unlocking our 10-core integer box-filter and RGB8 `/SMask` fast paths!
+        let mut explicit_mask = explicit_mask;
+        let mut smask_from_explicit = false;
+        if !self.surface.knockout && img_smask.is_none() && explicit_mask.is_some() {
+            img_smask = explicit_mask.take();
+            smask_from_explicit = true;
+        }
 
         let row_bytes = (iw * ncomp * bpc + 7) / 8;
         let max_sample = ((1u32 << bpc) - 1) as f64;
@@ -13075,7 +13621,6 @@ impl<'a> Interpreter<'a> {
         let fill_alpha = self.state.fill_alpha;
         let mode = self.state.blend_mode;
         let w_surf = self.surface.width;
-        let clip_ref = self.state.clip.clone();
         let smask_ref = self.state.soft_mask.clone();
 
         let mut raw_comp = [0u32; 8];
@@ -13230,7 +13775,8 @@ impl<'a> Interpreter<'a> {
             && (bpc == 8 || bpc == 16)
             && ncomp >= 1
             && ncomp <= 8
-            && dst_w.saturating_mul(dst_h) >= (iw.saturating_mul(ih) / 3).max(8_192)
+            && iw.saturating_mul(ih) >= 64
+            && dst_w.saturating_mul(dst_h) >= (iw.saturating_mul(ih) / 3).max(iw.saturating_mul(ih).min(8_192))
             && iw.saturating_mul(ih) <= 16_000_000
             && data.len() >= ih * row_bytes
         {
@@ -13308,6 +13854,7 @@ impl<'a> Interpreter<'a> {
             && !is_rot90
             && color_key_mask.is_none()
             && explicit_mask.is_none()
+            && !smask_from_explicit
             && img_matte.is_none()
             && iw.saturating_mul(ih) <= 16_000_000
             && data.len() >= ih * row_bytes
@@ -18217,6 +18764,7 @@ impl<'a> Interpreter<'a> {
                 && self.state.blend_mode == BlendMode::Normal
                 && self.state.soft_mask.is_none()
                 && self.state.clip.is_none()
+                && self.state.lazy_clips.is_none()
                 && self.surface.isolated
                 && !self.surface.knockout
                 && self.hidden_depth == 0;
@@ -19491,10 +20039,12 @@ impl<'a> Interpreter<'a> {
                     self.path.clear();
                     if duty > 0.0 {
                         if self.dash_layer.active {
+                            self.ensure_clip_materialized();
                             self.dash_layer
                                 .flush(&mut self.surface, self.state.clip.as_deref());
                         }
                         self.flush_pending_clip_fill();
+                        self.ensure_clip_materialized();
                         let mask = reduce_stroke_buffers_to_mask(&buffers, bx0, by0, bx1, by1);
                         let rgb = self.state.stroke_rgb();
                         fill_surface_solid(
@@ -19978,4 +20528,181 @@ fn blit_glyph_mask_serial(
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolyWinRel {
+    /// Zero edges of the polygon enter `win`, and `win` has winding coverage `0.0` everywhere.
+    Outside,
+    /// Zero edges of the polygon enter `win`, and `win` has winding coverage `1.0` everywhere.
+    Inside,
+    /// At least one edge of the polygon enters `win` (partial/boundary coverage inside `win`).
+    Crossing,
+}
+
+/// O(V) Liang-Barsky segment-vs-AABB test + 1-point Jordan ray-cast winding classification.
+fn classify_poly_vs_window(subpaths: &[Subpath], rule: FillRule, win: [usize; 4]) -> PolyWinRel {
+    if win[0] >= win[2] || win[1] >= win[3] {
+        return PolyWinRel::Outside;
+    }
+    let rx0 = win[0] as f64 - 1e-6;
+    let ry0 = win[1] as f64 - 1e-6;
+    let rx1 = win[2] as f64 + 1e-6;
+    let ry1 = win[3] as f64 + 1e-6;
+    let cx = 0.5 * (win[0] + win[2]) as f64;
+    let cy = 0.5 * (win[1] + win[3]) as f64;
+    let mut wind: i32 = 0;
+
+    for sp in subpaths {
+        let n = sp.pts.len();
+        if n < 2 {
+            continue;
+        }
+        for i in 0..n {
+            let (x0, y0) = sp.pts[i];
+            let (x1, y1) = sp.pts[(i + 1) % n];
+
+            // Fast AABB reject for segment vs `[rx0, rx1] x [ry0, ry1]`
+            if !(x0.max(x1) < rx0 || x0.min(x1) > rx1 || y0.max(y1) < ry0 || y0.min(y1) > ry1) {
+                let dx = x1 - x0;
+                let dy = y1 - y0;
+                let mut t0 = 0.0f64;
+                let mut t1 = 1.0f64;
+                let mut clip_1d = |p: f64, q: f64| -> bool {
+                    if p.abs() < 1e-15 {
+                        q >= 0.0
+                    } else {
+                        let r = q / p;
+                        if p < 0.0 {
+                            if r > t1 { return false; }
+                            if r > t0 { t0 = r; }
+                        } else {
+                            if r < t0 { return false; }
+                            if r < t1 { t1 = r; }
+                        }
+                        true
+                    }
+                };
+                if clip_1d(-dx, x0 - rx0)
+                    && clip_1d(dx, rx1 - x0)
+                    && clip_1d(-dy, y0 - ry0)
+                    && clip_1d(dy, ry1 - y0)
+                    && t0 <= t1
+                {
+                    return PolyWinRel::Crossing;
+                }
+            }
+
+            // Accumulate exact horizontal ray-cast winding from `(cx, cy)` to `(+inf, cy)`
+            if y0 <= cy {
+                if y1 > cy {
+                    let x_int = x0 + (cy - y0) * (x1 - x0) / (y1 - y0);
+                    if x_int > cx {
+                        wind += 1;
+                    }
+                }
+            } else if y1 <= cy {
+                let x_int = x0 + (cy - y0) * (x1 - x0) / (y1 - y0);
+                if x_int > cx {
+                    wind -= 1;
+                }
+            }
+        }
+    }
+
+    let inside = match rule {
+        FillRule::NonZero => wind != 0,
+        FillRule::EvenOdd => (wind & 1) != 0,
+    };
+    if inside {
+        PolyWinRel::Inside
+    } else {
+        PolyWinRel::Outside
+    }
+}
+
+/// Materialize `lc` (on top of optional `base_clip`) cropped strictly to `win`.
+/// Returns `None` when the resulting clip covers `win` with 100% solid coverage `1.0` (unclipped!).
+fn materialize_lazy_clip_window(
+    w: usize,
+    h: usize,
+    base_clip: Option<&ClipMask>,
+    lc: &crate::render::state::LazyClipChain,
+    win: [usize; 4],
+    scratch: &mut ClipScratch,
+) -> Option<Arc<ClipMask>> {
+    let base_bb = base_clip.map_or([0, 0, w, h], |c| c.bbox);
+    let wx0 = win[0].max(lc.bbox[0]).max(base_bb[0]).min(w);
+    let wy0 = win[1].max(lc.bbox[1]).max(base_bb[1]).min(h);
+    let wx1 = win[2].min(lc.bbox[2]).min(base_bb[2]).min(w);
+    let wy1 = win[3].min(lc.bbox[3]).min(base_bb[3]).min(h);
+    if wx0 >= wx1 || wy0 >= wy1 {
+        return Some(Arc::new(ClipMask::from_rect(w, h, [0.0, 0.0, 0.0, 0.0])));
+    }
+    let eff_win = [wx0, wy0, wx1, wy1];
+
+    let mut crossing: Vec<(&[Subpath], FillRule)> = Vec::new();
+    for (poly, rule) in &lc.polys {
+        match classify_poly_vs_window(poly, *rule, eff_win) {
+            PolyWinRel::Outside => {
+                return Some(Arc::new(ClipMask::from_rect(w, h, [0.0, 0.0, 0.0, 0.0])));
+            }
+            PolyWinRel::Inside => {}
+            PolyWinRel::Crossing => {
+                crossing.push((poly.as_slice(), *rule));
+            }
+        }
+    }
+
+    if crossing.is_empty() {
+        return match base_clip {
+            None => None,
+            Some(bc) => {
+                if bc.is_rect() {
+                    if let Some(r) = bc.rect {
+                        if r[0] <= wx0 as f64 && r[1] <= wy0 as f64 && r[2] >= wx1 as f64 && r[3] >= wy1 as f64 {
+                            return None;
+                        }
+                    }
+                }
+                Some(Arc::new(bc.clone()))
+            }
+        };
+    }
+
+    let mut mask = match base_clip {
+        None => ClipMask::from_rect(w, h, [wx0 as f64, wy0 as f64, wx1 as f64, wy1 as f64]),
+        Some(bc) => {
+            if bc.is_rect() {
+                let mut m = bc.clone();
+                m.intersect_rect([wx0 as f64, wy0 as f64, wx1 as f64, wy1 as f64]);
+                m
+            } else {
+                let mut m = bc.clone();
+                if m.mask_w.saturating_mul(m.mask_h) > (wx1 - wx0).saturating_mul(wy1 - wy0).saturating_mul(2) {
+                    let mut dummy = DeferredClipFill::new();
+                    let rect_sp = Subpath {
+                        pts: vec![
+                            (wx0 as f64, wy0 as f64),
+                            (wx1 as f64, wy0 as f64),
+                            (wx1 as f64, wy1 as f64),
+                            (wx0 as f64, wy1 as f64),
+                        ],
+                        closed: true,
+                    };
+                    intersect_clip_mask(&mut m, &[rect_sp], FillRule::NonZero, &mut dummy, scratch, None);
+                }
+                m
+            }
+        }
+    };
+
+    let mut dummy_def = DeferredClipFill::new();
+    for (poly, rule) in crossing {
+        intersect_clip_mask(&mut mask, poly, rule, &mut dummy_def, scratch, None);
+        if mask.is_empty() {
+            break;
+        }
+    }
+    Some(Arc::new(mask))
 }

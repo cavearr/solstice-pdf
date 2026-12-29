@@ -911,8 +911,14 @@ pub fn inflate_raw(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
 }
 
 fn inflate_raw_serial(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
-    let mut br = BitReader::new(input);
     let init_cap = input.len().saturating_mul(3).min(max_out).min(4 * 1024 * 1024);
+    let buf = Vec::with_capacity(init_cap);
+    match decode_chunk_known_u8_core(input, 0, usize::MAX, None, max_out, buf, false) {
+        Ok((out, _, _, _)) => return Ok(out),
+        Err(PdfError::Limit(e)) => return Err(PdfError::Limit(e)),
+        Err(_) => {}
+    }
+    let mut br = BitReader::new(input);
     let mut out = Vec::with_capacity(init_cap);
     match inflate_raw_serial_into(&mut br, input, max_out, &mut out) {
         Ok(()) => Ok(out),
@@ -2893,9 +2899,13 @@ fn decode_huffman_block_u8(
 ) -> Result<()> {
     let safe_in_end = input.len().saturating_sub(24);
     loop {
-        if data.len() >= 32768 && br.pos < safe_in_end && data.len() + 512 <= max_total {
+        if br.pos < safe_in_end && data.len() + 512 <= max_total {
             if data.capacity() - data.len() < 512 {
-                let grow = (data.len() - prefix).min(16 * 1024 * 1024).max(65536);
+                let grow = data
+                    .len()
+                    .saturating_sub(prefix)
+                    .max(input.len().saturating_mul(4))
+                    .clamp(1024, 16 * 1024 * 1024);
                 data.reserve(grow);
             }
             let mut out_len = data.len();
@@ -4108,202 +4118,7 @@ pub fn apply_predictor(
         // PNG predictors: each scanline starts with a 1-byte filter type.
         // Capacity is bounded strictly by `data.len()` (never `nrows * row_bytes`, which could
         // allocate gigabytes for a tiny stream with a huge `/Columns` header!).
-        //
-        // Filters 0 (None) and 1 (Sub) do not depend on the previous scanline, so those rows
-        // can be reconstructed independently. Filters 2–4 need the reconstructed row above
-        // and stay on the serial path below.
-        if let Some(out) = png_unpredict_independent_rows(&data, bpp, row_bytes) {
-            return Ok(out);
-        }
-        let mut out = Vec::with_capacity(data.len());
-
-        let mut offset = 0usize;
-        let mut out_len = 0usize;
-        let mut prev_start = 0usize;
-        let mut has_prev = false;
-
-        #[inline(always)]
-        fn paeth_byte(a: i32, b: i32, c: i32) -> u8 {
-            let p = a + b - c;
-            let pa = (p - a).abs();
-            let pb = (p - b).abs();
-            let pc = (p - c).abs();
-            if pa <= pb && pa <= pc {
-                a as u8
-            } else if pb <= pc {
-                b as u8
-            } else {
-                c as u8
-            }
-        }
-
-        while offset < data.len() {
-            let filter = data[offset];
-            offset += 1;
-            let avail = (data.len() - offset).min(row_bytes);
-            if avail == 0 {
-                break;
-            }
-            let src = &data[offset..offset + avail];
-            offset += avail;
-
-            let cur_start = out_len;
-            if cur_start + avail > out.len() {
-                out.resize(cur_start + avail, 0);
-            }
-            let (before, rest) = out.split_at_mut(cur_start);
-            let dst = &mut rest[..avail];
-            let prev: &[u8] = if has_prev {
-                &before[prev_start..prev_start + avail.min(before.len() - prev_start)]
-            } else {
-                &[]
-            };
-
-            match filter {
-                0 => {
-                    dst.copy_from_slice(src);
-                }
-                1 => {
-                    // Sub
-                    let head = bpp.min(avail);
-                    dst[..head].copy_from_slice(&src[..head]);
-                    if bpp == 3 && avail > 3 {
-                        let (mut a0, mut a1, mut a2) = (dst[0], dst[1], dst[2]);
-                        let mut i = 3;
-                        while i + 2 < avail {
-                            a0 = src[i].wrapping_add(a0);
-                            a1 = src[i + 1].wrapping_add(a1);
-                            a2 = src[i + 2].wrapping_add(a2);
-                            dst[i] = a0;
-                            dst[i + 1] = a1;
-                            dst[i + 2] = a2;
-                            i += 3;
-                        }
-                        while i < avail {
-                            dst[i] = src[i].wrapping_add(dst[i - 3]);
-                            i += 1;
-                        }
-                    } else if bpp == 4 && avail > 4 {
-                        let (mut a0, mut a1, mut a2, mut a3) = (dst[0], dst[1], dst[2], dst[3]);
-                        let mut i = 4;
-                        while i + 3 < avail {
-                            a0 = src[i].wrapping_add(a0);
-                            a1 = src[i + 1].wrapping_add(a1);
-                            a2 = src[i + 2].wrapping_add(a2);
-                            a3 = src[i + 3].wrapping_add(a3);
-                            dst[i] = a0;
-                            dst[i + 1] = a1;
-                            dst[i + 2] = a2;
-                            dst[i + 3] = a3;
-                            i += 4;
-                        }
-                        while i < avail {
-                            dst[i] = src[i].wrapping_add(dst[i - 4]);
-                            i += 1;
-                        }
-                    } else {
-                        for i in head..avail {
-                            dst[i] = src[i].wrapping_add(dst[i - bpp]);
-                        }
-                    }
-                }
-                2 => {
-                    // Up (LLVM auto-vectorizes this loop with NEON/SSE!)
-                    if prev.len() >= avail {
-                        for i in 0..avail {
-                            dst[i] = src[i].wrapping_add(prev[i]);
-                        }
-                    } else {
-                        for i in 0..prev.len() {
-                            dst[i] = src[i].wrapping_add(prev[i]);
-                        }
-                        dst[prev.len()..avail].copy_from_slice(&src[prev.len()..avail]);
-                    }
-                }
-                3 => {
-                    // Average
-                    let head = bpp.min(avail);
-                    for i in 0..head {
-                        let b = prev.get(i).copied().unwrap_or(0);
-                        dst[i] = src[i].wrapping_add(b >> 1);
-                    }
-                    if prev.len() >= avail {
-                        for i in head..avail {
-                            let a = dst[i - bpp] as u16;
-                            let b = prev[i] as u16;
-                            dst[i] = src[i].wrapping_add(((a + b) >> 1) as u8);
-                        }
-                    } else {
-                        for i in head..avail {
-                            let a = dst[i - bpp] as u16;
-                            let b = prev.get(i).copied().unwrap_or(0) as u16;
-                            dst[i] = src[i].wrapping_add(((a + b) >> 1) as u8);
-                        }
-                    }
-                }
-                4 => {
-                    // Paeth (register-carried fast-path for 8-bit RGB bpp == 3!)
-                    let head = bpp.min(avail);
-                    for i in 0..head {
-                        let b = prev.get(i).copied().unwrap_or(0);
-                        dst[i] = src[i].wrapping_add(b);
-                    }
-                    if bpp == 3 && prev.len() >= avail && avail > 3 {
-                        let (mut a0, mut a1, mut a2) = (dst[0] as i32, dst[1] as i32, dst[2] as i32);
-                        let (mut c0, mut c1, mut c2) = (prev[0] as i32, prev[1] as i32, prev[2] as i32);
-                        let mut i = 3;
-                        while i + 2 < avail {
-                            let b0 = prev[i] as i32;
-                            let b1 = prev[i + 1] as i32;
-                            let b2 = prev[i + 2] as i32;
-                            let r0 = src[i].wrapping_add(paeth_byte(a0, b0, c0));
-                            let r1 = src[i + 1].wrapping_add(paeth_byte(a1, b1, c1));
-                            let r2 = src[i + 2].wrapping_add(paeth_byte(a2, b2, c2));
-                            dst[i] = r0;
-                            dst[i + 1] = r1;
-                            dst[i + 2] = r2;
-                            a0 = r0 as i32;
-                            a1 = r1 as i32;
-                            a2 = r2 as i32;
-                            c0 = b0;
-                            c1 = b1;
-                            c2 = b2;
-                            i += 3;
-                        }
-                        while i < avail {
-                            let a = dst[i - 3] as i32;
-                            let b = prev[i] as i32;
-                            let c = prev[i - 3] as i32;
-                            dst[i] = src[i].wrapping_add(paeth_byte(a, b, c));
-                            i += 1;
-                        }
-                    } else if prev.len() >= avail {
-                        for i in head..avail {
-                            let a = dst[i - bpp] as i32;
-                            let b = prev[i] as i32;
-                            let c = prev[i - bpp] as i32;
-                            dst[i] = src[i].wrapping_add(paeth_byte(a, b, c));
-                        }
-                    } else {
-                        for i in head..avail {
-                            let a = dst[i - bpp] as i32;
-                            let b = prev.get(i).copied().unwrap_or(0) as i32;
-                            let c = prev.get(i - bpp).copied().unwrap_or(0) as i32;
-                            dst[i] = src[i].wrapping_add(paeth_byte(a, b, c));
-                        }
-                    }
-                }
-                _ => {
-                    dst.copy_from_slice(src);
-                }
-            }
-
-            prev_start = cur_start;
-            has_prev = true;
-            out_len += avail;
-        }
-        out.truncate(out_len);
-        return Ok(out);
+        return Ok(png_unpredict_all(&data, bpp, row_bytes));
     }
 
     Ok(data)
@@ -4329,14 +4144,46 @@ fn tiff_unpredict_bpc8(out: &mut [u8], row_bytes: usize, bpp: usize) {
     }
 }
 
-/// Reconstruct one PNG scanline that does not need the row above (filter 0 or 1).
-fn unpredict_png_indep_row(filter: u8, src: &[u8], dst: &mut [u8], bpp: usize) {
+#[inline(always)]
+fn png_paeth_byte(a: i32, b: i32, c: i32) -> u8 {
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+/// Reconstruct one horizontal slice `[c0..c1)` of a PNG scanline (`c0` aligned to `bpp` when `c0 > 0`).
+/// `left_a` holds the `bpp` reconstructed bytes immediately to the left of `c0` on this row (`0` at `c0 == 0`);
+/// `up_left_c` holds the `bpp` reconstructed bytes above-left of `c0` on the previous row (`0` at `r == 0 || c0 == 0`);
+/// `prev` is `Some(&prev_row[c0..c1])` when `r > 0` (and previous row had at least `c1` bytes).
+#[inline]
+fn unpredict_png_strip(
+    filter: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    prev: Option<&[u8]>,
+    left_a: &[u8; 16],
+    up_left_c: &[u8; 16],
+    bpp: usize,
+) {
     let avail = dst.len();
+    if avail == 0 {
+        return;
+    }
     match filter {
         0 => dst.copy_from_slice(src),
         1 => {
             let head = bpp.min(avail);
-            dst[..head].copy_from_slice(&src[..head]);
+            for k in 0..head {
+                dst[k] = src[k].wrapping_add(left_a[k]);
+            }
             if bpp == 3 && avail > 3 {
                 let (mut a0, mut a1, mut a2) = (dst[0], dst[1], dst[2]);
                 let mut i = 3;
@@ -4377,67 +4224,421 @@ fn unpredict_png_indep_row(filter: u8, src: &[u8], dst: &mut [u8], bpp: usize) {
                 }
             }
         }
+        2 => {
+            if let Some(p) = prev {
+                let plen = p.len().min(avail);
+                for i in 0..plen {
+                    dst[i] = src[i].wrapping_add(p[i]);
+                }
+                if plen < avail {
+                    dst[plen..avail].copy_from_slice(&src[plen..avail]);
+                }
+            } else {
+                dst.copy_from_slice(src);
+            }
+        }
+        3 => {
+            let head = bpp.min(avail);
+            if let Some(p) = prev {
+                for k in 0..head {
+                    let b = p.get(k).copied().unwrap_or(0) as u16;
+                    dst[k] = src[k].wrapping_add(((left_a[k] as u16 + b) >> 1) as u8);
+                }
+                if bpp == 3 && p.len() >= avail && avail > 3 {
+                    let (mut a0, mut a1, mut a2) = (dst[0] as u16, dst[1] as u16, dst[2] as u16);
+                    let mut i = 3;
+                    while i + 2 < avail {
+                        let r0 = src[i].wrapping_add(((a0 + p[i] as u16) >> 1) as u8);
+                        let r1 = src[i + 1].wrapping_add(((a1 + p[i + 1] as u16) >> 1) as u8);
+                        let r2 = src[i + 2].wrapping_add(((a2 + p[i + 2] as u16) >> 1) as u8);
+                        dst[i] = r0;
+                        dst[i + 1] = r1;
+                        dst[i + 2] = r2;
+                        a0 = r0 as u16;
+                        a1 = r1 as u16;
+                        a2 = r2 as u16;
+                        i += 3;
+                    }
+                    while i < avail {
+                        let a = dst[i - 3] as u16;
+                        let b = p[i] as u16;
+                        dst[i] = src[i].wrapping_add(((a + b) >> 1) as u8);
+                        i += 1;
+                    }
+                } else if p.len() >= avail {
+                    for i in head..avail {
+                        let a = dst[i - bpp] as u16;
+                        let b = p[i] as u16;
+                        dst[i] = src[i].wrapping_add(((a + b) >> 1) as u8);
+                    }
+                } else {
+                    for i in head..avail {
+                        let a = dst[i - bpp] as u16;
+                        let b = p.get(i).copied().unwrap_or(0) as u16;
+                        dst[i] = src[i].wrapping_add(((a + b) >> 1) as u8);
+                    }
+                }
+            } else {
+                for k in 0..head {
+                    dst[k] = src[k].wrapping_add(left_a[k] >> 1);
+                }
+                for i in head..avail {
+                    dst[i] = src[i].wrapping_add(dst[i - bpp] >> 1);
+                }
+            }
+        }
+        4 => {
+            let head = bpp.min(avail);
+            if let Some(p) = prev {
+                for k in 0..head {
+                    let b = p.get(k).copied().unwrap_or(0) as i32;
+                    dst[k] = src[k].wrapping_add(png_paeth_byte(
+                        left_a[k] as i32,
+                        b,
+                        up_left_c[k] as i32,
+                    ));
+                }
+                if bpp == 3 && p.len() >= avail && avail > 3 {
+                    let (mut a0, mut a1, mut a2) = (dst[0] as i32, dst[1] as i32, dst[2] as i32);
+                    let (mut c0, mut c1, mut c2) = (p[0] as i32, p[1] as i32, p[2] as i32);
+                    let mut i = 3;
+                    while i + 2 < avail {
+                        let b0 = p[i] as i32;
+                        let b1 = p[i + 1] as i32;
+                        let b2 = p[i + 2] as i32;
+                        let r0 = src[i].wrapping_add(png_paeth_byte(a0, b0, c0));
+                        let r1 = src[i + 1].wrapping_add(png_paeth_byte(a1, b1, c1));
+                        let r2 = src[i + 2].wrapping_add(png_paeth_byte(a2, b2, c2));
+                        dst[i] = r0;
+                        dst[i + 1] = r1;
+                        dst[i + 2] = r2;
+                        a0 = r0 as i32;
+                        a1 = r1 as i32;
+                        a2 = r2 as i32;
+                        c0 = b0;
+                        c1 = b1;
+                        c2 = b2;
+                        i += 3;
+                    }
+                    while i < avail {
+                        let a = dst[i - 3] as i32;
+                        let b = p[i] as i32;
+                        let c = p[i - 3] as i32;
+                        dst[i] = src[i].wrapping_add(png_paeth_byte(a, b, c));
+                        i += 1;
+                    }
+                } else if p.len() >= avail {
+                    for i in head..avail {
+                        let a = dst[i - bpp] as i32;
+                        let b = p[i] as i32;
+                        let c = p[i - bpp] as i32;
+                        dst[i] = src[i].wrapping_add(png_paeth_byte(a, b, c));
+                    }
+                } else {
+                    for i in head..avail {
+                        let a = dst[i - bpp] as i32;
+                        let b = p.get(i).copied().unwrap_or(0) as i32;
+                        let c = p.get(i - bpp).copied().unwrap_or(0) as i32;
+                        dst[i] = src[i].wrapping_add(png_paeth_byte(a, b, c));
+                    }
+                }
+            } else {
+                // On row 0 (`b == 0, c == 0`), `paeth(a, 0, 0) == a` (identical to Sub).
+                for k in 0..head {
+                    dst[k] = src[k].wrapping_add(left_a[k]);
+                }
+                for i in head..avail {
+                    dst[i] = src[i].wrapping_add(dst[i - bpp]);
+                }
+            }
+        }
         _ => dst.copy_from_slice(src),
     }
 }
 
-/// If every PNG scanline uses filter 0 or 1, reconstruct them in parallel and return the image.
-/// Returns `None` when any row needs the previous scanline, so the caller can take the serial path.
-fn png_unpredict_independent_rows(data: &[u8], bpp: usize, row_bytes: usize) -> Option<Vec<u8>> {
+#[repr(align(64))]
+struct AlignedRowProgress(std::sync::atomic::AtomicUsize);
+
+/// Reconstruct all PNG-predicted scanlines (`Predictor 10..=15`) without output zero-fill:
+/// 1) Independent rows (`None`/`Sub` only): 10-core parallel across scanlines.
+/// 2) Independent columns (`None`/`Up` only, `/Predictor 12`): 10-core parallel across disjoint column stripes.
+/// 3) General mixed filters (`0..=4`, `/Predictor 15` Optimum): 10-core lock-free 2D column-strip wavefront!
+fn png_unpredict_all(data: &[u8], bpp: usize, row_bytes: usize) -> Vec<u8> {
     if row_bytes == 0 || data.is_empty() {
-        return None;
+        return Vec::new();
     }
-    // Collect row layout and reject as soon as a dependent filter appears.
-    let mut rows: Vec<(usize, usize, usize)> = Vec::new(); // (payload_off, out_off, avail)
+    let est_rows = data.len() / (row_bytes + 1) + 2;
+    let mut rows: Vec<(usize, usize, usize)> = Vec::with_capacity(est_rows.min(65_536));
     let mut offset = 0usize;
     let mut out_len = 0usize;
+    let mut filter_mask = 0u32;
+    let mut full_rows = 0usize;
+    let mut still_full = true;
     while offset < data.len() {
         let filter = data[offset];
-        if filter > 1 {
-            return None;
-        }
         offset += 1;
         let avail = (data.len() - offset).min(row_bytes);
         if avail == 0 {
             break;
+        }
+        filter_mask |= 1u32 << (filter.min(5) as u32);
+        if still_full && avail == row_bytes {
+            full_rows += 1;
+        } else {
+            still_full = false;
         }
         rows.push((offset, out_len, avail));
         offset += avail;
         out_len += avail;
     }
     if rows.is_empty() {
-        return Some(Vec::new());
+        return Vec::new();
     }
 
-    // Every output byte is written below: skip the zero-fill of a multi-megabyte image.
+    // Every byte `0..out_len` is unconditionally written below: skip zero-filling multi-MB buffers!
     let mut out = Vec::with_capacity(out_len);
     unsafe {
         out.set_len(out_len);
     }
-    let parallel = data.len() >= 64 * 1024
-        && crate::pool::available_threads() >= 2
-        && rows.len() >= 8;
-    if parallel {
+    let zero16 = [0u8; 16];
+    let n_threads = crate::pool::available_threads();
+    let want_parallel = data.len() >= 64 * 1024 && n_threads >= 2 && rows.len() >= 8;
+
+    // Path 1: Only row-independent filters (`0` None, `1` Sub, or unknown `>= 5`).
+    if want_parallel && (filter_mask & 0b01_1100) == 0 {
         let data_ptr = data.as_ptr() as usize;
         let out_ptr = out.as_mut_ptr() as usize;
         let rows_ref = &rows;
         crate::pool::parallel_for(rows.len(), |ri| {
             let (payload_off, out_off, avail) = rows_ref[ri];
             let filter = unsafe { *(data_ptr as *const u8).add(payload_off - 1) };
-            let src = unsafe { std::slice::from_raw_parts((data_ptr as *const u8).add(payload_off), avail) };
-            let dst = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut u8).add(out_off), avail) };
-            unpredict_png_indep_row(filter, src, dst, bpp);
+            let src =
+                unsafe { std::slice::from_raw_parts((data_ptr as *const u8).add(payload_off), avail) };
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut u8).add(out_off), avail) };
+            unpredict_png_strip(filter, src, dst, None, &zero16, &zero16, bpp);
         });
-    } else {
-        for &(payload_off, out_off, avail) in &rows {
+        return out;
+    }
+
+    // Path 2: Only column-independent filters (`0` None, `2` Up, or unknown `>= 5`).
+    // Columns have zero horizontal dependency -> partition `[0..row_bytes)` into disjoint L1 stripes!
+    if want_parallel && (filter_mask & 0b01_1010) == 0 && full_rows >= 8 && row_bytes >= 256 {
+        let n_strips = n_threads.min(row_bytes / 128).max(2);
+        let base_w = (row_bytes + n_strips - 1) / n_strips;
+        let data_ptr = data.as_ptr() as usize;
+        let out_ptr = out.as_mut_ptr() as usize;
+        let rows_ref = &rows[..full_rows];
+        crate::pool::parallel_for(n_strips, |si| {
+            let c0 = (si * base_w).min(row_bytes);
+            let c1 = ((si + 1) * base_w).min(row_bytes);
+            if c0 >= c1 {
+                return;
+            }
+            let sw = c1 - c0;
+            for (ri, &(payload_off, out_off, _)) in rows_ref.iter().enumerate() {
+                let filter = unsafe { *(data_ptr as *const u8).add(payload_off - 1) };
+                let src = unsafe {
+                    std::slice::from_raw_parts((data_ptr as *const u8).add(payload_off + c0), sw)
+                };
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut((out_ptr as *mut u8).add(out_off + c0), sw)
+                };
+                let prev = if ri > 0 {
+                    let prev_off = rows_ref[ri - 1].1 + c0;
+                    Some(unsafe {
+                        std::slice::from_raw_parts((out_ptr as *const u8).add(prev_off), sw)
+                    })
+                } else {
+                    None
+                };
+                unpredict_png_strip(filter, src, dst, prev, &zero16, &zero16, bpp);
+            }
+        });
+        for ri in full_rows..rows.len() {
+            let (payload_off, out_off, avail) = rows[ri];
             let filter = data[payload_off - 1];
-            unpredict_png_indep_row(
+            let (before, rest) = out.split_at_mut(out_off);
+            let prev = if ri > 0 {
+                let (_, p_off, p_avail) = rows[ri - 1];
+                Some(&before[p_off..p_off + p_avail])
+            } else {
+                None
+            };
+            unpredict_png_strip(
                 filter,
                 &data[payload_off..payload_off + avail],
-                &mut out[out_off..out_off + avail],
+                &mut rest[..avail],
+                prev,
+                &zero16,
+                &zero16,
                 bpp,
             );
         }
+        return out;
     }
-    Some(out)
+
+    // Path 3: General mixed PNG filters `0..=4` (`Sub`, `Up`, `Average`, `Paeth`) — 10-core 2D wavefront!
+    // Tasks are handed out strictly in order `0, 1, ..., n_strips - 1` by `pool::parallel_for`, so any
+    // active strip `si > 0` has predecessor `si - 1` already running or completed (deadlock-free even nested).
+    let bpp_unit = bpp.max(1);
+    let min_strip_bytes = (bpp_unit * 32).max(256);
+    if want_parallel
+        && bpp <= 16
+        && full_rows >= 24
+        && row_bytes >= min_strip_bytes * 2
+    {
+        let max_strips = (row_bytes / min_strip_bytes).min(n_threads).min(16);
+        if max_strips >= 2 {
+            let mut bounds = Vec::with_capacity(max_strips + 1);
+            bounds.push(0usize);
+            for s in 1..max_strips {
+                let raw = (s * row_bytes) / max_strips;
+                let aligned = (raw / bpp_unit) * bpp_unit;
+                let prev_b = *bounds.last().unwrap();
+                if aligned >= prev_b + bpp_unit && aligned + bpp_unit <= row_bytes {
+                    bounds.push(aligned);
+                }
+            }
+            bounds.push(row_bytes);
+            let n_strips = bounds.len() - 1;
+            if n_strips >= 2 {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                let progress: Vec<AlignedRowProgress> = (0..n_strips)
+                    .map(|_| AlignedRowProgress(AtomicUsize::new(0)))
+                    .collect();
+                let data_ptr = data.as_ptr() as usize;
+                let out_ptr = out.as_mut_ptr() as usize;
+                let rows_ref = &rows[..full_rows];
+                let bounds_ref = &bounds;
+                let prog_ref = &progress;
+                const BATCH_ROWS: usize = 8;
+
+                struct FinishGuard<'a>(&'a AtomicUsize);
+                impl<'a> Drop for FinishGuard<'a> {
+                    fn drop(&mut self) {
+                        self.0.store(usize::MAX, Ordering::Release);
+                    }
+                }
+
+                crate::pool::parallel_for(n_strips, |si| {
+                    let _guard = FinishGuard(&prog_ref[si].0);
+                    let c0 = bounds_ref[si];
+                    let c1 = bounds_ref[si + 1];
+                    let sw = c1 - c0;
+                    let mut left_a = [0u8; 16];
+                    let mut up_left_c = [0u8; 16];
+                    let mut r_base = 0usize;
+                    while r_base < full_rows {
+                        let r_end = (r_base + BATCH_ROWS).min(full_rows);
+                        if si > 0 {
+                            let pred = &prog_ref[si - 1].0;
+                            let mut spins = 0u32;
+                            while pred.load(Ordering::Acquire) < r_end {
+                                if spins < 128 {
+                                    std::hint::spin_loop();
+                                    spins += 1;
+                                } else {
+                                    std::thread::yield_now();
+                                }
+                            }
+                        }
+                        for ri in r_base..r_end {
+                            let (payload_off, out_off, _) = rows_ref[ri];
+                            if si > 0 && bpp > 0 {
+                                unsafe {
+                                    let lp = (out_ptr as *const u8).add(out_off + c0 - bpp);
+                                    std::ptr::copy_nonoverlapping(lp, left_a.as_mut_ptr(), bpp);
+                                    if ri > 0 {
+                                        let prev_off = rows_ref[ri - 1].1;
+                                        let clp = (out_ptr as *const u8).add(prev_off + c0 - bpp);
+                                        std::ptr::copy_nonoverlapping(
+                                            clp,
+                                            up_left_c.as_mut_ptr(),
+                                            bpp,
+                                        );
+                                    } else {
+                                        up_left_c[..bpp].fill(0);
+                                    }
+                                }
+                            }
+                            let filter = unsafe { *(data_ptr as *const u8).add(payload_off - 1) };
+                            let src = unsafe {
+                                std::slice::from_raw_parts(
+                                    (data_ptr as *const u8).add(payload_off + c0),
+                                    sw,
+                                )
+                            };
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (out_ptr as *mut u8).add(out_off + c0),
+                                    sw,
+                                )
+                            };
+                            let prev = if ri > 0 {
+                                let prev_off = rows_ref[ri - 1].1 + c0;
+                                Some(unsafe {
+                                    std::slice::from_raw_parts(
+                                        (out_ptr as *const u8).add(prev_off),
+                                        sw,
+                                    )
+                                })
+                            } else {
+                                None
+                            };
+                            unpredict_png_strip(
+                                filter, src, dst, prev, &left_a, &up_left_c, bpp,
+                            );
+                        }
+                        prog_ref[si].0.store(r_end, Ordering::Release);
+                        r_base = r_end;
+                    }
+                });
+
+                for ri in full_rows..rows.len() {
+                    let (payload_off, out_off, avail) = rows[ri];
+                    let filter = data[payload_off - 1];
+                    let (before, rest) = out.split_at_mut(out_off);
+                    let prev = if ri > 0 {
+                        let (_, p_off, p_avail) = rows[ri - 1];
+                        Some(&before[p_off..p_off + p_avail])
+                    } else {
+                        None
+                    };
+                    unpredict_png_strip(
+                        filter,
+                        &data[payload_off..payload_off + avail],
+                        &mut rest[..avail],
+                        prev,
+                        &zero16,
+                        &zero16,
+                        bpp,
+                    );
+                }
+                return out;
+            }
+        }
+    }
+
+    // Serial fallback (small streams or bpp > 16), still zero-zero-fill!
+    for (ri, &(payload_off, out_off, avail)) in rows.iter().enumerate() {
+        let filter = data[payload_off - 1];
+        let (before, rest) = out.split_at_mut(out_off);
+        let prev = if ri > 0 {
+            let (_, p_off, p_avail) = rows[ri - 1];
+            Some(&before[p_off..p_off + p_avail])
+        } else {
+            None
+        };
+        unpredict_png_strip(
+            filter,
+            &data[payload_off..payload_off + avail],
+            &mut rest[..avail],
+            prev,
+            &zero16,
+            &zero16,
+            bpp,
+        );
+    }
+    out
 }

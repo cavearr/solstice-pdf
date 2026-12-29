@@ -210,7 +210,7 @@ pub struct CachedGlyphMask {
 /// Avoids redundant JPEG/JPX/Flate/CCITT decompression on zoom (`@1000 -> @4000`) and shared page images!
 #[derive(Clone)]
 pub struct CachedDecodedImage {
-    pub data: Arc<[u8]>,
+    pub data: Arc<Vec<u8>>,
     pub width: usize,
     pub height: usize,
     pub bpc: Option<usize>,

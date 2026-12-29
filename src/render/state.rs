@@ -957,6 +957,12 @@ impl Default for TextState {
 }
 
 #[derive(Clone)]
+pub struct LazyClipChain {
+    pub bbox: [usize; 4],
+    pub polys: Vec<(Arc<Vec<crate::render::path::Subpath>>, crate::render::raster::FillRule)>,
+}
+
+#[derive(Clone)]
 pub struct GraphicsState {
     pub ctm: Matrix,
     pub fill_cs: ColorSpace,
@@ -977,6 +983,9 @@ pub struct GraphicsState {
     pub blend_mode: BlendMode,
     pub soft_mask: Option<Arc<SoftMask>>,
     pub clip: Option<Arc<ClipMask>>,
+    /// Deferred non-rectangular clip polygons materialized lazily over the tight union bbox of
+    /// actual paints (or culled in O(V) via Liang-Barsky + Jordan winding when no edge crosses!).
+    pub lazy_clips: Option<Arc<LazyClipChain>>,
     /// ISO 32000-1 §8.6.7 Overprint control state (`/OP`, `/op`, `/OPM`).
     pub overprint_stroke: bool,
     pub overprint_fill: bool,
@@ -1007,6 +1016,7 @@ impl GraphicsState {
             blend_mode: BlendMode::Normal,
             soft_mask: None,
             clip: None,
+            lazy_clips: None,
             overprint_stroke: false,
             overprint_fill: false,
             overprint_mode: 0,
