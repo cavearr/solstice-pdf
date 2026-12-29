@@ -6570,14 +6570,18 @@ impl<'a> Interpreter<'a> {
             .clip
             .get_or_insert_with(|| Arc::new(ClipMask::full(self.surface.width, self.surface.height)));
         let clip_mut = Arc::make_mut(clip_arc);
-        intersect_clip_mask(
-            clip_mut,
-            &subs,
-            rule,
-            &mut self.deferred_clip,
-            &mut self.clip_scratch,
-            Some(&mut self.surface),
-        );
+        {
+            #[cfg(feature = "trace")]
+            let _trace_clip = crate::trace::Phase::new("clip: path -> mask");
+            intersect_clip_mask(
+                clip_mut,
+                &subs,
+                rule,
+                &mut self.deferred_clip,
+                &mut self.clip_scratch,
+                Some(&mut self.surface),
+            );
+        }
         self.flat_scratch = subs;
     }
 

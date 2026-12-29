@@ -230,6 +230,11 @@ fn rasterize_subpaths_mode(
             let band_fy1 = (band_by0 + band_h) as f64;
             let mut area = vec![0.0f32; band_h * stride];
             let mut delta = vec![0.0f32; band_h * stride];
+            // One bit per cell an edge has written to. Between marked cells the winding does not
+            // change, so whole stretches of a row get one value (and their accumulator cells, never
+            // written, are never read either: on large shapes that is nearly all of them).
+            let words = (bw + 63) / 64;
+            let mut marks = vec![0u64; band_h * words];
             for sp in subpaths {
                 let n = sp.pts.len();
                 if n < 2 {
@@ -243,7 +248,7 @@ fn rasterize_subpaths_mode(
                     {
                         continue;
                     }
-                    accumulate_edge(
+                    accumulate_edge_marking(
                         p0.0,
                         p0.1,
                         p1.0,
@@ -258,32 +263,52 @@ fn rasterize_subpaths_mode(
                         stride,
                         &mut area,
                         &mut delta,
+                        |row, col| {
+                            if col < bw {
+                                marks[row * words + (col >> 6)] |= 1u64 << (col & 63);
+                            }
+                        },
                     );
                 }
             }
+            let coverage = |w: f32| -> f32 {
+                match rule {
+                    FillRule::NonZero => w.abs().min(1.0),
+                    FillRule::EvenOdd => {
+                        let m = w.abs() % 2.0;
+                        if m > 1.0 {
+                            2.0 - m
+                        } else {
+                            m
+                        }
+                    }
+                }
+            };
             let mut lp = false;
             let mut ln = false;
             for r in 0..band_h {
                 let mut winding = 0.0f32;
                 let row_acc = r * stride;
                 let row_out = r * bw;
-                for c in 0..bw {
-                    let w = winding + area[row_acc + c];
-                    winding += delta[row_acc + c];
-                    if check_sign_reversal {
-                        if w > 0.25 { lp = true; } else if w < -0.25 { ln = true; }
-                    }
-                    cov_band[row_out + c] = match rule {
-                        FillRule::NonZero => w.abs().min(1.0),
-                        FillRule::EvenOdd => {
-                            let m = w.abs() % 2.0;
-                            if m > 1.0 {
-                                2.0 - m
-                            } else {
-                                m
-                            }
+                for wi in 0..words {
+                    let c0 = wi * 64;
+                    let c1 = (c0 + 64).min(bw);
+                    if marks[r * words + wi] == 0 {
+                        // No edge in these cells: the same value all along.
+                        if check_sign_reversal {
+                            if winding > 0.25 { lp = true; } else if winding < -0.25 { ln = true; }
                         }
-                    };
+                        cov_band[row_out + c0..row_out + c1].fill(coverage(winding));
+                        continue;
+                    }
+                    for c in c0..c1 {
+                        let w = winding + area[row_acc + c];
+                        winding += delta[row_acc + c];
+                        if check_sign_reversal {
+                            if w > 0.25 { lp = true; } else if w < -0.25 { ln = true; }
+                        }
+                        cov_band[row_out + c] = coverage(w);
+                    }
                 }
             }
             if lp { saw_pos_a.store(true, std::sync::atomic::Ordering::Relaxed); }
@@ -988,6 +1013,29 @@ fn rasterize_exact_union_parallel(
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn accumulate_edge(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    fx0: f64,
+    fx1: f64,
+    fy0: f64,
+    fy1: f64,
+    bx0: usize,
+    by0: usize,
+    bw: usize,
+    stride: usize,
+    area: &mut [f32],
+    delta: &mut [f32],
+) {
+    accumulate_edge_marking(x0, y0, x1, y1, fx0, fx1, fy0, fy1, bx0, by0, bw, stride, area, delta, |_, _| {});
+}
+
+/// `accumulate_edge` that also reports every cell it writes, as `mark(row, column)`: a sweep that
+/// knows which cells were touched can treat everything between them as one run.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn accumulate_edge_marking<M: FnMut(usize, usize)>(
     mut x0: f64,
     mut y0: f64,
     mut x1: f64,
@@ -1002,6 +1050,7 @@ fn accumulate_edge(
     stride: usize,
     area: &mut [f32],
     delta: &mut [f32],
+    mut mark: M,
 ) {
     let dir: f64;
     if y0 < y1 {
@@ -1058,6 +1107,7 @@ fn accumulate_edge(
             // Entire segment is to the left of bounding box: adds full `dir * dy` winding to all columns
             area[row_off] += (dir * dy) as f32;
             delta[row_off] += (dir * dy) as f32;
+            mark(row, 0);
         } else if xa >= fx1 {
             // Entire segment is to the right of bounding box: contributes 0
         } else if (xb - xa) < 1e-9 {
@@ -1066,12 +1116,14 @@ fn accumulate_edge(
             if ix < 0 {
                 area[row_off] += (dir * dy) as f32;
                 delta[row_off] += (dir * dy) as f32;
+                mark(row, 0);
             } else if (ix as usize) < bw {
                 let col = ix as usize;
                 let frac = 1.0 - (0.5 * (xa + xb) - (bx0 + col) as f64);
                 let signed_dy = (dir * dy) as f32;
                 area[row_off + col] += signed_dy * (frac as f32);
                 delta[row_off + col] += signed_dy;
+                mark(row, col);
             }
         } else {
             // Crosses one or more columns horizontally: exact trapezoid per column!
@@ -1089,6 +1141,7 @@ fn accumulate_edge(
                 let signed = (dir * seg_dy) as f32;
                 area[row_off] += signed;
                 delta[row_off] += signed;
+                mark(row, 0);
                 sx = fx0;
                 col_i = bx0_i;
             }
@@ -1105,6 +1158,7 @@ fn accumulate_edge(
                     let signed = (dir * seg_dy) as f32;
                     area[row_off + col] += signed * (frac as f32);
                     delta[row_off + col] += signed;
+                    mark(row, col);
                 }
                 sx = nx;
                 col_i += 1;
@@ -1776,6 +1830,8 @@ pub fn intersect_clip_mask(
                             cx_lut[dx] = ((px + 1.0).min(rx1) - px.max(rx0)).clamp(0.0, 1.0) as f32;
                         }
                         let cx_ref = &cx_lut;
+                        let partial_cols: Vec<usize> = (0..mw).filter(|&dx| cx_lut[dx] < 1.0).collect();
+                        let partial_ref = &partial_cols;
                         let rpb = ((mh + crate::pool::available_threads() - 1)
                             / crate::pool::available_threads())
                             .max(1);
@@ -1793,10 +1849,10 @@ pub fn intersect_clip_mask(
                                         *v = v.min(cx * cy);
                                     }
                                 } else {
-                                    for (v, &cx) in row.iter_mut().zip(cx_ref.iter()) {
-                                        if cx < 1.0 {
-                                            *v = v.min(cx);
-                                        }
+                                    // Only the columns the rectangle covers in part (its two
+                                    // edges, as a rule) can change in a fully covered row.
+                                    for &dx in partial_ref.iter() {
+                                        row[dx] = row[dx].min(cx_ref[dx]);
                                     }
                                 }
                             }
