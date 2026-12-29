@@ -2079,3 +2079,98 @@ fn regression_empty_luminosity_mask_is_the_backdrop() {
     assert!(mid_w[0] > 250 && mid_w[1] < 8 && mid_w[2] < 8, "empty mask with white BC hid the fill: {mid_w:?}");
     assert!(mid_b[0] > 250 && mid_b[1] > 250 && mid_b[2] > 250, "empty mask with black BC painted the fill: {mid_b:?}");
 }
+
+#[test]
+fn regression_recursive_dag_nonlinear_difference_not_preaveraged() {
+    // 3-level isolated transparency group DAG where the leaf paints alternating black/white
+    // subpixel stripes and the intermediate level blends two shifted copies with `/BM /Difference`.
+    // Pre-averaging intermediate mipmaps turns black/white stripes into 0.5 gray before Difference
+    // (`|0.5 - 0.5| = 0.0` dark bias!), whereas ISO 32000 §11.3 point-by-point composition preserves
+    // `|1 - 0| = 1` where stripes are half-period shifted!
+    let mut stripes = Vec::new();
+    for i in 0..50 {
+        let x = i * 20;
+        stripes.extend_from_slice(format!("1 1 1 rg {x} 0 10 1000 re f 0 0 0 rg {} 0 10 1000 re f ", x + 10).as_bytes());
+    }
+    let leaf = stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 1000 1000]", &stripes);
+    let lvl1 = stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 1000 1000] /Group << /S /Transparency /I true /CS /DeviceRGB >> \
+         /Resources << /XObject << /F 6 0 R >> /ExtGState << /GD 9 0 R >> >>",
+        b"q /F Do Q q /GD gs 1 0 0 1 10 0 cm /F Do Q",
+    );
+    let lvl2 = stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 1000 1000] /Group << /S /Transparency /I true /CS /DeviceRGB >> \
+         /Resources << /XObject << /F 7 0 R >> >>",
+        b"q 0.5 0 0 0.5 0 0 cm /F Do Q q 0.5 0 0 0.5 500 0 cm /F Do Q",
+    );
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1000 1000] /Resources << /XObject << /Root 8 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", b"/Root Do"),
+        b"null".to_vec(),
+        leaf,
+        lvl1,
+        lvl2,
+        b"<< /Type /ExtGState /BM /Difference /ca 1 /CA 1 >>".to_vec(),
+    ]);
+    let pix = render_mem_pdf(pdf, 50);
+    // At 50px output, each 10-unit stripe is 0.25 px wide; shifted by 10 units under Difference,
+    // white (1) vs black (0) gives |1 - 0| = 1 (bright white > 235), whereas pre-averaged mipmaps
+    // average to 0.5 gray first and produce |0.5 - 0.5| = 0 (black)!
+    let mid = px_rgb(&pix, 12, 35);
+    assert!(
+        mid[0] > 230 && mid[1] > 230 && mid[2] > 230,
+        "recursive DAG pre-averaged mipmaps before Difference blend: {mid:?}"
+    );
+}
+
+#[test]
+fn regression_crossing_subpixel_clips_exact_intersection() {
+    // Two tilted clips crossing inside pixel (0, 0) on a 1x1 page:
+    // Clip 1 covers the left half `[0, 0.5] x [0, 1]` (via tilted quad `(0,0)-(0.5,0)-(0.5,1)-(0,1)`),
+    // Clip 2 covers the right half `[0.5, 1] x [0, 1]`. Their geometric intersection is EMPTY (0),
+    // whereas scalar `min(0.5, 0.5) = 0.5` would paint 50% red!
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1 1] /Contents 4 0 R >>".to_vec(),
+        stream_obj(
+            "",
+            b"0 0 m 0.49 0 l 0.51 1 l 0 1 l h W n \
+              0.51 0 m 1 0 l 1 1 l 0.49 1 l h W n \
+              1 0 0 rg 0 0 1 1 re f",
+        ),
+    ]);
+    let pix = render_mem_pdf(pdf, 1);
+    let p = px_rgb(&pix, 0, 0);
+    // True intersection is only a tiny center diamond (< 2% area -> white > 250), not 50% pink (~128)!
+    assert!(
+        p[1] > 245 && p[2] > 245,
+        "crossing subpixel clips used scalar min(0.5, 0.5) instead of 8x8 intersection: {p:?}"
+    );
+}
+
+#[test]
+fn regression_multi_chunk_deferred_clip_no_midstream_double_blend() {
+    // Two `/Contents` streams (forcing multi-chunk `execute_stream_chunks`) that apply a
+    // half-pixel clip `W n` and paint the same green opaque rectangle twice across the boundary.
+    // Flushing `deferred_clip` at chunk boundaries would Porter-Duff blend 50% green over 50%
+    // green (`0.75` alpha -> dark green ~64) instead of exact 50% green (~128)!
+    let c1 = stream_obj("", b"0 0 m 1 0 l 1 0.5 l 0 0.5 l h W n 0 1 0 rg 0 0 1 1 re f\n");
+    let c2 = stream_obj("", b"0 0 m 1 0 l 1 0.5 l 0 0.5 l h W n 0 1 0 rg 0 0 1 1 re f\n");
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1 1] /Contents [4 0 R 5 0 R] >>".to_vec(),
+        c1,
+        c2,
+    ]);
+    let pix = render_mem_pdf(pdf, 1);
+    let p = px_rgb(&pix, 0, 0);
+    // Exact 50% green over white = [128, 255, 128]; double-blended 75% green would be [64, 255, 64]!
+    assert!(
+        (p[0] as i32 - 128).abs() <= 4 && p[1] >= 250 && (p[2] as i32 - 128).abs() <= 4,
+        "deferred_clip flushed mid-stream across chunks causing double Porter-Duff blend: {p:?}"
+    );
+}

@@ -70,71 +70,119 @@ pub struct CachedFormSurface {
     pub width: usize,
     pub height: usize,
     pub bbox: [f64; 4],
-    /// Premultiplied `[r*a, g*a, b*a, a]` 2×2 box-filtered mipmap pyramid (level 0 = `width × height`).
-    pub mips: Vec<(usize, usize, Vec<[f32; 4]>)>,
+    /// Unaveraged straight-alpha `[r, g, b, a]` point samples quantized to `0..=65535`
+    /// (`8 bytes/texel`, preserving full unpremultiplied color precision for non-linear
+    /// ISO 32000 §11.3 blend modes `Difference` / `Luminosity` across deep Form DAGs).
+    pub pixels: Vec<[u16; 4]>,
 }
 
 impl CachedFormSurface {
-    /// Build a premultiplied base-only surface (no mipmap pyramid) for one-shot top-level 4096px
-    /// supersampled nested Form XObjects (`fractal`, `infinito`) where `mip_idx == 0` is sampled directly.
-    pub fn from_straight_nomips(width: usize, height: usize, bbox: [f64; 4], mut pixels: Vec<[f32; 4]>) -> Self {
-        for p in &mut pixels {
-            let a = p[3].clamp(0.0, 1.0);
-            p[0] *= a;
-            p[1] *= a;
-            p[2] *= a;
-            p[3] = a;
-        }
-        Self {
-            width,
-            height,
-            bbox,
-            mips: vec![(width, height, pixels)],
+    /// Convert a straight-alpha `[r, g, b, a]` float surface into an unaveraged 16-bit point buffer.
+    pub fn from_straight(width: usize, height: usize, bbox: [f64; 4], src: Vec<[f32; 4]>) -> Self {
+        Self::quantize_straight(width, height, bbox, &src, false)
+    }
+
+    /// Convert a single-object plain Form layer into an unaveraged 16-bit point buffer.
+    /// When the painted shape reaches interior coverage (`>= 0.75`), thresholds edge coverage
+    /// at `0.5` so texel centers `(x + 0.5, y + 0.5)` carry exact binary `{0, 1}` point-in-shape
+    /// alpha instead of pre-averaged edge coverage before non-linear blend modes.
+    pub fn from_straight_binary_shape(
+        width: usize,
+        height: usize,
+        bbox: [f64; 4],
+        src: Vec<[f32; 4]>,
+    ) -> Self {
+        let binary = src.iter().any(|p| p[3] >= 0.75);
+        Self::quantize_straight(width, height, bbox, &src, binary)
+    }
+
+    /// Parallel straight-alpha `[f32; 4] -> [u16; 4]` converter for one strip of a strip-tiled Form.
+    pub fn quantize_strip_into(src: &[[f32; 4]], dst: &mut [[u16; 4]]) {
+        let n = dst.len().min(src.len());
+        let conv = |off: usize, out: &mut [[u16; 4]]| {
+            let inp = &src[off..off + out.len()];
+            for (d, p) in out.iter_mut().zip(inp.iter()) {
+                let a = p[3].clamp(0.0, 1.0);
+                if a <= 0.0 {
+                    *d = [0, 0, 0, 0];
+                } else {
+                    *d = [
+                        (p[0].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
+                        (p[1].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
+                        (p[2].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
+                        (a * 65535.0 + 0.5) as u16,
+                    ];
+                }
+            }
+        };
+        if n >= 262_144 && crate::pool::available_threads() >= 2 {
+            let nt = crate::pool::available_threads();
+            let chunk = ((n + nt - 1) / nt).max(16_384);
+            crate::pool::parallel_chunks_mut(&mut dst[..n], chunk, |tid, out| {
+                conv(tid * chunk, out);
+            });
+        } else {
+            conv(0, &mut dst[..n]);
         }
     }
 
-    /// Build a premultiplied 2×2 mipmap pyramid from a straight-alpha `[r, g, b, a]` surface.
-    pub fn from_straight(width: usize, height: usize, bbox: [f64; 4], pixels: Vec<[f32; 4]>) -> Self {
-        let mut level0 = Vec::with_capacity(pixels.len());
-        for p in pixels {
-            let a = p[3].clamp(0.0, 1.0);
-            level0.push([p[0] * a, p[1] * a, p[2] * a, a]);
+    fn quantize_straight(
+        width: usize,
+        height: usize,
+        bbox: [f64; 4],
+        src: &[[f32; 4]],
+        binary_alpha: bool,
+    ) -> Self {
+        let n = src.len();
+        let mut pixels: Vec<[u16; 4]> = Vec::with_capacity(n);
+        unsafe {
+            pixels.set_len(n);
         }
-        let mut mips = vec![(width, height, level0)];
-        while let Some(&(pw, ph, _)) = mips.last() {
-            if pw < 2 || ph < 2 || (pw & 1) != 0 || (ph & 1) != 0 {
-                break;
-            }
-            let nw = pw / 2;
-            let nh = ph / 2;
-            let Some((_, _, prev)) = mips.last() else {
-                break;
-            };
-            let mut next = Vec::with_capacity(nw * nh);
-            for y in 0..nh {
-                let r0 = (2 * y) * pw;
-                let r1 = (2 * y + 1) * pw;
-                for x in 0..nw {
-                    let x0 = 2 * x;
-                    let p00 = prev[r0 + x0];
-                    let p10 = prev[r0 + x0 + 1];
-                    let p01 = prev[r1 + x0];
-                    let p11 = prev[r1 + x0 + 1];
-                    next.push([
-                        0.25 * (p00[0] + p10[0] + p01[0] + p11[0]),
-                        0.25 * (p00[1] + p10[1] + p01[1] + p11[1]),
-                        0.25 * (p00[2] + p10[2] + p01[2] + p11[2]),
-                        0.25 * (p00[3] + p10[3] + p01[3] + p11[3]),
-                    ]);
+        let conv_slice = |off: usize, out: &mut [[u16; 4]]| {
+            let inp = &src[off..off + out.len()];
+            if binary_alpha {
+                for (d, p) in out.iter_mut().zip(inp.iter()) {
+                    if p[3] >= 0.5 {
+                        *d = [
+                            (p[0].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
+                            (p[1].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
+                            (p[2].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
+                            65535,
+                        ];
+                    } else {
+                        *d = [0, 0, 0, 0];
+                    }
+                }
+            } else {
+                for (d, p) in out.iter_mut().zip(inp.iter()) {
+                    let a = p[3].clamp(0.0, 1.0);
+                    if a <= 0.0 {
+                        *d = [0, 0, 0, 0];
+                    } else {
+                        *d = [
+                            (p[0].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
+                            (p[1].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
+                            (p[2].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
+                            (a * 65535.0 + 0.5) as u16,
+                        ];
+                    }
                 }
             }
-            mips.push((nw, nh, next));
+        };
+        if n >= 262_144 && crate::pool::available_threads() >= 2 {
+            let nt = crate::pool::available_threads();
+            let chunk = ((n + nt - 1) / nt).max(16_384);
+            crate::pool::parallel_chunks_mut(&mut pixels, chunk, |tid, out| {
+                conv_slice(tid * chunk, out);
+            });
+        } else {
+            conv_slice(0, &mut pixels);
         }
         Self {
             width,
             height,
             bbox,
-            mips,
+            pixels,
         }
     }
 }
@@ -228,7 +276,23 @@ pub struct RenderCache {
 }
 
 impl RenderCache {
-    pub const MAX_CACHE_BYTES: usize = 384 * 1024 * 1024;
+    pub const MAX_CACHE_BYTES: usize = 2304 * 1024 * 1024;
+
+    /// Release multi-hundred-MB high-level DAG textures (`>= 30M` texels) once a root recursive
+    /// Form finishes rendering so steady-state session RSS stays compact.
+    pub fn release_huge_forms(&mut self) {
+        let mut freed = 0usize;
+        self.isolated_forms.retain(|_, surf| {
+            let px = surf.width.saturating_mul(surf.height);
+            if px >= 30_000_000 {
+                freed = freed.saturating_add(px.saturating_mul(8));
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(freed);
+    }
 
     /// Charge `added` heap bytes to the render cache; if the total budget is exceeded,
     /// evict heavy surface/mask caches cleanly while preserving font/colorspace tables.

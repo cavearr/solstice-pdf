@@ -337,6 +337,8 @@ pub fn paint_pattern(
                         alpha: std::mem::take(&mut tile_cov.cov),
                         solid: None,
                         solid_rows: Vec::new(),
+                        sub_bits: Vec::new(),
+                        first_clip_geom: None,
                     });
                     let mut st_tile = GraphicsState::new(tile_ctm);
                     st_tile.clip = Some(tile_clip);

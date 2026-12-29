@@ -1823,6 +1823,8 @@ impl DeferredClipFill {
 pub struct ClipScratch {
     row_cells: Vec<Vec<RowCell>>,
     row_left_wind: Vec<f32>,
+    sub_cells: Vec<Vec<SubRowCell>>,
+    sub_left_wind: Vec<[i16; 8]>,
 }
 
 impl ClipScratch {
@@ -1830,8 +1832,18 @@ impl ClipScratch {
         Self {
             row_cells: Vec::new(),
             row_left_wind: Vec::new(),
+            sub_cells: Vec::new(),
+            sub_left_wind: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct SubRowCell {
+    col: i32,
+    sy: u8,
+    sx_cut: u8,
+    dir: i8,
 }
 
 /// Flush any deferred opaque solid fill and exact ring accumulator onto `surface`.
@@ -2214,6 +2226,12 @@ pub fn intersect_clip_mask(
                 clip.alpha = std::mem::take(&mut mask.cov);
                 clip.row_x0 = row_x0;
                 clip.row_x1 = row_x1;
+                clip.sub_bits.clear();
+                clip.first_clip_geom = if total_edges <= 2048 {
+                    Some((subpaths.to_vec(), rule))
+                } else {
+                    None
+                };
                 clip.bbox = if nx0 < nx1 && ny0 < ny1 { [nx0, ny0, nx1, ny1] } else { [0, 0, 0, 0] };
                 finish_clip_solid(
                     clip,
@@ -2384,6 +2402,43 @@ pub fn intersect_clip_mask(
             if let Some(s) = surface { flush_clip_pending_fill(deferred, Some(clip), s); }
             clip.bbox = [0, 0, 0, 0];
         }
+        return;
+    }
+
+    // Exact 8x8 (`u64`) subpixel bitmask intersection for multi-clip chains (`!parent_was_rect`)
+    // and deferred shrinking clip-fill chains (`cebolla`), eliminating `min(old, new)` border error!
+    let use_subpixel_bits = deferred.pending_fill.is_some() || !parent_was_rect || !clip.sub_bits.is_empty();
+    if use_subpixel_bits {
+        if clip.sub_bits.len() != clip.alpha.len() {
+            clip.sub_bits.clear();
+            clip.sub_bits.resize(clip.alpha.len(), 0u64);
+            if let Some((first_subs, first_rule)) = clip.first_clip_geom.take() {
+                populate_clip_sub_bits_from_path(clip, &first_subs, first_rule, scratch);
+            }
+        } else {
+            clip.first_clip_geom = None;
+        }
+        intersect_clip_subpixel_8x8(
+            clip,
+            subpaths,
+            rule,
+            by0,
+            by1,
+            pending,
+            deferred,
+            scratch,
+            surface,
+        );
+        finish_clip_solid(
+            clip,
+            subpaths,
+            rule,
+            clip.rect,
+            parent_was_rect,
+            prev_solid,
+            prev_origin_y,
+            &prev_rows,
+        );
         return;
     }
 
@@ -2670,6 +2725,11 @@ pub fn intersect_clip_mask(
     } else {
         clip.bbox = [nx0, ny0, nx1, ny1];
     }
+    clip.first_clip_geom = if parent_was_rect && total_edges <= 2048 {
+        Some((subpaths.to_vec(), rule))
+    } else {
+        None
+    };
     finish_clip_solid(
         clip,
         subpaths,
@@ -2745,6 +2805,461 @@ fn clip_alpha_is_one(clip: &ClipMask, x: usize, y: usize) -> bool {
     let lx = x - clip.origin_x;
     let ly = y - clip.origin_y;
     lx < clip.mask_w && ly < clip.mask_h && clip.alpha[ly * clip.mask_w + lx] == 1.0
+}
+
+#[inline(always)]
+fn read_clip_old_bits(old_alpha: f32, sub_bits: &[u64], aidx: usize) -> u64 {
+    if old_alpha <= 1e-6 {
+        0
+    } else if old_alpha >= 0.99999 {
+        u64::MAX
+    } else {
+        let b = sub_bits[aidx];
+        if b != 0 {
+            b
+        } else {
+            let k = ((old_alpha * 64.0).round() as u32).clamp(1, 63);
+            (1u64 << k) - 1
+        }
+    }
+}
+
+fn raster_subpaths_8x8_rows(
+    clip: &ClipMask,
+    subpaths: &[Subpath],
+    by0: usize,
+    by1: usize,
+    scratch: &mut ClipScratch,
+) {
+    let bh = by1 - by0;
+    let oy = clip.origin_y;
+    let fy0 = by0 as f64;
+    let fy1 = by1 as f64;
+    if scratch.sub_cells.len() < bh {
+        scratch.sub_cells.resize_with(bh, Vec::new);
+    }
+    for r in 0..bh {
+        scratch.sub_cells[r].clear();
+    }
+    if scratch.sub_left_wind.len() < bh {
+        scratch.sub_left_wind.resize(bh, [0i16; 8]);
+    }
+    scratch.sub_left_wind[..bh].fill([0i16; 8]);
+    let sub_cells = &mut scratch.sub_cells[..bh];
+    let sub_left = &mut scratch.sub_left_wind[..bh];
+
+    for sp in subpaths {
+        let n = sp.pts.len();
+        if n < 2 {
+            continue;
+        }
+        for i in 0..n {
+            let mut x0 = sp.pts[i].0;
+            let mut y0 = sp.pts[i].1;
+            let mut x1 = sp.pts[(i + 1) % n].0;
+            let mut y1 = sp.pts[(i + 1) % n].1;
+            let dir: i8 = if y0 < y1 {
+                1
+            } else if y1 < y0 {
+                std::mem::swap(&mut x0, &mut x1);
+                std::mem::swap(&mut y0, &mut y1);
+                -1
+            } else {
+                continue
+            };
+            if y1 <= fy0 || y0 >= fy1 {
+                continue;
+            }
+            let dx_dy = (x1 - x0) / (y1 - y0);
+            let cy0 = y0.max(fy0);
+            let cy1 = y1.min(fy1);
+            let r_start = (cy0.floor() as usize).saturating_sub(by0);
+            let r_end = ((cy1.ceil() as usize).saturating_sub(by0)).min(bh);
+            for r in r_start..r_end {
+                let y_abs = by0 + r;
+                let ly = y_abs - oy;
+                let rx0 = clip.row_x0[ly];
+                let rx1 = clip.row_x1[ly];
+                if rx0 >= rx1 {
+                    continue;
+                }
+                let rx0_s = (rx0 as i64) * 8;
+                let rx1_s = (rx1 as i64) * 8;
+                let y_base = y_abs as f64;
+                for sy in 0..8usize {
+                    let yc = y_base + (sy as f64 + 0.5) * 0.125;
+                    if yc < y0 || yc >= y1 {
+                        continue;
+                    }
+                    let xc = x0 + (yc - y0) * dx_dy;
+                    let g_sub = (xc * 8.0 - 0.5).ceil() as i64;
+                    if g_sub <= rx0_s {
+                        sub_left[r][sy] += dir as i16;
+                    } else if g_sub < rx1_s {
+                        let ci = (g_sub >> 3) as i32;
+                        let sx_cut = (g_sub & 7) as u8;
+                        sub_cells[r].push(SubRowCell {
+                            col: ci,
+                            sy: sy as u8,
+                            sx_cut,
+                            dir,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn populate_clip_sub_bits_from_path(
+    clip: &mut ClipMask,
+    subpaths: &[Subpath],
+    rule: FillRule,
+    scratch: &mut ClipScratch,
+) {
+    let by0 = clip.bbox[1];
+    let by1 = clip.bbox[3];
+    if by0 >= by1 {
+        return;
+    }
+    raster_subpaths_8x8_rows(clip, subpaths, by0, by1, scratch);
+    let bh = by1 - by0;
+    let ox = clip.origin_x;
+    let oy = clip.origin_y;
+    let mw = clip.mask_w;
+    const INV64: f32 = 1.0 / 64.0;
+    for r in 0..bh {
+        let y = by0 + r;
+        let ly = y - oy;
+        let rx0 = clip.row_x0[ly];
+        let rx1 = clip.row_x1[ly];
+        if rx0 >= rx1 {
+            continue;
+        }
+        let m_row = ly * mw;
+        let cells = &mut scratch.sub_cells[r];
+        if cells.len() > 1 {
+            cells.sort_unstable_by_key(|c| c.col);
+        }
+        let mut w_sub = scratch.sub_left_wind[r];
+        let mut cur_x = rx0;
+        let mut ci = 0usize;
+        while ci < cells.len() {
+            let col = cells[ci].col as usize;
+            if col > cur_x {
+                let mut run_bits = 0u64;
+                for sy in 0..8 {
+                    let inside = match rule {
+                        FillRule::NonZero => w_sub[sy] != 0,
+                        FillRule::EvenOdd => (w_sub[sy] & 1) != 0,
+                    };
+                    if inside {
+                        run_bits |= 0xFFu64 << (sy * 8);
+                    }
+                }
+                let run_cov = run_bits.count_ones() as f32 * INV64;
+                let end_x = col.min(rx1);
+                if run_bits == 0 {
+                    clip.alpha[m_row + (cur_x - ox)..m_row + (end_x - ox)].fill(0.0);
+                } else if run_bits == u64::MAX {
+                    clip.alpha[m_row + (cur_x - ox)..m_row + (end_x - ox)].fill(1.0);
+                } else {
+                    for x in cur_x..end_x {
+                        let aidx = m_row + (x - ox);
+                        clip.alpha[aidx] = run_cov;
+                        clip.sub_bits[aidx] = run_bits;
+                    }
+                }
+            }
+            let mut sub_w = [[0i16; 8]; 8];
+            for sy in 0..8 {
+                sub_w[sy] = [w_sub[sy]; 8];
+            }
+            while ci < cells.len() && cells[ci].col as usize == col {
+                let c = cells[ci];
+                let sy = c.sy as usize;
+                let d = c.dir as i16;
+                for sx in (c.sx_cut as usize)..8 {
+                    sub_w[sy][sx] += d;
+                }
+                w_sub[sy] += d;
+                ci += 1;
+            }
+            if col < rx1 {
+                let mut px_bits = 0u64;
+                for sy in 0..8 {
+                    let mut rb = 0u64;
+                    for sx in 0..8 {
+                        let inside = match rule {
+                            FillRule::NonZero => sub_w[sy][sx] != 0,
+                            FillRule::EvenOdd => (sub_w[sy][sx] & 1) != 0,
+                        };
+                        if inside {
+                            rb |= 1u64 << sx;
+                        }
+                    }
+                    px_bits |= rb << (sy * 8);
+                }
+                let aidx = m_row + (col - ox);
+                clip.alpha[aidx] = px_bits.count_ones() as f32 * INV64;
+                clip.sub_bits[aidx] = if px_bits == u64::MAX { 0 } else { px_bits };
+                cur_x = col + 1;
+            }
+        }
+        if cur_x < rx1 {
+            let mut run_bits = 0u64;
+            for sy in 0..8 {
+                let inside = match rule {
+                    FillRule::NonZero => w_sub[sy] != 0,
+                    FillRule::EvenOdd => (w_sub[sy] & 1) != 0,
+                };
+                if inside {
+                    run_bits |= 0xFFu64 << (sy * 8);
+                }
+            }
+            let run_cov = run_bits.count_ones() as f32 * INV64;
+            if run_bits == 0 {
+                clip.alpha[m_row + (cur_x - ox)..m_row + (rx1 - ox)].fill(0.0);
+            } else if run_bits == u64::MAX {
+                clip.alpha[m_row + (cur_x - ox)..m_row + (rx1 - ox)].fill(1.0);
+            } else {
+                for x in cur_x..rx1 {
+                    let aidx = m_row + (x - ox);
+                    clip.alpha[aidx] = run_cov;
+                    clip.sub_bits[aidx] = run_bits;
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn intersect_clip_subpixel_8x8(
+    clip: &mut ClipMask,
+    subpaths: &[Subpath],
+    rule: FillRule,
+    by0: usize,
+    by1: usize,
+    pending: Option<[f32; 3]>,
+    deferred: &mut DeferredClipFill,
+    scratch: &mut ClipScratch,
+    surface: Option<&mut Surface>,
+) {
+    const INV64: f32 = 1.0 / 64.0;
+    let w = clip.width;
+    let h = clip.height;
+    let total_px = w * h;
+    let ox = clip.origin_x;
+    let oy = clip.origin_y;
+    let mw = clip.mask_w;
+    let bh = by1 - by0;
+
+    raster_subpaths_8x8_rows(clip, subpaths, by0, by1, scratch);
+
+    let mut nx0 = w;
+    let mut ny0 = h;
+    let mut nx1 = 0usize;
+    let mut ny1 = 0usize;
+
+    for r in 0..bh {
+        let y = by0 + r;
+        let ly = y - oy;
+        let rx0 = clip.row_x0[ly];
+        let rx1 = clip.row_x1[ly];
+        if rx0 >= rx1 {
+            continue;
+        }
+        let m_row = ly * mw;
+        let p_row = y * w;
+        let cells = &mut scratch.sub_cells[r];
+        if cells.len() > 1 {
+            cells.sort_unstable_by_key(|c| c.col);
+        }
+        let mut w_sub = scratch.sub_left_wind[r];
+        let mut cur_x = rx0;
+
+        let apply_run_bits = |x_start: usize,
+                              x_end: usize,
+                              run_bits: u64,
+                              alpha: &mut [f32],
+                              sub_bits: &mut [u64],
+                              ring_acc: &mut Option<Vec<[f32; 4]>>,
+                              ring_bbox: &mut [usize; 4]| {
+            if x_start >= x_end || run_bits == u64::MAX {
+                return;
+            }
+            if run_bits == 0 {
+                if let Some(rgb) = pending {
+                    for x in x_start..x_end {
+                        let aidx = m_row + (x - ox);
+                        let old = alpha[aidx];
+                        if old > 0.0 {
+                            acc_ring(ring_acc, ring_bbox, total_px, x, y, p_row + x, rgb, old);
+                            alpha[aidx] = 0.0;
+                            sub_bits[aidx] = 0;
+                        }
+                    }
+                } else {
+                    alpha[m_row + (x_start - ox)..m_row + (x_end - ox)].fill(0.0);
+                    sub_bits[m_row + (x_start - ox)..m_row + (x_end - ox)].fill(0);
+                }
+            } else {
+                for x in x_start..x_end {
+                    let aidx = m_row + (x - ox);
+                    let old = alpha[aidx];
+                    if old <= 1e-6 {
+                        continue;
+                    }
+                    let old_bits = read_clip_old_bits(old, sub_bits, aidx);
+                    let next_bits = old_bits & run_bits;
+                    if next_bits != old_bits {
+                        if let Some(rgb) = pending {
+                            let lost = (old_bits & !next_bits).count_ones() as f32 * INV64;
+                            acc_ring(ring_acc, ring_bbox, total_px, x, y, p_row + x, rgb, lost);
+                        }
+                        alpha[aidx] = next_bits.count_ones() as f32 * INV64;
+                        sub_bits[aidx] = if next_bits == u64::MAX { 0 } else { next_bits };
+                    }
+                }
+            }
+        };
+
+        let mut ci = 0usize;
+        while ci < cells.len() {
+            let col = cells[ci].col as usize;
+            if col > cur_x {
+                let mut run_bits = 0u64;
+                for sy in 0..8 {
+                    let inside = match rule {
+                        FillRule::NonZero => w_sub[sy] != 0,
+                        FillRule::EvenOdd => (w_sub[sy] & 1) != 0,
+                    };
+                    if inside {
+                        run_bits |= 0xFFu64 << (sy * 8);
+                    }
+                }
+                apply_run_bits(
+                    cur_x,
+                    col.min(rx1),
+                    run_bits,
+                    &mut clip.alpha,
+                    &mut clip.sub_bits,
+                    &mut deferred.ring_acc,
+                    &mut deferred.ring_bbox,
+                );
+            }
+
+            let mut sub_w = [[0i16; 8]; 8];
+            for sy in 0..8 {
+                sub_w[sy] = [w_sub[sy]; 8];
+            }
+            while ci < cells.len() && cells[ci].col as usize == col {
+                let c = cells[ci];
+                let sy = c.sy as usize;
+                let d = c.dir as i16;
+                for sx in (c.sx_cut as usize)..8 {
+                    sub_w[sy][sx] += d;
+                }
+                w_sub[sy] += d;
+                ci += 1;
+            }
+
+            if col < rx1 {
+                let aidx = m_row + (col - ox);
+                let old = clip.alpha[aidx];
+                if old > 1e-6 {
+                    let mut px_bits = 0u64;
+                    for sy in 0..8 {
+                        let mut rb = 0u64;
+                        for sx in 0..8 {
+                            let inside = match rule {
+                                FillRule::NonZero => sub_w[sy][sx] != 0,
+                                FillRule::EvenOdd => (sub_w[sy][sx] & 1) != 0,
+                            };
+                            if inside {
+                                rb |= 1u64 << sx;
+                            }
+                        }
+                        px_bits |= rb << (sy * 8);
+                    }
+                    let old_bits = read_clip_old_bits(old, &clip.sub_bits, aidx);
+                    let next_bits = old_bits & px_bits;
+                    if next_bits != old_bits {
+                        if let Some(rgb) = pending {
+                            let lost = (old_bits & !next_bits).count_ones() as f32 * INV64;
+                            acc_ring(
+                                &mut deferred.ring_acc,
+                                &mut deferred.ring_bbox,
+                                total_px,
+                                col,
+                                y,
+                                p_row + col,
+                                rgb,
+                                lost,
+                            );
+                        }
+                        clip.alpha[aidx] = next_bits.count_ones() as f32 * INV64;
+                        clip.sub_bits[aidx] = if next_bits == u64::MAX { 0 } else { next_bits };
+                    } else if old >= 0.99999 {
+                        clip.sub_bits[aidx] = 0;
+                    }
+                }
+                cur_x = col + 1;
+            }
+        }
+
+        if cur_x < rx1 {
+            let mut run_bits = 0u64;
+            for sy in 0..8 {
+                let inside = match rule {
+                    FillRule::NonZero => w_sub[sy] != 0,
+                    FillRule::EvenOdd => (w_sub[sy] & 1) != 0,
+                };
+                if inside {
+                    run_bits |= 0xFFu64 << (sy * 8);
+                }
+            }
+            apply_run_bits(
+                cur_x,
+                rx1,
+                run_bits,
+                &mut clip.alpha,
+                &mut clip.sub_bits,
+                &mut deferred.ring_acc,
+                &mut deferred.ring_bbox,
+            );
+        }
+
+        let mut new_lo = rx0;
+        while new_lo < rx1 && clip.alpha[m_row + (new_lo - ox)] <= 1e-6 {
+            new_lo += 1;
+        }
+        let mut new_hi = rx1;
+        while new_hi > new_lo && clip.alpha[m_row + (new_hi - 1 - ox)] <= 1e-6 {
+            new_hi -= 1;
+        }
+        if new_lo < new_hi {
+            clip.row_x0[ly] = new_lo;
+            clip.row_x1[ly] = new_hi;
+            nx0 = nx0.min(new_lo);
+            nx1 = nx1.max(new_hi);
+            ny0 = ny0.min(y);
+            ny1 = ny1.max(y + 1);
+        } else {
+            clip.row_x0[ly] = w;
+            clip.row_x1[ly] = 0;
+        }
+    }
+
+    if nx0 >= nx1 || ny0 >= ny1 {
+        if let Some(s) = surface {
+            flush_clip_pending_fill(deferred, Some(clip), s);
+        }
+        clip.bbox = [0, 0, 0, 0];
+        deferred.pending_fill = None;
+    } else {
+        clip.bbox = [nx0, ny0, nx1, ny1];
+    }
 }
 
 /// Build one coverage-1 span per mask row from the clip path, without scanning the mask area.

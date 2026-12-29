@@ -338,7 +338,7 @@ fn paint_type1(
             && xmax <= fn_domain[0].1 + 1e-12
             && ymin >= fn_domain[1].0 - 1e-12
             && ymax <= fn_domain[1].1 + 1e-12;
-        if ops.len() >= 128 && bw * bh >= 64 && sh_in_fn {
+        if (ops.len() >= 128 || bw * bh > 450_000) && bw * bh >= 64 && sh_in_fn {
             let sh_domain = [(xmin, xmax), (ymin, ymax)];
             if let Some(compiled) =
                 crate::function::ps4_compiler::compile_ps4(ops, &sh_domain, range)

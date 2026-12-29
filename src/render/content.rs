@@ -1213,6 +1213,9 @@ impl<'a> Interpreter<'a> {
         } else {
             self.execute_stream_serial(data, resources)
         };
+        if self.spec.is_none() {
+            self.flush_pending_clip_fill();
+        }
         self.active_font = None;
         res
     }
@@ -1746,12 +1749,8 @@ impl<'a> Interpreter<'a> {
                 break;
             }
         }
-        // When running inside a speculative parallel worker (`self.spec.is_some()`), preserve an active
-        // pure 8×8 subpixel disk-union `dash_layer` so `execute_wave_chunks` can merge it losslessly
-        // via bitwise-OR across chunks and waves (eliminating cross-chunk `SrcOver` seams!).
-        if self.spec.is_none() || !self.dash_layer.active || !self.dash_layer.is_disk_mask {
-            self.flush_pending_clip_fill();
-        }
+        // Sub-slice serial execution MUST NOT flush `deferred_clip`, `dash_layer`, or `fill_batch`
+        // across chunk/wave boundaries (callers flush at stream/scope end or before parallel batches).
         Ok(())
     }
 
@@ -7611,7 +7610,7 @@ impl<'a> Interpreter<'a> {
                             alpha,
                         });
                         if let Some(k) = cache_key {
-                            if self.cache.soft_masks.len() < 64 && (gx1 - gx0) * (gy1 - gy0) <= 4_000_000 {
+                            if self.cache.soft_masks.len() < 64 && (gx1 - gx0) * (gy1 - gy0) <= 17_000_000 {
                                 self.cache.charge_bytes((gx1 - gx0) * (gy1 - gy0) * 4 + 64);
                                 self.cache.soft_masks.insert(k, Arc::clone(&sm));
                             }
@@ -7773,7 +7772,7 @@ impl<'a> Interpreter<'a> {
             alpha,
         });
         if let Some(k) = cache_key {
-            if self.cache.soft_masks.len() < 64 && cw * ch <= 4_000_000 {
+            if self.cache.soft_masks.len() < 64 && cw * ch <= 17_000_000 {
                 self.cache.charge_bytes(cw * ch * 4 + 64);
                 self.cache.soft_masks.insert(k, Arc::clone(&sm));
             }
@@ -8326,40 +8325,365 @@ impl<'a> Interpreter<'a> {
                         750.0
                     };
                     if screen_w <= max_screen && screen_h <= max_screen {
-                        // Smallest power of two holding 4 x 4 samples per screen pixel, never below 64.
-                        const BUCKETS: [usize; 7] = [64, 128, 256, 512, 1024, 2048, 4096];
-                        let min_b = 64usize;
-                        let cap_b = if has_nested_xobjects && self.form_depth == 0 {
-                            4096
-                        } else {
-                            2048
-                        };
+                        // Unaveraged 24x24 point-sampling across recursive Form DAGs
+                        // (ISO 32000-1 §11.3: blend at unaveraged sample points, average only at final pixels).
+                        const DAG_SS: usize = 24;
+                        const BUCKETS: [usize; 6] = [2048, 3072, 4096, 6144, 8192, 12288];
+                        let min_b = 2048usize;
+                        let cap_b = 12288usize;
                         let pick_bucket = |screen: f64| -> usize {
-                            let target = (screen * 4.0 - 1e-6).ceil().max(min_b as f64) as usize;
+                            let target = (screen * DAG_SS as f64 - 1e-6).ceil().max(min_b as f64) as usize;
                             BUCKETS.iter().copied().find(|&b| b >= target && b <= cap_b).unwrap_or(cap_b)
                         };
-                        let mut rw = pick_bucket(screen_w);
-                        let mut rh = pick_bucket(screen_h);
-                        // A group drawn straight onto the page, upright and on whole device pixels, is
-                        // rastered at exactly 4 x 4 texels per pixel: every pixel then averages its own
-                        // 16 texels and no resampling filter comes between the group and the page.
-                        if self.screen_scale >= 0.999 {
+                        let bw_pt = (bb[2] - bb[0]).max(1e-6);
+                        let bh_pt = (bb[3] - bb[1]).max(1e-6);
+
+                        // Direct strip-tiled 24x24 float evaluation for an upright, pixel-aligned root Form
+                        // (renders 32 output rows at a time in a single ~297 MB float buffer — zero 2 GB root texture!).
+                        if self.form_depth == 0 && self.screen_scale >= 0.999 {
                             let [ta, tb, tc, td, _, _] = total_ctm.0;
                             let upright = tb.abs() <= 1e-9 * ta.abs() && tc.abs() <= 1e-9 * td.abs();
                             let on_grid = [min_x, max_x, min_y, max_y].iter().all(|v| (v - v.round()).abs() < 1e-6);
-                            let (aw, ah) = (((max_x - min_x) * 4.0).round(), ((max_y - min_y) * 4.0).round());
-                            if upright && on_grid && aw >= 64.0 && ah >= 64.0 && aw <= cap_b as f64 && ah <= cap_b as f64 {
-                                rw = aw as usize;
-                                rh = ah as usize;
+                            let tl = total_ctm.transform(bb[0], bb[3]);
+                            let br = total_ctm.transform(bb[2], bb[1]);
+                            let same_orient = (tl.0 - min_x).abs() < 1e-5
+                                && (tl.1 - min_y).abs() < 1e-5
+                                && (br.0 - max_x).abs() < 1e-5
+                                && (br.1 - max_y).abs() < 1e-5;
+                            let dx0_i = min_x.round() as isize;
+                            let dy0_i = min_y.round() as isize;
+                            let dx1_i = max_x.round() as isize;
+                            let dy1_i = max_y.round() as isize;
+                            if upright
+                                && on_grid
+                                && same_orient
+                                && dx0_i >= 0
+                                && dy0_i >= 0
+                                && dx1_i > dx0_i
+                                && dy1_i > dy0_i
+                                && (dx1_i as usize) <= self.surface.width
+                                && (dy1_i as usize) <= self.surface.height
+                            {
+                                let dx0 = dx0_i as usize;
+                                let dy0 = dy0_i as usize;
+                                let dx1 = dx1_i as usize;
+                                let dy1 = dy1_i as usize;
+                                let out_w = dx1 - dx0;
+                                let out_h = dy1 - dy0;
+                                let rw = out_w * DAG_SS;
+                                let rh = out_h * DAG_SS;
+                                if rw >= min_b && rh >= min_b && rw <= 25_000 && rh <= 25_000 {
+                                    let cb = self.clip_bbox();
+                                    let vis_y0 = dy0.max(cb[1]).min(dy1);
+                                    let vis_y1 = dy1.min(cb[3]).max(vis_y0);
+                                    let vis_x0 = dx0.max(cb[0]).min(dx1);
+                                    let vis_x1 = dx1.min(cb[2]).max(vis_x0);
+                                    if vis_x0 >= vis_x1 || vis_y0 >= vis_y1 {
+                                        return;
+                                    }
+                                    let Ok(body) = self.doc.decode_stream(st, 64 * 1024 * 1024) else {
+                                        return;
+                                    };
+                                    let form_res = match dict_get(&st.dict, b"Resources") {
+                                        Some(r) => self.doc.resolve(r).unwrap_or_else(|_| parent_res.clone()),
+                                        None => parent_res.clone(),
+                                    };
+                                    self.flush_pending_clip_fill();
+                                    let opacity = self.state.fill_alpha;
+                                    let mode = self.state.blend_mode;
+                                    let clip_arc = self.state.clip.clone();
+                                    let smask_arc = self.state.soft_mask.clone();
+                                    self.surface.ensure_bg();
+                                    if mode != BlendMode::Normal
+                                        || !self.surface.isolated
+                                        || self.surface.knockout
+                                        || opacity < 0.04
+                                    {
+                                        self.surface.promote_to_f32();
+                                    }
+
+                                    let local_ctm = Matrix([
+                                        rw as f64 / bw_pt,
+                                        0.0,
+                                        0.0,
+                                        -(rh as f64) / bh_pt,
+                                        -bb[0] * (rw as f64 / bw_pt),
+                                        bb[3] * (rh as f64 / bh_pt),
+                                    ]);
+                                    const BAND_OUT_H: usize = 32;
+                                    let max_strip_h = BAND_OUT_H.min(vis_y1 - vis_y0) * DAG_SS;
+                                    let mut strip_buf = vec![[0.0f32; 4]; rw * max_strip_h];
+                                    let inv_s2 = 1.0f32 / (DAG_SS * DAG_SS) as f32;
+
+                                    let mut py_band = vis_y0;
+                                    while py_band < vis_y1 {
+                                        let cur_out_h = (vis_y1 - py_band).min(BAND_OUT_H);
+                                        let sh_strip = cur_out_h * DAG_SS;
+                                        let ty0 = (py_band - dy0) * DAG_SS;
+                                        let n_strip_px = rw * sh_strip;
+                                        if py_band > vis_y0 {
+                                            let nt = crate::pool::available_threads();
+                                            let ck = ((n_strip_px + nt - 1) / nt).max(16_384);
+                                            crate::pool::parallel_chunks_mut(
+                                                &mut strip_buf[..n_strip_px],
+                                                ck,
+                                                |_, sl| sl.fill([0.0; 4]),
+                                            );
+                                        }
+                                        let mut strip_ctm = local_ctm;
+                                        strip_ctm.0[5] -= ty0 as f64;
+                                        let child_surf = Surface {
+                                            width: rw,
+                                            height: sh_strip,
+                                            pixels: strip_buf,
+                                            rgb8: None,
+                                            initial_backdrop: None,
+                                            group_shape: None,
+                                            group_alpha: None,
+                                            isolated: true,
+                                            knockout: false,
+                                            pending_bg: None,
+                                            premul: false,
+                                            dirty_y0: 0,
+                                            dirty_y1: sh_strip,
+                                        };
+                                        let saved_surf = std::mem::replace(&mut self.surface, child_surf);
+                                        let saved_state = self.state.clone();
+                                        let saved_path = std::mem::take(&mut self.path);
+                                        let saved_clip = self.pending_clip.take();
+                                        let saved_base = self.base_ctm;
+                                        let saved_page_inv = self.page_inv.take();
+                                        let saved_screen_scale = self.screen_scale;
+                                        let saved_hairline = self.hairline_scale;
+
+                                        let mut child_state = saved_state.clone();
+                                        child_state.ctm = strip_ctm;
+                                        child_state.clip = None;
+                                        child_state.fill_alpha = 1.0;
+                                        child_state.stroke_alpha = 1.0;
+                                        child_state.blend_mode = BlendMode::Normal;
+                                        child_state.soft_mask = None;
+                                        self.state = child_state;
+                                        self.base_ctm = strip_ctm;
+                                        self.screen_scale = (screen_w / rw as f64).max(screen_h / rh as f64);
+                                        self.hairline_scale = ((rw as f64 / screen_w.max(1.0))
+                                            .max(rh as f64 / screen_h.max(1.0)))
+                                            .clamp(1.0, 24.0);
+                                        self.form_depth += 1;
+                                        if st.obj_num != 0 {
+                                            self.active_forms.push(st.obj_num);
+                                        }
+                                        let _ = self.execute_stream(&body, &form_res);
+                                        self.flush_pending_clip_fill();
+                                        if st.obj_num != 0 {
+                                            self.active_forms.pop();
+                                        }
+                                        self.form_depth -= 1;
+
+                                        let done = std::mem::replace(&mut self.surface, saved_surf);
+                                        self.state = saved_state;
+                                        self.path = saved_path;
+                                        self.pending_clip = saved_clip;
+                                        self.base_ctm = saved_base;
+                                        self.page_inv = saved_page_inv;
+                                        self.screen_scale = saved_screen_scale;
+                                        self.hairline_scale = saved_hairline;
+                                        strip_buf = done.pixels;
+
+                                        let dw = self.surface.width;
+                                        let clip_ref = clip_arc.as_deref();
+                                        let sm_ref = smask_arc.as_deref();
+                                        let sbuf_ref = &strip_buf[..n_strip_px];
+                                        if let Some(ref mut rgb8) = self.surface.rgb8 {
+                                            if self.surface.isolated && !self.surface.knockout && mode == BlendMode::Normal {
+                                                let dst_ptr = rgb8.as_mut_ptr() as usize;
+                                                crate::pool::parallel_for(cur_out_h, |ry| {
+                                                    let py = py_band + ry;
+                                                    let ty_base = ry * DAG_SS;
+                                                    let srow = py * dw;
+                                                    for px in vis_x0..vis_x1 {
+                                                        let clip_a = clip_ref.map_or(1.0, |c| c.alpha_at(px, py));
+                                                        if clip_a <= 0.0 {
+                                                            continue;
+                                                        }
+                                                        let sm_a = sm_ref.map_or(1.0, |s| s.sample(px, py));
+                                                        if sm_a <= 0.0 {
+                                                            continue;
+                                                        }
+                                                        let tx_base = (px - dx0) * DAG_SS;
+                                                        let (mut sr, mut sg, mut sb, mut sa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                                                        for sy in 0..DAG_SS {
+                                                            let row = &sbuf_ref[(ty_base + sy) * rw + tx_base..(ty_base + sy) * rw + tx_base + DAG_SS];
+                                                            for p in row {
+                                                                let a = p[3];
+                                                                if a > 0.0 {
+                                                                    sr += p[0] * a;
+                                                                    sg += p[1] * a;
+                                                                    sb += p[2] * a;
+                                                                    sa += a;
+                                                                }
+                                                            }
+                                                        }
+                                                        let a_avg = sa * inv_s2;
+                                                        if a_avg <= 1e-6 {
+                                                            continue;
+                                                        }
+                                                        let a_s = (a_avg * clip_a * opacity * sm_a).clamp(0.0, 1.0);
+                                                        if a_s <= 0.0 {
+                                                            continue;
+                                                        }
+                                                        let inv_sa = 1.0 / sa;
+                                                        let sl = unsafe {
+                                                            std::slice::from_raw_parts_mut(
+                                                                (dst_ptr as *mut u8).add((srow + px) * 3),
+                                                                3,
+                                                            )
+                                                        };
+                                                        blend_rgb8_pixel(
+                                                            sl,
+                                                            (sr * inv_sa).clamp(0.0, 1.0),
+                                                            (sg * inv_sa).clamp(0.0, 1.0),
+                                                            (sb * inv_sa).clamp(0.0, 1.0),
+                                                            a_s,
+                                                        );
+                                                    }
+                                                });
+                                                py_band += cur_out_h;
+                                                continue;
+                                            }
+                                        }
+                                        self.surface.promote_to_f32();
+                                        self.surface.mark_dirty_rows(py_band, py_band + cur_out_h);
+                                        let premul = self.surface.premul;
+                                        let can_par_f32 = self.surface.isolated
+                                            && !self.surface.knockout
+                                            && (!premul || mode == BlendMode::Normal);
+                                        if can_par_f32 {
+                                            let dst_ptr = self.surface.pixels.as_mut_ptr() as usize;
+                                            crate::pool::parallel_for(cur_out_h, |ry| {
+                                                let py = py_band + ry;
+                                                let ty_base = ry * DAG_SS;
+                                                let srow = py * dw;
+                                                let base = dst_ptr as *mut [f32; 4];
+                                                for px in vis_x0..vis_x1 {
+                                                    let clip_a = clip_ref.map_or(1.0, |c| c.alpha_at(px, py));
+                                                    if clip_a <= 0.0 {
+                                                        continue;
+                                                    }
+                                                    let sm_a = sm_ref.map_or(1.0, |s| s.sample(px, py));
+                                                    if sm_a <= 0.0 {
+                                                        continue;
+                                                    }
+                                                    let tx_base = (px - dx0) * DAG_SS;
+                                                    let (mut sr, mut sg, mut sb, mut sa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                                                    for sy in 0..DAG_SS {
+                                                        let row = &sbuf_ref[(ty_base + sy) * rw + tx_base..(ty_base + sy) * rw + tx_base + DAG_SS];
+                                                        for p in row {
+                                                            let a = p[3];
+                                                            if a > 0.0 {
+                                                                sr += p[0] * a;
+                                                                sg += p[1] * a;
+                                                                sb += p[2] * a;
+                                                                sa += a;
+                                                            }
+                                                        }
+                                                    }
+                                                    let a_avg = sa * inv_s2;
+                                                    if a_avg <= 1e-6 {
+                                                        continue;
+                                                    }
+                                                    let a_s = (a_avg * clip_a * opacity * sm_a).clamp(0.0, 1.0);
+                                                    if a_s <= 0.0 {
+                                                        continue;
+                                                    }
+                                                    let inv_sa = 1.0 / sa;
+                                                    let rgb = [
+                                                        (sr * inv_sa).clamp(0.0, 1.0),
+                                                        (sg * inv_sa).clamp(0.0, 1.0),
+                                                        (sb * inv_sa).clamp(0.0, 1.0),
+                                                    ];
+                                                    unsafe {
+                                                        let d = &mut *base.add(srow + px);
+                                                        if mode == BlendMode::Normal {
+                                                            blend_f32_pixel(d, rgb, a_s, premul);
+                                                        } else {
+                                                            let a_b = d[3];
+                                                            let a_r = a_b + a_s - a_b * a_s;
+                                                            if a_r > 1e-7 {
+                                                                let blended = crate::render::blend::blend_rgb(mode, [d[0], d[1], d[2]], rgb);
+                                                                let inv_ar = 1.0 / a_r;
+                                                                let k_b = (1.0 - a_s) * a_b;
+                                                                let k_s = (1.0 - a_b) * a_s;
+                                                                let k_both = a_b * a_s;
+                                                                d[0] = (k_b * d[0] + k_s * rgb[0] + k_both * blended[0]) * inv_ar;
+                                                                d[1] = (k_b * d[1] + k_s * rgb[1] + k_both * blended[1]) * inv_ar;
+                                                                d[2] = (k_b * d[2] + k_s * rgb[2] + k_both * blended[2]) * inv_ar;
+                                                                d[3] = a_r;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        } else {
+                                            for ry in 0..cur_out_h {
+                                                let py = py_band + ry;
+                                                let ty_base = ry * DAG_SS;
+                                                let srow = py * dw;
+                                                for px in vis_x0..vis_x1 {
+                                                    let clip_a = clip_ref.map_or(1.0, |c| c.alpha_at(px, py));
+                                                    if clip_a <= 0.0 {
+                                                        continue;
+                                                    }
+                                                    let tx_base = (px - dx0) * DAG_SS;
+                                                    let (mut sr, mut sg, mut sb, mut sa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                                                    for sy in 0..DAG_SS {
+                                                        let row = &sbuf_ref[(ty_base + sy) * rw + tx_base..(ty_base + sy) * rw + tx_base + DAG_SS];
+                                                        for p in row {
+                                                            let a = p[3];
+                                                            if a > 0.0 {
+                                                                sr += p[0] * a;
+                                                                sg += p[1] * a;
+                                                                sb += p[2] * a;
+                                                                sa += a;
+                                                            }
+                                                        }
+                                                    }
+                                                    let a_avg = sa * inv_s2;
+                                                    if a_avg <= 1e-6 {
+                                                        continue;
+                                                    }
+                                                    let inv_sa = 1.0 / sa;
+                                                    let rgb = [
+                                                        (sr * inv_sa).clamp(0.0, 1.0),
+                                                        (sg * inv_sa).clamp(0.0, 1.0),
+                                                        (sb * inv_sa).clamp(0.0, 1.0),
+                                                    ];
+                                                    self.surface.composite_pixel(
+                                                        srow + px,
+                                                        rgb,
+                                                        a_avg * clip_a,
+                                                        opacity,
+                                                        mode,
+                                                        sm_ref,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        py_band += cur_out_h;
+                                    }
+                                    self.cache.release_huge_forms();
+                                    return;
+                                }
                             }
                         }
+
+                        let rw = pick_bucket(screen_w);
+                        let rh = pick_bucket(screen_h);
                         let state_hash = inherited_form_state_hash_with(&self.state, false);
                         let key = (st.obj_num, rw, rh, state_hash);
                         let cached = if let Some(hit) = self.cache.isolated_forms.get(&key) {
                             Arc::clone(hit)
                         } else {
-                            let bw_pt = (bb[2] - bb[0]).max(1e-6);
-                            let bh_pt = (bb[3] - bb[1]).max(1e-6);
                             let local_ctm = Matrix([
                                 rw as f64 / bw_pt,
                                 0.0,
@@ -8368,80 +8692,171 @@ impl<'a> Interpreter<'a> {
                                 -bb[0] * (rw as f64 / bw_pt),
                                 bb[3] * (rh as f64 / bh_pt),
                             ]);
-                            let child_surf = Surface {
-                                width: rw,
-                                height: rh,
-                                pixels: vec![[0.0, 0.0, 0.0, 0.0]; rw * rh],
-                                rgb8: None,
-                                initial_backdrop: None,
-                                group_shape: None,
-                                group_alpha: None,
-                                isolated: true,
-                                knockout: false,
-                                pending_bg: None,
-                                premul: false,
-                                dirty_y0: 0,
-                                dirty_y1: rh,
-                            };
-                            self.flush_pending_clip_fill();
-                            let saved_surf = std::mem::replace(&mut self.surface, child_surf);
-                            let saved_state = self.state.clone();
-                            let saved_path = std::mem::take(&mut self.path);
-                            let saved_clip = self.pending_clip.take();
-                            let saved_base = self.base_ctm;
-                            let saved_screen_scale = self.screen_scale;
-                            let saved_hairline = self.hairline_scale;
-
-                            // ISO 32000 §8.10 & §11.4.2: an isolated transparency group Form XObject
-                            // inherits the caller's color/line/dash/text state, resetting only CTM, clip,
-                            // opacity, blend mode, and soft mask!
-                            let mut child_state = saved_state.clone();
-                            child_state.ctm = local_ctm;
-                            child_state.clip = None;
-                            child_state.fill_alpha = 1.0;
-                            child_state.stroke_alpha = 1.0;
-                            child_state.blend_mode = BlendMode::Normal;
-                            child_state.soft_mask = None;
-                            self.state = child_state;
-                            self.base_ctm = local_ctm;
-                            self.screen_scale = (screen_w / rw as f64).max(screen_h / rh as f64);
-                            // `A3-ALTO-15`: preserve 1-screen-pixel hairline thickness under oversampling!
-                            self.hairline_scale = ((rw as f64 / screen_w.max(1.0))
-                                .max(rh as f64 / screen_h.max(1.0)))
-                                .clamp(1.0, 16.0);
-                            self.form_depth += 1;
-                            if st.obj_num != 0 {
-                                self.active_forms.push(st.obj_num);
-                            }
                             let form_res = match dict_get(&st.dict, b"Resources") {
                                 Some(r) => self.doc.resolve(r).unwrap_or_else(|_| parent_res.clone()),
                                 None => parent_res.clone(),
                             };
-                            if let Ok(body) = self.doc.decode_stream(st, 64 * 1024 * 1024) {
-                                let _ = self.execute_stream(&body, &form_res);
-                            }
+                            let body_opt = self.doc.decode_stream(st, 64 * 1024 * 1024).ok();
                             self.flush_pending_clip_fill();
-                            if st.obj_num != 0 {
-                                self.active_forms.pop();
-                            }
-                            self.form_depth -= 1;
 
-                            let done = std::mem::replace(&mut self.surface, saved_surf);
-                            self.state = saved_state;
-                            self.path = saved_path;
-                            self.pending_clip = saved_clip;
-                            self.base_ctm = saved_base;
-                            self.screen_scale = saved_screen_scale;
-                            self.hairline_scale = saved_hairline;
+                            // Strip-tiled construction for > 4096x4096 point buffers (caps transient float buffer at ~200 MB!)
+                            let built_surf = if rw.saturating_mul(rh) > 4096 * 4096 {
+                                const STRIP_H: usize = 1024;
+                                let mut out_u16: Vec<[u16; 4]> = Vec::with_capacity(rw * rh);
+                                unsafe {
+                                    out_u16.set_len(rw * rh);
+                                }
+                                let mut strip_buf = vec![[0.0f32; 4]; rw * STRIP_H.min(rh)];
+                                let mut ty0 = 0usize;
+                                while ty0 < rh {
+                                    let sh_s = (rh - ty0).min(STRIP_H);
+                                    let n_s = rw * sh_s;
+                                    if ty0 > 0 {
+                                        let nt = crate::pool::available_threads();
+                                        let ck = ((n_s + nt - 1) / nt).max(16_384);
+                                        crate::pool::parallel_chunks_mut(&mut strip_buf[..n_s], ck, |_, sl| {
+                                            sl.fill([0.0; 4]);
+                                        });
+                                    }
+                                    let mut strip_ctm = local_ctm;
+                                    strip_ctm.0[5] -= ty0 as f64;
+                                    let child_surf = Surface {
+                                        width: rw,
+                                        height: sh_s,
+                                        pixels: strip_buf,
+                                        rgb8: None,
+                                        initial_backdrop: None,
+                                        group_shape: None,
+                                        group_alpha: None,
+                                        isolated: true,
+                                        knockout: false,
+                                        pending_bg: None,
+                                        premul: false,
+                                        dirty_y0: 0,
+                                        dirty_y1: sh_s,
+                                    };
+                                    let saved_surf = std::mem::replace(&mut self.surface, child_surf);
+                                    let saved_state = self.state.clone();
+                                    let saved_path = std::mem::take(&mut self.path);
+                                    let saved_clip = self.pending_clip.take();
+                                    let saved_base = self.base_ctm;
+                                    let saved_page_inv = self.page_inv.take();
+                                    let saved_screen_scale = self.screen_scale;
+                                    let saved_hairline = self.hairline_scale;
 
-                            let is_huge_root = rw > 2048 || rh > 2048;
-                            let entry = Arc::new(if is_huge_root {
-                                CachedFormSurface::from_straight_nomips(rw, rh, bb, done.pixels)
+                                    let mut child_state = saved_state.clone();
+                                    child_state.ctm = strip_ctm;
+                                    child_state.clip = None;
+                                    child_state.fill_alpha = 1.0;
+                                    child_state.stroke_alpha = 1.0;
+                                    child_state.blend_mode = BlendMode::Normal;
+                                    child_state.soft_mask = None;
+                                    self.state = child_state;
+                                    self.base_ctm = strip_ctm;
+                                    self.screen_scale = (screen_w / rw as f64).max(screen_h / rh as f64);
+                                    self.hairline_scale = ((rw as f64 / screen_w.max(1.0))
+                                        .max(rh as f64 / screen_h.max(1.0)))
+                                        .clamp(1.0, 24.0);
+                                    self.form_depth += 1;
+                                    if st.obj_num != 0 {
+                                        self.active_forms.push(st.obj_num);
+                                    }
+                                    if let Some(ref body) = body_opt {
+                                        let _ = self.execute_stream(body, &form_res);
+                                    }
+                                    self.flush_pending_clip_fill();
+                                    if st.obj_num != 0 {
+                                        self.active_forms.pop();
+                                    }
+                                    self.form_depth -= 1;
+
+                                    let done = std::mem::replace(&mut self.surface, saved_surf);
+                                    self.state = saved_state;
+                                    self.path = saved_path;
+                                    self.pending_clip = saved_clip;
+                                    self.base_ctm = saved_base;
+                                    self.page_inv = saved_page_inv;
+                                    self.screen_scale = saved_screen_scale;
+                                    self.hairline_scale = saved_hairline;
+                                    strip_buf = done.pixels;
+                                    CachedFormSurface::quantize_strip_into(
+                                        &strip_buf[..n_s],
+                                        &mut out_u16[ty0 * rw..(ty0 + sh_s) * rw],
+                                    );
+                                    ty0 += sh_s;
+                                }
+                                CachedFormSurface {
+                                    width: rw,
+                                    height: rh,
+                                    bbox: bb,
+                                    pixels: out_u16,
+                                }
                             } else {
+                                let child_surf = Surface {
+                                    width: rw,
+                                    height: rh,
+                                    pixels: vec![[0.0, 0.0, 0.0, 0.0]; rw * rh],
+                                    rgb8: None,
+                                    initial_backdrop: None,
+                                    group_shape: None,
+                                    group_alpha: None,
+                                    isolated: true,
+                                    knockout: false,
+                                    pending_bg: None,
+                                    premul: false,
+                                    dirty_y0: 0,
+                                    dirty_y1: rh,
+                                };
+                                let saved_surf = std::mem::replace(&mut self.surface, child_surf);
+                                let saved_state = self.state.clone();
+                                let saved_path = std::mem::take(&mut self.path);
+                                let saved_clip = self.pending_clip.take();
+                                let saved_base = self.base_ctm;
+                                let saved_page_inv = self.page_inv.take();
+                                let saved_screen_scale = self.screen_scale;
+                                let saved_hairline = self.hairline_scale;
+
+                                let mut child_state = saved_state.clone();
+                                child_state.ctm = local_ctm;
+                                child_state.clip = None;
+                                child_state.fill_alpha = 1.0;
+                                child_state.stroke_alpha = 1.0;
+                                child_state.blend_mode = BlendMode::Normal;
+                                child_state.soft_mask = None;
+                                self.state = child_state;
+                                self.base_ctm = local_ctm;
+                                self.screen_scale = (screen_w / rw as f64).max(screen_h / rh as f64);
+                                self.hairline_scale = ((rw as f64 / screen_w.max(1.0))
+                                    .max(rh as f64 / screen_h.max(1.0)))
+                                    .clamp(1.0, 24.0);
+                                self.form_depth += 1;
+                                if st.obj_num != 0 {
+                                    self.active_forms.push(st.obj_num);
+                                }
+                                if let Some(ref body) = body_opt {
+                                    let _ = self.execute_stream(body, &form_res);
+                                }
+                                self.flush_pending_clip_fill();
+                                if st.obj_num != 0 {
+                                    self.active_forms.pop();
+                                }
+                                self.form_depth -= 1;
+
+                                let done = std::mem::replace(&mut self.surface, saved_surf);
+                                self.state = saved_state;
+                                self.path = saved_path;
+                                self.pending_clip = saved_clip;
+                                self.base_ctm = saved_base;
+                                self.page_inv = saved_page_inv;
+                                self.screen_scale = saved_screen_scale;
+                                self.hairline_scale = saved_hairline;
                                 CachedFormSurface::from_straight(rw, rh, bb, done.pixels)
-                            });
+                            };
+
+                            let is_huge_root = self.form_depth == 0 && (rw > 4096 || rh > 4096);
+                            let entry = Arc::new(built_surf);
                             if !is_huge_root && self.cache.isolated_forms.len() < 256 {
-                                let est = rw.saturating_mul(rh).saturating_mul(22);
+                                let est = rw.saturating_mul(rh).saturating_mul(8);
                                 self.cache.charge_bytes(est);
                                 self.cache.isolated_forms.insert(key, Arc::clone(&entry));
                             }
@@ -8458,6 +8873,9 @@ impl<'a> Interpreter<'a> {
                             self.state.soft_mask.as_deref(),
                             self.screen_scale >= 0.999,
                         );
+                        if self.form_depth == 0 {
+                            self.cache.release_huge_forms();
+                        }
                         return;
                     }
                 }
@@ -8778,13 +9196,13 @@ impl<'a> Interpreter<'a> {
         if corners.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
             return false;
         }
-        // Footprint in texels of the raster being drawn (already supersampled): 1 texel per texel.
+        // Footprint in texels of the raster being drawn (already supersampled): point-sampled at 2048.
         let edge_w = (corners[1].0 - corners[0].0).hypot(corners[1].1 - corners[0].1);
         let edge_h = (corners[3].0 - corners[0].0).hypot(corners[3].1 - corners[0].1);
-        if !(edge_w <= 2048.0 && edge_h <= 2048.0) {
+        if !(edge_w <= 25_000.0 && edge_h <= 25_000.0) {
             return false;
         }
-        let pick = |texels: f64| -> usize { ((texels - 1e-6).ceil().max(64.0) as usize).next_power_of_two().min(2048) };
+        let pick = |texels: f64| -> usize { ((texels - 1e-6).ceil().max(2048.0) as usize).next_power_of_two().min(2048) };
         let (rw, rh) = (pick(edge_w), pick(edge_h));
 
         let Some(plan) = self.form_layer_plan(st, parent_res) else {
@@ -8855,7 +9273,7 @@ impl<'a> Interpreter<'a> {
                 let _ = self.execute_stream_serial(&body[start..end], &form_res);
                 self.flush_pending_clip_fill();
                 let done = std::mem::replace(&mut self.surface, blank(rw, rh));
-                built.push((CachedFormSurface::from_straight(rw, rh, bb, done.pixels), is_stroke));
+                built.push((CachedFormSurface::from_straight_binary_shape(rw, rh, bb, done.pixels), is_stroke));
                 start = end;
             }
             self.active_font = None;
@@ -8873,7 +9291,7 @@ impl<'a> Interpreter<'a> {
             let entry = Arc::new(built);
             if self.cache.layered_forms.len() < 256 {
                 self.cache
-                    .charge_bytes(rw.saturating_mul(rh).saturating_mul(22).saturating_mul(entry.len()));
+                    .charge_bytes(rw.saturating_mul(rh).saturating_mul(8).saturating_mul(entry.len()));
                 self.cache.layered_forms.insert(key, Arc::clone(&entry));
             }
             entry
@@ -15780,44 +16198,65 @@ fn blit_cached_form(
         return;
     };
     let dw = dst.width;
-    // Pick optimal premultiplied mip level whose resolution sits closest above the subpixel footprint!
-    let base_du_dx = inv.0[0] * (src.width as f64 / bw_pt);
-    let base_dv_dx = -inv.0[1] * (src.height as f64 / bh_pt);
-    let base_du_dy = inv.0[2] * (src.width as f64 / bw_pt);
-    let base_dv_dy = -inv.0[3] * (src.height as f64 / bh_pt);
+    let sw = src.width;
+    let sh = src.height;
+    let base_du_dx = inv.0[0] * (sw as f64 / bw_pt);
+    let base_dv_dx = -inv.0[1] * (sh as f64 / bh_pt);
+    let base_du_dy = inv.0[2] * (sw as f64 / bw_pt);
+    let base_dv_dy = -inv.0[3] * (sh as f64 / bh_pt);
     let base_tpp = base_du_dx.hypot(base_dv_dx).max(base_du_dy.hypot(base_dv_dy));
-    // Top-level blits onto the 1× screen surface use 4×4 subpixel supersampling when oversampled;
-    // nested Form-to-Form blits already live on a supersampled surface so 1× exact mip bilinear suffices!
+    // Nested Form-to-Form blits sample unaveraged point texels (`ns == 1`);
+    // top-level blits onto the 1x output page average `ns x ns` point samples only at the end!
     let ns: usize = if is_top_level {
-        if base_tpp <= 1.15 {
-            1
-        } else {
+        if base_tpp >= 14.0 {
+            24
+        } else if base_tpp >= 6.0 {
+            8
+        } else if base_tpp > 1.15 {
             4
+        } else {
+            1
         }
     } else {
         1
     };
-    let mut mip_idx = 0usize;
-    let mut cur_tpp = base_tpp;
-    let sub_thresh = ns as f64;
-    while mip_idx + 1 < src.mips.len() && cur_tpp * 0.5 >= sub_thresh {
-        mip_idx += 1;
-        cur_tpp *= 0.5;
-    }
-    let (sw, sh, ref mip_px) = src.mips[mip_idx];
     let inv_bw = sw as f64 / bw_pt;
     let inv_bh = sh as f64 / bh_pt;
     let inv_ns = 1.0 / ns as f64;
     let inv_n2 = 1.0f32 / (ns * ns) as f32;
-    let sw_i = sw as isize;
-    let sh_i = sh as isize;
+    let src_px = &src.pixels;
+    const INV65535: f32 = 1.0 / 65535.0;
 
     dst.ensure_bg();
     if mode != BlendMode::Normal || !dst.isolated || dst.knockout || opacity < 0.04 {
         dst.promote_to_f32();
     }
 
+    let sample_point = |fx_px: f64, fy_px: f64| -> Option<([f32; 3], f32)> {
+        let (fx, fy) = inv.transform(fx_px, fy_px);
+        if fx < bb[0] || fx >= bb[2] || fy < bb[1] || fy >= bb[3] {
+            return None;
+        }
+        let ix = (((fx - bb[0]) * inv_bw) as usize).min(sw - 1);
+        let iy = (((bb[3] - fy) * inv_bh) as usize).min(sh - 1);
+        let p = src_px[iy * sw + ix];
+        if p[3] == 0 {
+            return None;
+        }
+        Some((
+            [
+                p[0] as f32 * INV65535,
+                p[1] as f32 * INV65535,
+                p[2] as f32 * INV65535,
+            ],
+            p[3] as f32 * INV65535,
+        ))
+    };
+
     let sample_pixel = |px: usize, py: usize| -> Option<([f32; 3], f32)> {
+        if ns == 1 {
+            return sample_point(px as f64 + 0.5, py as f64 + 0.5);
+        }
         let mut sum_a = 0.0f32;
         let mut sum_r = 0.0f32;
         let mut sum_g = 0.0f32;
@@ -15826,57 +16265,11 @@ fn blit_cached_form(
             let fy_px = py as f64 + (sy as f64 + 0.5) * inv_ns;
             for sx in 0..ns {
                 let fx_px = px as f64 + (sx as f64 + 0.5) * inv_ns;
-                let (fx, fy) = inv.transform(fx_px, fy_px);
-                let su = (fx - bb[0]) * inv_bw - 0.5;
-                let sv = (bb[3] - fy) * inv_bh - 0.5;
-                let ix0 = su.floor() as isize;
-                let iy0 = sv.floor() as isize;
-                if ix0 < -1 || ix0 >= sw_i || iy0 < -1 || iy0 >= sh_i {
-                    continue;
-                }
-                let tx = (su - ix0 as f64) as f32;
-                let ty = (sv - iy0 as f64) as f32;
-                let w00 = (1.0 - tx) * (1.0 - ty);
-                let w10 = tx * (1.0 - ty);
-                let w01 = (1.0 - tx) * ty;
-                let w11 = tx * ty;
-                // Outside-of-bbox texels are strictly transparent `[0, 0, 0, 0]` (zero border smear!)
-                if iy0 >= 0 && iy0 < sh_i {
-                    let r0 = (iy0 as usize) * sw;
-                    if ix0 >= 0 && ix0 < sw_i {
-                        let p = mip_px[r0 + ix0 as usize];
-                        sum_r += w00 * p[0];
-                        sum_g += w00 * p[1];
-                        sum_b += w00 * p[2];
-                        sum_a += w00 * p[3];
-                    }
-                    let ix1 = ix0 + 1;
-                    if ix1 >= 0 && ix1 < sw_i {
-                        let p = mip_px[r0 + ix1 as usize];
-                        sum_r += w10 * p[0];
-                        sum_g += w10 * p[1];
-                        sum_b += w10 * p[2];
-                        sum_a += w10 * p[3];
-                    }
-                }
-                let iy1 = iy0 + 1;
-                if iy1 >= 0 && iy1 < sh_i {
-                    let r1 = (iy1 as usize) * sw;
-                    if ix0 >= 0 && ix0 < sw_i {
-                        let p = mip_px[r1 + ix0 as usize];
-                        sum_r += w01 * p[0];
-                        sum_g += w01 * p[1];
-                        sum_b += w01 * p[2];
-                        sum_a += w01 * p[3];
-                    }
-                    let ix1 = ix0 + 1;
-                    if ix1 >= 0 && ix1 < sw_i {
-                        let p = mip_px[r1 + ix1 as usize];
-                        sum_r += w11 * p[0];
-                        sum_g += w11 * p[1];
-                        sum_b += w11 * p[2];
-                        sum_a += w11 * p[3];
-                    }
+                if let Some((rgb, a)) = sample_point(fx_px, fy_px) {
+                    sum_r += rgb[0] * a;
+                    sum_g += rgb[1] * a;
+                    sum_b += rgb[2] * a;
+                    sum_a += a;
                 }
             }
         }

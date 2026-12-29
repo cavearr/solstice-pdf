@@ -379,6 +379,12 @@ pub struct ClipMask {
     /// A row with no solid interior stores `(0, 0)`. Used for rectilinear clips such as an L,
     /// where a single rectangle cannot cover the interior.
     pub solid_rows: Vec<(u32, u32)>,
+    /// Lazy 8x8 (`u64`) subpixel border bitmasks indexed by `(y - origin_y) * mask_w + (x - origin_x)`
+    /// for multi-clip chains (`cebolla` & crossing `W n ... W n`), eliminating `min(old, new)` border error.
+    pub sub_bits: Vec<u64>,
+    /// Geometry of the first non-rectangular clip (`<= 2048` edges) while `sub_bits` is unallocated,
+    /// allowing zero-overhead analytical coverage for single clips and exact 8x8 upgrade on a 2nd clip.
+    pub first_clip_geom: Option<(Vec<crate::render::path::Subpath>, crate::render::raster::FillRule)>,
 }
 
 impl Drop for ClipMask {
@@ -406,6 +412,8 @@ impl ClipMask {
             alpha: Vec::new(),
             solid: None,
             solid_rows: Vec::new(),
+            sub_bits: Vec::new(),
+            first_clip_geom: None,
         }
     }
 
@@ -429,6 +437,8 @@ impl ClipMask {
                 alpha: Vec::new(),
                 solid: None,
                 solid_rows: Vec::new(),
+                sub_bits: Vec::new(),
+                first_clip_geom: None,
             };
         }
         let bx0 = (rx0.floor() as usize).min(width);
@@ -449,6 +459,8 @@ impl ClipMask {
             alpha: Vec::new(),
             solid: None,
             solid_rows: Vec::new(),
+            sub_bits: Vec::new(),
+            first_clip_geom: None,
         }
     }
 
@@ -502,6 +514,8 @@ impl ClipMask {
         }
         self.solid = None;
         self.solid_rows.clear();
+        self.sub_bits.clear();
+        self.first_clip_geom = None;
         let w = self.width;
         let h = self.height;
         let bx0 = self.bbox[0].max(window[0]).min(w);
@@ -747,6 +761,8 @@ impl ClipMask {
                 row_x1: Vec::new(),
                 solid: None,
                 solid_rows: Vec::new(),
+                sub_bits: Vec::new(),
+                first_clip_geom: None,
             });
         }
         if self.alpha.is_empty() {
@@ -899,6 +915,8 @@ impl ClipMask {
             row_x1,
             solid,
             solid_rows,
+            sub_bits: Vec::new(),
+            first_clip_geom: None,
         })
     }
 }
