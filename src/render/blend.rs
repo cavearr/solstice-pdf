@@ -439,6 +439,8 @@ impl Surface {
         let Some(bg) = self.pending_bg.take() else {
             return;
         };
+        #[cfg(feature = "trace")]
+        let _trace_bg = crate::trace::Phase::new("canvas: background fill");
         if let Some(ref mut rgb) = self.rgb8 {
             let r = (bg[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             let g = (bg[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
