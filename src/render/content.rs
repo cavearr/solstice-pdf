@@ -196,6 +196,14 @@ impl<'a> Interpreter<'a> {
         max_side: usize,
         cache: &'a mut RenderCache,
     ) -> Result<crate::Pixmap> {
+        // The decoded-image cache holds a bounded number of entries and stops taking more (and
+        // images stop being decoded ahead) once it is full. A new page starts with room: when the
+        // pages before have nearly filled it, their images go.
+        if cache.decoded_images.len() > 48 {
+            let freed: usize = cache.decoded_images.values().map(|img| img.data.len() + 64).sum();
+            cache.decoded_images.clear();
+            cache.total_bytes = cache.total_bytes.saturating_sub(freed);
+        }
         let cb = page.crop_box;
         let wpt_raw = (cb[2] - cb[0]).abs().max(1e-3);
         let hpt_raw = (cb[3] - cb[1]).abs().max(1e-3);
