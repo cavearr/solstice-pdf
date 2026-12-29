@@ -2456,3 +2456,197 @@ fn regression_wave_pooled_multi_wave_inflate_exact() {
     assert_eq!(reconstructed.len(), expected.len(), "decoded length mismatch");
     assert_eq!(reconstructed, expected, "multi-wave decoded bytes mismatch");
 }
+
+#[test]
+fn regression_closepath_implicit_continuation_starts_at_closed_origin() {
+    // ISO 32000-1 §8.5.2.1: after `h` closes `(0,0)-(100,0)-(100,100)`, `0 100 l 100 100 l`
+    // implicitly opens a new subpath starting at `(0,0)`, covering the upper-left triangle `(25, 75)`.
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents 4 0 R >>".to_vec(),
+        stream_obj(
+            "",
+            b"1 1 1 rg 0 0 100 100 re f 0 0 1 rg 0 0 m 100 0 l 100 100 l h 0 100 l 100 100 l f",
+        ),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    let upper_left = px_rgb(&pix, 25, 25); // PDF (25, 75)
+    assert!(
+        upper_left[2] > 240 && upper_left[0] < 15 && upper_left[1] < 15,
+        "implicit subpath after `h` failed to start at closed origin: got {upper_left:?}"
+    );
+}
+
+#[test]
+fn regression_knockout_fine_dashed_stroke_separates_shape_and_opacity() {
+    // Inside `B`'s implicit knockout group (`fill_alpha = 1.0`, `stroke_alpha = 0.5`),
+    // a sub-pixel dash `[0.01 0.01]` (`duty = 0.5`) over white backdrop with red fill (200,0,0)
+    // and blue stroke (0,0,200) must leave 50% untouched red fill + 50% knocked-out (50% blue over white)
+    // = `[0.5*200 + 0.5*(0.5*255), 0.5*0 + 0.5*(0.5*255), 0.5*0 + 0.5*(0.5*200 + 0.5*255)] = [164, 64, 114]`,
+    // NOT 100% knocked-out fill `[191, 191, 241]`!
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /ExtGState << /G1 << /CA 0.5 /ca 1.0 >> >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj(
+            "",
+            b"1 1 1 rg 0 0 100 100 re f /G1 gs 0.7843 0 0 rg 0 0 0.7843 RG 200 w [0.01 0.01] 0 d 0 0 100 100 re B",
+        ),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    let c = px_rgb(&pix, 50, 50);
+    assert!(
+        (c[0] as i32 - 164).abs() <= 6 && (c[1] as i32 - 64).abs() <= 6 && (c[2] as i32 - 114).abs() <= 6,
+        "fine dash inside knockout `B` knocked out 100% of fill instead of 50% shape: got {c:?}"
+    );
+}
+
+#[test]
+fn regression_default_colorspaces_override_device_operators() {
+    // ISO 32000-1 §8.6.5.6: `/DefaultGray`, `/DefaultRGB`, `/DefaultCMYK` in `/Resources /ColorSpace`
+    // remap `g`, `rg`, `k` to the configured device-independent spaces.
+    let fn1 = stream_obj("/FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1]", b"{ pop 0.2 0.6 0.8 }");
+    let fn3 = stream_obj("/FunctionType 4 /Domain [0 1 0 1 0 1] /Range [0 1 0 1 0 1]", b"{ pop pop pop 0.2 0.6 0.8 }");
+    let fn4 = stream_obj("/FunctionType 4 /Domain [0 1 0 1 0 1 0 1] /Range [0 1 0 1 0 1]", b"{ pop pop pop pop 0.2 0.6 0.8 }");
+    let res = b"<< /ColorSpace << \
+        /DefaultGray [/Separation /A /DeviceRGB 5 0 R] \
+        /DefaultRGB [/DeviceN [/A /B /C] /DeviceRGB 6 0 R] \
+        /DefaultCMYK [/DeviceN [/A /B /C /D] /DeviceRGB 7 0 R] \
+    >> >>".to_vec();
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 90 90] /Resources 8 0 R /Contents 4 0 R >>".to_vec(),
+        stream_obj("", b"0 g 0 0 30 90 re f 0 0 0 rg 30 0 30 90 re f 0 0 0 1 k 60 0 30 90 re f"),
+        fn1,
+        fn3,
+        fn4,
+        res,
+    ]);
+    let pix = render_mem_pdf(pdf, 90);
+    for x in [15usize, 45, 75] {
+        let c = px_rgb(&pix, x, 45);
+        assert!(
+            (c[0] as i32 - 51).abs() <= 3 && (c[1] as i32 - 153).abs() <= 3 && (c[2] as i32 - 204).abs() <= 3,
+            "Default* color space failed at x={x}: got {c:?}"
+        );
+    }
+}
+
+#[test]
+fn regression_luminosity_softmask_cmyk_omitted_bc_is_black() {
+    // ISO 32000-1 §11.6.5.2: omitted `/BC` on a `/Luminosity` soft mask whose `/G` uses `/CS /DeviceCMYK`
+    // defaults to black (luminosity 0.0 -> fully transparent outside `/G`), NOT `[0,0,0,0]` CMYK white!
+    let g_form = stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceCMYK >>",
+        b"0 0 0 0 k 0 0 50 100 re f",
+    );
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /ExtGState << /M << /SMask << /S /Luminosity /G 5 0 R >> >> >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", b"1 1 1 rg 0 0 100 100 re f /M gs 1 0 0 rg 0 0 100 100 re f"),
+        g_form,
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    let left = px_rgb(&pix, 25, 50);
+    let right = px_rgb(&pix, 75, 50);
+    assert!(left[0] > 240 && left[1] < 15 && left[2] < 15, "masked left half should be red: {left:?}");
+    assert!(right[0] > 240 && right[1] > 240 && right[2] > 240, "unpainted CMYK mask right half should stay white: {right:?}");
+}
+
+#[test]
+fn regression_inline_flate_embedded_ei_and_subpixel_image_strips() {
+    // 1) Stored zlib block containing literal `" EI "` inside compressed data must not truncate `BI..ID..EI`.
+    let raw_pixels = b" \nEI \n\x00\x00\x00"; // 3x3 gray pixels (9 bytes) containing `" EI "`!
+    let len = raw_pixels.len() as u16;
+    let nlen = !len;
+    let mut z = vec![0x78, 0x01, 0x01]; // zlib header + BFINAL=1, BTYPE=0 (stored)
+    z.extend_from_slice(&len.to_le_bytes());
+    z.extend_from_slice(&nlen.to_le_bytes());
+    z.extend_from_slice(raw_pixels);
+    // Adler-32 of `raw_pixels`
+    let (mut s1, mut s2) = (1u32, 0u32);
+    for &b in raw_pixels {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    z.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+    assert_eq!(
+        solstice_pdf::filter::flate::zlib_compressed_stream_len(&z),
+        Some(z.len()),
+        "zlib_compressed_stream_len must scan past embedded EI bytes"
+    );
+
+    let mut content = b"1 1 1 rg 0 0 100 100 re f q 10 0 0 10 0 0 cm BI /W 3 /H 3 /BPC 8 /CS /G /F /Fl ID ".to_vec();
+    content.extend_from_slice(&z);
+    content.extend_from_slice(b" EI Q ");
+    // 2) After `EI`, stack 80 abutting `0.25 px`-tall blue image strips covering y in `[40..60]`
+    for i in 0..80 {
+        let y = 40.0 + i as f64 * 0.25;
+        content.extend_from_slice(format!("q 100 0 0 0.25 0 {y:.2} cm /Im Do Q ").as_bytes());
+    }
+    let blue_2x2 = [20u8, 80, 220].repeat(4);
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", &content),
+        stream_obj("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8", &blue_2x2),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    let c = px_rgb(&pix, 50, 50);
+    assert!(
+        (c[0] as i32 - 20).abs() <= 2 && (c[1] as i32 - 80).abs() <= 2 && (c[2] as i32 - 220).abs() <= 2,
+        "abutting 0.25px image strips bled background or inline Flate EI broke stream: got {c:?}"
+    );
+}
+
+#[test]
+fn regression_predefined_cjk_cmaps_and_consecutive_moveto_collapse() {
+    // 1) Consecutive `MoveTo` ops collapse in-place (ISO 32000-1 §8.5.2.1; stops 10 GB empty-glyph rmoveto bombs)
+    let mut p = solstice_pdf::render::path::Path::new();
+    for i in 0..10_000 {
+        p.move_to(i as f64, 0.0);
+    }
+    assert_eq!(p.ops.len(), 1, "consecutive MoveTo must overwrite in-place");
+
+    // 2) Predefined Adobe-GB1, CNS1, Korea1, Japan1 CMap tables decode to exact official CIDs
+    let gbk = solstice_pdf::font::cjk_predefined::build_cjk_predefined(
+        false,
+        solstice_pdf::font::cjk_predefined::GBK_EUC_1B,
+        solstice_pdf::font::cjk_predefined::GBK_EUC_2B,
+        &[(0x00, 0x80)],
+        &[(0x8140, 0xFEFE)],
+    );
+    assert_eq!(gbk.decode_cids(&[0xD6, 0xD0]), vec![(0xD6D0, 4559)]);
+    assert_eq!(solstice_pdf::font::cjk_predefined::adobe_gb1_cid_to_gbk(4559), Some(0xD6D0));
+
+    let b5 = solstice_pdf::font::cjk_predefined::build_cjk_predefined(
+        false,
+        solstice_pdf::font::cjk_predefined::ETEN_B5_1B,
+        solstice_pdf::font::cjk_predefined::ETEN_B5_2B,
+        &[(0x00, 0x80)],
+        &[(0xA140, 0xF9FE)],
+    );
+    assert_eq!(b5.decode_cids(&[0xA4, 0xA4]), vec![(0xA4A4, 661)]);
+
+    let ksc = solstice_pdf::font::cjk_predefined::build_cjk_predefined(
+        false,
+        solstice_pdf::font::cjk_predefined::KSC_EUC_1B,
+        solstice_pdf::font::cjk_predefined::KSC_EUC_2B,
+        &[(0x00, 0x80)],
+        &[(0xA1A1, 0xFEFE)],
+    );
+    assert_eq!(ksc.decode_cids(&[0xB0, 0xA1]), vec![(0xB0A1, 1086)]);
+
+    let sjis = solstice_pdf::font::cjk_predefined::build_cjk_predefined(
+        false,
+        solstice_pdf::font::cjk_predefined::RKSJ_90MS_1B,
+        solstice_pdf::font::cjk_predefined::RKSJ_90MS_2B,
+        &[(0x00, 0x80), (0xA0, 0xDF), (0xFD, 0xFF)],
+        &[(0x8140, 0x9FFC), (0xE040, 0xFCFC)],
+    );
+    assert_eq!(sjis.decode_cids(&[0x93, 0xFA]), vec![(0x93FA, 3284)]);
+}

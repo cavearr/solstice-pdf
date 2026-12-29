@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 pub mod cff;
+pub mod cjk_predefined;
 pub mod cmap;
 pub mod gbk;
 pub mod truetype;
@@ -892,8 +893,14 @@ impl PdfFont {
                         if self.is_gbk_cmap {
                             if (1..=95).contains(&cid) {
                                 Some(cid + 0x1F)
+                            } else if cid == 7716 {
+                                Some(0x20)
+                            } else if (814..=907).contains(&cid) {
+                                Some(cid - 814 + 33)
                             } else {
-                                gbk::gbk_to_unicode(cid)
+                                cjk_predefined::adobe_gb1_cid_to_gbk(cid)
+                                    .unwrap_or(cid)
+                                    .pipe_gbk()
                             }
                         } else {
                             None
@@ -1482,6 +1489,16 @@ fn apply_pdf_encoding(
     has_base
 }
 
+trait PipeGbk {
+    fn pipe_gbk(self) -> Option<u32>;
+}
+impl PipeGbk for u32 {
+    #[inline]
+    fn pipe_gbk(self) -> Option<u32> {
+        gbk::gbk_to_unicode(self)
+    }
+}
+
 fn parse_predefined_cmap_name(name: &str, is_unicode_cjk_cmap: &mut bool) -> CMap {
     let vertical = name.ends_with("-V");
     if name.starts_with("UniJIS-")
@@ -1495,15 +1512,73 @@ fn parse_predefined_cmap_name(name: &str, is_unicode_cjk_cmap: &mut bool) -> CMa
         }
     }
     if name.contains("RKSJ") {
-        CMap::rksj(vertical)
+        let mut cm = cjk_predefined::build_cjk_predefined(
+            vertical,
+            cjk_predefined::RKSJ_90MS_1B,
+            cjk_predefined::RKSJ_90MS_2B,
+            &[(0x00, 0x80), (0xA0, 0xDF), (0xFD, 0xFF)],
+            &[(0x8140, 0x9FFC), (0xE040, 0xFCFC)],
+        );
+        if vertical {
+            cm.cid_chars.insert((2, 0x8141), 7887);
+            cm.cid_chars.insert((2, 0x8142), 7888);
+            cm.cid_chars.insert((2, 0x815B), 7895);
+            cm.cid_chars.insert((2, 0x8169), 7901);
+            cm.cid_chars.insert((2, 0x816A), 7902);
+            cm.cid_chars.insert((2, 0x8175), 7911);
+            cm.cid_chars.insert((2, 0x8176), 7912);
+            cm.cid_chars.insert((2, 0x8177), 7913);
+            cm.cid_chars.insert((2, 0x8178), 7914);
+        }
+        cm
     } else if name.starts_with("GBK-") || name.starts_with("GB-") || name.starts_with("GBpc-") {
-        CMap::cjk_multibyte(vertical, 1, 0x8140, 0xFEFE)
-    } else if name.starts_with("ETen") || name.starts_with("B5pc") || name.starts_with("HKscs") {
-        CMap::cjk_multibyte(vertical, 1, 0x8140, 0xFEFE)
+        cjk_predefined::build_cjk_predefined(
+            vertical,
+            cjk_predefined::GBK_EUC_1B,
+            cjk_predefined::GBK_EUC_2B,
+            &[(0x00, 0x80)],
+            &[(0x8140, 0xFEFE)],
+        )
+    } else if name.starts_with("B5pc") {
+        cjk_predefined::build_cjk_predefined(
+            vertical,
+            cjk_predefined::B5PC_1B,
+            cjk_predefined::B5PC_2B,
+            &[(0x00, 0x80)],
+            &[(0xA140, 0xF9FE)],
+        )
+    } else if name.starts_with("ETen") || name.starts_with("HKscs") || name.starts_with("CNS-") {
+        cjk_predefined::build_cjk_predefined(
+            vertical,
+            cjk_predefined::ETEN_B5_1B,
+            cjk_predefined::ETEN_B5_2B,
+            &[(0x00, 0x80)],
+            &[(0xA140, 0xF9FE)],
+        )
+    } else if name.starts_with("KSCms-UHC") {
+        cjk_predefined::build_cjk_predefined(
+            vertical,
+            cjk_predefined::KSCMS_UHC_1B,
+            cjk_predefined::KSCMS_UHC_2B,
+            &[(0x00, 0x80)],
+            &[(0x8141, 0xFEFE)],
+        )
     } else if name.starts_with("KSC") {
-        CMap::cjk_multibyte(vertical, 1, 0x8141, 0xFEFE)
+        cjk_predefined::build_cjk_predefined(
+            vertical,
+            cjk_predefined::KSC_EUC_1B,
+            cjk_predefined::KSC_EUC_2B,
+            &[(0x00, 0x80)],
+            &[(0xA1A1, 0xFEFE)],
+        )
     } else if name.starts_with("EUC-") {
-        CMap::cjk_multibyte(vertical, 1, 0xA1A1, 0xFEFE)
+        cjk_predefined::build_cjk_predefined(
+            vertical,
+            cjk_predefined::EUC_JP_1B,
+            cjk_predefined::EUC_JP_2B,
+            &[(0x00, 0x80)],
+            &[(0x8EA0, 0x8EDF), (0xA1A1, 0xFEFE)],
+        )
     } else if vertical {
         CMap::identity_v()
     } else {

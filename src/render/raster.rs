@@ -169,6 +169,14 @@ fn has_mixed_winding_nonzero(subpaths: &[Subpath], rule: FillRule) -> bool {
     if pos_cnt == 0 || neg_cnt == 0 {
         return false;
     }
+    // Disjoint CW and CCW subpaths (e.g. non-overlapping glyphs) cannot cancel winding inside a pixel.
+    let overlaps = pos_bb[0] < neg_bb[2] - 1e-6
+        && neg_bb[0] < pos_bb[2] - 1e-6
+        && pos_bb[1] < neg_bb[3] - 1e-6
+        && neg_bb[1] < pos_bb[3] - 1e-6;
+    if !overlaps {
+        return false;
+    }
     // Single outer contour enclosing all opposite-sign inner holes (`O`, `B`, `8`, `e`, frames):
     // winding has one sign everywhere -> analytical signed area never cancels!
     if pos_cnt == 1
@@ -253,17 +261,19 @@ fn rasterize_subpaths_mode(
     let bw = bx1 - bx0;
     let bh = by1 - by0;
 
-    // For dense subpixel FILL/STROKE paths, use our parallel exact 1D interval-union rasterizer.
-    if total_edges >= exact_union_min_edges {
+    // For dense subpixel FILL/STROKE paths (below pathological multi-million-edge DoS bombs),
+    // or overlapping opposite-winding NonZero contours (where +0.5 and -0.5 sub-pixel strips can
+    // cancel to 0 inside a single pixel), use our parallel exact 1D interval-union rasterizer!
+    let mixed_winding = total_edges <= 250_000
+        && bw.saturating_mul(bh) <= 2_500_000
+        && has_mixed_winding_nonzero(subpaths, rule);
+    if (total_edges >= exact_union_min_edges && total_edges <= 250_000) || mixed_winding {
         return Some(rasterize_exact_union_parallel(
             subpaths, bx0, by0, bx1, by1, rule,
         ));
     }
 
-    // Exact sign-reversal pre-filter: ONLY multi-subpath NonZero paths that aren't a single outer
-    // contour with inner holes can possibly exhibit both `w > 0` and `w < 0` in the same fill.
-    let check_sign_reversal =
-        bw.saturating_mul(bh) <= 2_500_000 && has_mixed_winding_nonzero(subpaths, rule);
+    let check_sign_reversal = false;
 
     let stride = bw + 1;
     let fx0 = bx0 as f64;
@@ -272,7 +282,11 @@ fn rasterize_subpaths_mode(
     // 10-core L2-cache horizontal band rasterization for large masks (`>= 300k px`, e.g. `@4000`
     // rounded-rect `W* n` clips `7132852`, full-page pattern fills `7384872`, large vector fills):
     // eliminates 84 MB DRAM `area+delta` allocations and runs 8-10x faster with bit-identical output!
-    if bw.saturating_mul(bh) >= 300_000 && bh >= 64 && crate::pool::available_threads() >= 2 {
+    if (bw.saturating_mul(bh) >= 300_000
+        || (total_edges >= 32_768 && bw.saturating_mul(bh) >= 16_384))
+        && bh >= 64
+        && crate::pool::available_threads() >= 2
+    {
         const BAND_H: usize = 64;
         let mut cov = take_coverage_buffer(bw * bh);
         let saw_pos_a = std::sync::atomic::AtomicBool::new(false);
@@ -2122,9 +2136,10 @@ pub fn intersect_clip_mask(
         let by1 = clip.bbox[3].min(py1).min(h);
         if bx0 < bx1
             && by0 < by1
-            && (bx1 - bx0).saturating_mul(by1 - by0) >= 300_000
-            && (by1 - by0) >= 64
-            && crate::pool::available_threads() >= 2
+            && (((bx1 - bx0).saturating_mul(by1 - by0) >= 300_000
+                && (by1 - by0) >= 64
+                && crate::pool::available_threads() >= 2)
+                || total_edges >= 4096)
         {
             let rect_opt = clip.rect;
             if let Some(mut mask) = rasterize_subpaths(subpaths, w, h, [bx0, by0, bx1, by1], rule) {
@@ -2273,6 +2288,94 @@ pub fn intersect_clip_mask(
             deferred.pending_fill = None;
             return;
         }
+    } else if total_edges >= 8192 && deferred.pending_fill.is_none() {
+        // Dense non-rect clip intersection (> 8k edges): rasterize analytically in O(edges + pixels)
+        // instead of pushing/sorting O(rows * edges) sparse `RowCell`s!
+        let bx0 = clip.bbox[0].max(px0).min(w);
+        let by0 = clip.bbox[1].max(py0).min(h);
+        let bx1 = clip.bbox[2].min(px1).min(w);
+        let by1 = clip.bbox[3].min(py1).min(h);
+        if bx0 >= bx1 || by0 >= by1 {
+            clip.bbox = [0, 0, 0, 0];
+            clip.row_x0.fill(w);
+            clip.row_x1.fill(0);
+            clip.solid = None;
+            clip.solid_rows.clear();
+            clip.sub_bits.clear();
+            return;
+        }
+        if let Some(mask) = rasterize_subpaths(subpaths, w, h, [bx0, by0, bx1, by1], rule) {
+            let ox = clip.origin_x;
+            let oy = clip.origin_y;
+            let mw = clip.mask_w;
+            let mh = clip.mask_h;
+            let mbw = mask.x1 - mask.x0;
+            let mut nx0 = w;
+            let mut ny0 = h;
+            let mut nx1 = 0usize;
+            let mut ny1 = 0usize;
+            for ly in 0..mh {
+                let y = oy + ly;
+                if y < mask.y0 || y >= mask.y1 {
+                    let lo = clip.row_x0[ly];
+                    let hi = clip.row_x1[ly];
+                    if lo < hi {
+                        clip.alpha[ly * mw + (lo - ox)..ly * mw + (hi - ox)].fill(0.0);
+                        clip.row_x0[ly] = w;
+                        clip.row_x1[ly] = 0;
+                    }
+                    continue;
+                }
+                let lo = clip.row_x0[ly];
+                let hi = clip.row_x1[ly];
+                if lo >= hi {
+                    continue;
+                }
+                let ix0 = lo.max(mask.x0);
+                let ix1 = hi.min(mask.x1);
+                if lo < ix0 {
+                    clip.alpha[ly * mw + (lo - ox)..ly * mw + (ix0.min(hi) - ox)].fill(0.0);
+                }
+                if ix1 < hi {
+                    clip.alpha[ly * mw + (ix1.max(lo) - ox)..ly * mw + (hi - ox)].fill(0.0);
+                }
+                let mut r0 = w;
+                let mut r1 = 0usize;
+                if ix0 < ix1 {
+                    let mrow = (y - mask.y0) * mbw;
+                    let crow = ly * mw;
+                    for x in ix0..ix1 {
+                        let v = clip.alpha[crow + (x - ox)].min(mask.cov[mrow + (x - mask.x0)]);
+                        clip.alpha[crow + (x - ox)] = v;
+                        if v > 1e-6 {
+                            if x < r0 { r0 = x; }
+                            if x + 1 > r1 { r1 = x + 1; }
+                        }
+                    }
+                }
+                clip.row_x0[ly] = r0;
+                clip.row_x1[ly] = r1;
+                if r0 < r1 {
+                    if r0 < nx0 { nx0 = r0; }
+                    if r1 > nx1 { nx1 = r1; }
+                    if y < ny0 { ny0 = y; }
+                    if y + 1 > ny1 { ny1 = y + 1; }
+                }
+            }
+            clip.bbox = if nx0 < nx1 && ny0 < ny1 { [nx0, ny0, nx1, ny1] } else { [0, 0, 0, 0] };
+            clip.solid = None;
+            clip.solid_rows.clear();
+            clip.sub_bits.clear();
+            clip.first_clip_geom = None;
+        } else {
+            clip.bbox = [0, 0, 0, 0];
+            clip.row_x0.fill(w);
+            clip.row_x1.fill(0);
+            clip.solid = None;
+            clip.solid_rows.clear();
+            clip.sub_bits.clear();
+        }
+        return;
     }
 
     let total_px = w * h;

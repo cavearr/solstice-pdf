@@ -201,19 +201,26 @@ pub fn paint_pattern(
             // Fast exact Tile-Once-Blit-Parallel engine for PatternType 1/2 cells — including
             // overlapping patterns (`BBox > XStep/YStep`) via periodic `XStep × YStep` super-cell!
             // Eliminates the `50_000` direct-tile cap disappearance at `@4000`!
-            let ox = if bb_w > xstep + 1e-4 {
-                (bb_w / xstep).ceil().min(100.0) as usize
+            let raw_ox = if bb_w > xstep + 1e-4 {
+                (bb_w / xstep).ceil()
             } else {
-                1
+                1.0
             };
-            let oy = if bb_h > ystep + 1e-4 {
-                (bb_h / ystep).ceil().min(100.0) as usize
+            let raw_oy = if bb_h > ystep + 1e-4 {
+                (bb_h / ystep).ceil()
             } else {
-                1
+                1.0
             };
             // Allow tile-once-blit-parallel EVEN when `has_sub_patterns` is true if `render_pattern_pyramid`
             // above declined (e.g. a Tiling Pattern whose body paints a PatternType 2 Shading, `3949713`!).
-            if bb_w > 1e-9 && bb_h > 1e-9 && ox.saturating_mul(oy) <= 64 {
+            // Use unclamped `raw_ox * raw_oy <= 4096.0` so huge astronomical BBoxes (`mosaico_lejisimos` 10^30)
+            // never enter the periodic super-tile loop!
+            if bb_w > 1e-9
+                && bb_h > 1e-9
+                && raw_ox.is_finite()
+                && raw_oy.is_finite()
+                && raw_ox * raw_oy <= 4096.0
+            {
                 if render_single_tile_and_repeat(
                     interp,
                     st,
@@ -469,7 +476,6 @@ struct RawPatternNode {
     ystep: f64,
     matrix: Matrix,
     layers: Vec<RawLayer>,
-    children: Vec<u32>,
 }
 
 struct PatternNode {
@@ -484,9 +490,9 @@ struct PatternNode {
     matrix_scale: f64,
     /// Layers stored in reverse painter's order (topmost first) for early-exit point queries.
     layers_top_first: Vec<PatternLayer>,
-    /// Exact area-weighted prefiltered premultiplied RGBA color `[r*a, g*a, b*a, a]`
+    /// Exact area-weighted prefiltered premultiplied RGBA + shape `[r*a, g*a, b*a, a, shape]`
     /// of the unit cell `[bbox[0], bbox[0]+xstep] × [bbox[1], bbox[1]+ystep]`.
-    prefiltered_rgba: [f32; 4],
+    prefiltered_rgba: [f32; 5],
 }
 
 /// Exact horizontal ray-cast point-in-polygon test supporting both NonZero and EvenOdd fill rules.
@@ -526,49 +532,55 @@ fn point_in_subpaths(px: f64, py: f64, subpaths: &[Subpath], rule: FillRule) -> 
 
 /// Rasterize one pattern cell onto a canonical `PREFILTER_CELL_RES × PREFILTER_CELL_RES` grid
 /// using Solstice's analytical scanline rasterizer to compute its exact area-weighted premultiplied
-/// mean RGBA color `[r*a, g*a, b*a, a]`.
-/// Handles arbitrary curves, disks, triangles, strokes, EvenOdd holes, transparent gaps, and nested child patterns!
+/// mean RGBA + shape `[r*a, g*a, b*a, a, shape]`.
+/// Evaluates nested child patterns at each sub-cell sample `(lx, ly)` (ISO 32000-1 §8.7.3).
 fn compute_prefiltered_cell_color(
     node_idx: usize,
-    raw_order: &[RawPatternNode],
-    child_map: &HashMap<u32, usize>,
-    resolved_means: &mut [Option<[f32; 4]>],
+    nodes: &mut [PatternNode],
+    resolved_means: &mut [Option<[f32; 5]>],
     visiting: &mut [bool],
-) -> [f32; 4] {
+) -> [f32; 5] {
     if let Some(rgba) = resolved_means[node_idx] {
         return rgba;
     }
     if visiting[node_idx] {
-        return [0.0, 0.0, 0.0, 0.0];
+        return [0.0; 5];
     }
     visiting[node_idx] = true;
 
-    // Resolve all child pattern means bottom-up first
-    for &cid_obj in &raw_order[node_idx].children {
-        if let Some(&cidx) = child_map.get(&cid_obj) {
-            compute_prefiltered_cell_color(cidx, raw_order, child_map, resolved_means, visiting);
-        }
+    // Resolve all child pattern means bottom-up first so `nodes[child].prefiltered_rgba` is ready
+    let child_indices: Vec<usize> = nodes[node_idx]
+        .layers_top_first
+        .iter()
+        .filter_map(|l| match l.paint {
+            LayerPaint::Nested { child, .. } => Some(child),
+            LayerPaint::Solid(_) => None,
+        })
+        .collect();
+    for cidx in child_indices {
+        compute_prefiltered_cell_color(cidx, nodes, resolved_means, visiting);
     }
 
-    let node = &raw_order[node_idx];
-    let x0 = node.bbox[0];
-    let y0 = node.bbox[1];
-    let sx = PREFILTER_CELL_RES as f64 / node.xstep.max(1e-12);
-    let sy = PREFILTER_CELL_RES as f64 / node.ystep.max(1e-12);
+    let x0 = nodes[node_idx].bbox[0];
+    let y0 = nodes[node_idx].bbox[1];
+    let sx = PREFILTER_CELL_RES as f64 / nodes[node_idx].xstep.max(1e-12);
+    let sy = PREFILTER_CELL_RES as f64 / nodes[node_idx].ystep.max(1e-12);
+    let inv_sx = 1.0 / sx;
+    let inv_sy = 1.0 / sy;
+    let cell_scale = 0.5 * (sx + sy);
     // ISO 32000-1 §8.7.3.1: clip cell geometry strictly to `node.bbox` when `BBox < XStep/YStep`!
-    let clip_fx1 = (((node.bbox[2] - x0).max(0.0)) * sx).clamp(0.0, PREFILTER_CELL_RES as f64);
-    let clip_fy1 = (((node.bbox[3] - y0).max(0.0)) * sy).clamp(0.0, PREFILTER_CELL_RES as f64);
+    let clip_fx1 = (((nodes[node_idx].bbox[2] - x0).max(0.0)) * sx).clamp(0.0, PREFILTER_CELL_RES as f64);
+    let clip_fy1 = (((nodes[node_idx].bbox[3] - y0).max(0.0)) * sy).clamp(0.0, PREFILTER_CELL_RES as f64);
     let clip_ix1 = (clip_fx1.ceil() as usize).min(PREFILTER_CELL_RES);
     let clip_iy1 = (clip_fy1.ceil() as usize).min(PREFILTER_CELL_RES);
 
-    // Canonical cell surface initialized to transparent `[0, 0, 0, 0]` (ISO 32000 §8.7.3: uncovered areas are transparent!)
     let mut cell = Surface {
         width: PREFILTER_CELL_RES,
         height: PREFILTER_CELL_RES,
         pixels: vec![[0.0, 0.0, 0.0, 0.0]; PREFILTER_CELL_RES * PREFILTER_CELL_RES],
         rgb8: None,
         initial_backdrop: None,
-        group_shape: None,
+        group_shape: Some(vec![0.0; PREFILTER_CELL_RES * PREFILTER_CELL_RES]),
         group_alpha: None,
         isolated: true,
         knockout: false,
@@ -578,34 +590,16 @@ fn compute_prefiltered_cell_color(
         dirty_y1: PREFILTER_CELL_RES,
     };
 
+    let layers_bottom_up: Vec<PatternLayer> = nodes[node_idx]
+        .layers_top_first
+        .iter()
+        .rev()
+        .cloned()
+        .collect();
     let mut scaled_subs: Vec<Subpath> = Vec::new();
-    for layer in &node.layers {
-        let (rgb, layer_a) = match layer.paint_child_obj {
-            Some(cid_obj) => {
-                let p = child_map
-                    .get(&cid_obj)
-                    .and_then(|&cidx| resolved_means[cidx])
-                    .unwrap_or([0.0, 0.0, 0.0, 0.0]);
-                let a = (p[3].clamp(0.0, 1.0) * layer.paint_alpha).clamp(0.0, 1.0);
-                if a <= 1e-6 || p[3] <= 1e-6 {
-                    continue;
-                }
-                let inv_a = 1.0 / p[3].clamp(1e-6, 1.0);
-                (
-                    [
-                        (p[0] * inv_a).clamp(0.0, 1.0),
-                        (p[1] * inv_a).clamp(0.0, 1.0),
-                        (p[2] * inv_a).clamp(0.0, 1.0),
-                    ],
-                    a,
-                )
-            }
-            None => (layer.paint_solid, layer.paint_alpha),
-        };
-
+    for layer in &layers_bottom_up {
         match &layer.geom {
             LayerGeom::Rect(r) => {
-                // Exact analytical fractional-pixel rectangle fill clipped to `node.bbox`!
                 let fx0 = ((r[0] - x0) * sx).clamp(0.0, clip_fx1);
                 let fx1 = ((r[2] - x0) * sx).clamp(0.0, clip_fx1);
                 let fy0 = ((r[1] - y0) * sy).clamp(0.0, clip_fy1);
@@ -622,19 +616,59 @@ fn compute_prefiltered_cell_color(
                     if wy <= 0.0 {
                         continue;
                     }
+                    let ly = y0 + (py as f64 + 0.5) * inv_sy;
                     let row = py * PREFILTER_CELL_RES;
                     for px in ix0..ix1 {
                         let wx = ((px + 1) as f64).min(fx1) - (px as f64).max(fx0);
-                        let cov = (wx * wy) as f32 * layer_a;
-                        if cov > 0.0 {
-                            cell.composite_pixel(
-                                row + px,
-                                rgb,
-                                cov,
-                                1.0,
-                                BlendMode::Normal,
-                                None,
-                            );
+                        let geom_cov = (wx * wy) as f32;
+                        if geom_cov <= 0.0 {
+                            continue;
+                        }
+                        match layer.paint {
+                            LayerPaint::Solid(rgba) => {
+                                cell.composite_pixel(
+                                    row + px,
+                                    [rgba[0], rgba[1], rgba[2]],
+                                    geom_cov,
+                                    rgba[3],
+                                    BlendMode::Normal,
+                                    None,
+                                );
+                            }
+                            LayerPaint::Nested { child, alpha } => {
+                                let lx = x0 + (px as f64 + 0.5) * inv_sx;
+                                let ch = &nodes[child];
+                                let (cu, cv) = ch.inv_matrix.transform(lx, ly);
+                                let (cp, _) = eval_pattern_point(
+                                    nodes,
+                                    child,
+                                    cell_scale * ch.matrix_scale,
+                                    cu,
+                                    cv,
+                                );
+                                let cs = cp[4].max(cp[3]).clamp(0.0, 1.0);
+                                if cs > 1e-6 {
+                                    let rgb = if cp[3] > 1e-6 {
+                                        let inv_a = 1.0 / cp[3];
+                                        [
+                                            (cp[0] * inv_a).clamp(0.0, 1.0),
+                                            (cp[1] * inv_a).clamp(0.0, 1.0),
+                                            (cp[2] * inv_a).clamp(0.0, 1.0),
+                                        ]
+                                    } else {
+                                        [0.0; 3]
+                                    };
+                                    let q_ch = (cp[3] / cs).clamp(0.0, 1.0);
+                                    cell.composite_pixel(
+                                        row + px,
+                                        rgb,
+                                        geom_cov * cs,
+                                        q_ch * alpha,
+                                        BlendMode::Normal,
+                                        None,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -665,20 +699,60 @@ fn compute_prefiltered_cell_color(
                         if wy <= 0.0 {
                             continue;
                         }
+                        let ly = y0 + (py as f64 + 0.5) * inv_sy;
                         let srow = py * PREFILTER_CELL_RES;
                         let mrow = (py - cov_mask.y0) * bw;
                         for px in cov_mask.x0..cov_mask.x1 {
                             let wx = (((px + 1) as f64).min(clip_fx1) - px as f64).clamp(0.0, 1.0) as f32;
-                            let cov = cov_mask.cov[mrow + (px - cov_mask.x0)] * layer_a * wx * wy;
-                            if cov > 0.0 {
-                                cell.composite_pixel(
-                                    srow + px,
-                                    rgb,
-                                    cov,
-                                    1.0,
-                                    BlendMode::Normal,
-                                    None,
-                                );
+                            let geom_cov = cov_mask.cov[mrow + (px - cov_mask.x0)] * wx * wy;
+                            if geom_cov <= 0.0 {
+                                continue;
+                            }
+                            match layer.paint {
+                                LayerPaint::Solid(rgba) => {
+                                    cell.composite_pixel(
+                                        srow + px,
+                                        [rgba[0], rgba[1], rgba[2]],
+                                        geom_cov,
+                                        rgba[3],
+                                        BlendMode::Normal,
+                                        None,
+                                    );
+                                }
+                                LayerPaint::Nested { child, alpha } => {
+                                    let lx = x0 + (px as f64 + 0.5) * inv_sx;
+                                    let ch = &nodes[child];
+                                    let (cu, cv) = ch.inv_matrix.transform(lx, ly);
+                                    let (cp, _) = eval_pattern_point(
+                                        nodes,
+                                        child,
+                                        cell_scale * ch.matrix_scale,
+                                        cu,
+                                        cv,
+                                    );
+                                    let cs = cp[4].max(cp[3]).clamp(0.0, 1.0);
+                                    if cs > 1e-6 {
+                                        let rgb = if cp[3] > 1e-6 {
+                                            let inv_a = 1.0 / cp[3];
+                                            [
+                                                (cp[0] * inv_a).clamp(0.0, 1.0),
+                                                (cp[1] * inv_a).clamp(0.0, 1.0),
+                                                (cp[2] * inv_a).clamp(0.0, 1.0),
+                                            ]
+                                        } else {
+                                            [0.0; 3]
+                                        };
+                                        let q_ch = (cp[3] / cs).clamp(0.0, 1.0);
+                                        cell.composite_pixel(
+                                            srow + px,
+                                            rgb,
+                                            geom_cov * cs,
+                                            q_ch * alpha,
+                                            BlendMode::Normal,
+                                            None,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -687,13 +761,16 @@ fn compute_prefiltered_cell_color(
         }
     }
 
-    let mut sum = [0.0f64; 4];
-    for p in &cell.pixels {
+    let gs_slice = cell.group_shape.as_deref().unwrap_or(&[]);
+    let mut sum = [0.0f64; 5];
+    for (i, p) in cell.pixels.iter().enumerate() {
         let a = p[3].clamp(0.0, 1.0) as f64;
+        let s = gs_slice.get(i).copied().unwrap_or(p[3]).max(p[3]).clamp(0.0, 1.0) as f64;
         sum[0] += p[0] as f64 * a;
         sum[1] += p[1] as f64 * a;
         sum[2] += p[2] as f64 * a;
         sum[3] += a;
+        sum[4] += s;
     }
     let inv_n = 1.0 / (PREFILTER_CELL_RES * PREFILTER_CELL_RES) as f64;
     let avg = [
@@ -701,16 +778,20 @@ fn compute_prefiltered_cell_color(
         (sum[1] * inv_n) as f32,
         (sum[2] * inv_n) as f32,
         (sum[3] * inv_n) as f32,
+        (sum[4] * inv_n) as f32,
     ];
     visiting[node_idx] = false;
     resolved_means[node_idx] = Some(avg);
+    nodes[node_idx].prefiltered_rgba = avg;
     avg
 }
+
+type PatternMemo = [(u64, u64, [f32; 5], bool); 64];
 
 /// Evaluate a single sample point `(u, v)` in root pattern space by descending the pattern pyramid
 /// top-to-bottom with exact Porter-Duff Source-Over compositing through translucent layers and
 /// transparent gaps of nested sub-patterns (ISO 32000-1 §8.7.3).
-/// Returns premultiplied `[r*a, g*a, b*a, a]` and `fine = true` if traversal reached sub-4px cells.
+/// Returns premultiplied `[r*a, g*a, b*a, a, shape]` and `fine = true` if traversal reached sub-4px cells.
 #[inline]
 fn eval_pattern_point(
     nodes: &[PatternNode],
@@ -718,8 +799,9 @@ fn eval_pattern_point(
     root_scale: f64,
     u: f64,
     v: f64,
-) -> ([f32; 4], bool) {
-    eval_pattern_point_rec(nodes, root_idx, root_scale, u, v, 0)
+) -> ([f32; 5], bool) {
+    let mut memo: PatternMemo = [(0, 0, [0.0; 5], false); 64];
+    eval_pattern_point_rec(nodes, root_idx, root_scale, u, v, 0, &mut memo)
 }
 
 fn eval_pattern_point_rec(
@@ -729,7 +811,8 @@ fn eval_pattern_point_rec(
     u: f64,
     v: f64,
     depth: usize,
-) -> ([f32; 4], bool) {
+    memo: &mut PatternMemo,
+) -> ([f32; 5], bool) {
     let node = &nodes[cur_idx];
     if depth >= 96 {
         return (node.prefiltered_rgba, true);
@@ -740,6 +823,17 @@ fn eval_pattern_point_rec(
         return (node.prefiltered_rgba, true);
     }
 
+    let (ku, kv) = if cur_idx < 64 {
+        let a = (u.to_bits() ^ 0x9e37_79b9_7f4a_7c15u64.wrapping_mul((cur_idx as u64) + 1)) | 1;
+        let b = v.to_bits() ^ 0xbf58_476d_1ce4_e5b9u64;
+        if memo[cur_idx].0 == a && memo[cur_idx].1 == b {
+            return (memo[cur_idx].2, memo[cur_idx].3);
+        }
+        (a, b)
+    } else {
+        (0, 0)
+    };
+
     // Branchless hardware-accelerated modulo (`FRINTM`) anchored at `bbox[0], bbox[1]`
     let tx = (u - node.bbox[0]) * node.inv_xstep;
     let ty = (v - node.bbox[1]) * node.inv_ystep;
@@ -747,21 +841,30 @@ fn eval_pattern_point_rec(
     let ly = node.bbox[1] + (ty - ty.floor()) * node.ystep;
 
     if lx > node.bbox[2] || ly > node.bbox[3] {
-        return ([0.0, 0.0, 0.0, 0.0], fine);
+        let res = ([0.0; 5], fine);
+        if cur_idx < 64 {
+            memo[cur_idx] = (ku, kv, res.0, res.1);
+        }
+        return res;
     }
 
     let mut out = [0.0f32; 4];
+    let mut out_shape = 0.0f32;
     for layer in &node.layers_top_first {
         if !layer.geom.contains(lx, ly) {
             continue;
         }
-        let src = match layer.paint {
+        let (src, src_shape) = match layer.paint {
             LayerPaint::Solid(rgba) => {
                 let a = rgba[3];
-                if a >= 0.9995 && out[3] <= 1e-6 {
-                    return ([rgba[0], rgba[1], rgba[2], 1.0], fine);
+                if a >= 0.9995 && out[3] <= 1e-6 && out_shape <= 1e-6 {
+                    let res = ([rgba[0], rgba[1], rgba[2], 1.0, 1.0], fine);
+                    if cur_idx < 64 {
+                        memo[cur_idx] = (ku, kv, res.0, res.1);
+                    }
+                    return res;
                 }
-                [rgba[0] * a, rgba[1] * a, rgba[2] * a, a]
+                ([rgba[0] * a, rgba[1] * a, rgba[2] * a, a], 1.0f32)
             }
             LayerPaint::Nested { child, alpha } => {
                 let ch = &nodes[child];
@@ -773,18 +876,20 @@ fn eval_pattern_point_rec(
                     cu,
                     cv,
                     depth + 1,
+                    memo,
                 );
                 if cf {
                     fine = true;
                 }
+                let s_ch = cp[4].max(cp[3]);
                 if alpha >= 0.9995 {
-                    cp
+                    ([cp[0], cp[1], cp[2], cp[3]], s_ch)
                 } else {
-                    [cp[0] * alpha, cp[1] * alpha, cp[2] * alpha, cp[3] * alpha]
+                    ([cp[0] * alpha, cp[1] * alpha, cp[2] * alpha, cp[3] * alpha], s_ch)
                 }
             }
         };
-        if src[3] <= 1e-6 {
+        if src_shape <= 1e-6 && src[3] <= 1e-6 {
             continue;
         }
         // Top-to-bottom under-compositing: `out = out + (1 - out.a) * src` (premultiplied)
@@ -793,13 +898,19 @@ fn eval_pattern_point_rec(
         out[1] += rem * src[1];
         out[2] += rem * src[2];
         out[3] += rem * src[3];
-        if out[3] >= 0.9995 {
+        out_shape += (1.0 - out_shape) * src_shape;
+        if out[3] >= 0.9995 && out_shape >= 0.9995 {
             out[3] = 1.0;
+            out_shape = 1.0;
             break;
         }
     }
 
-    (out, fine)
+    let res = ([out[0], out[1], out[2], out[3], out_shape], fine);
+    if cur_idx < 64 {
+        memo[cur_idx] = (ku, kv, res.0, res.1);
+    }
+    res
 }
 
 fn render_pattern_pyramid(
@@ -827,16 +938,11 @@ fn render_pattern_pyramid(
         return false;
     }
 
-    // 2. Compute bottom-up analytical prefiltered cell colors across the DAG
+    // 2. Compile dense cache-friendly `Vec<PatternNode>` and compute bottom-up analytical prefiltered cell colors
     let n_nodes = raw_nodes.len();
-    let mut means: Vec<Option<[f32; 4]>> = vec![None; n_nodes];
-    let mut visiting = vec![false; n_nodes];
     let root_idx = obj_to_idx[&root_obj_num];
-    compute_prefiltered_cell_color(root_idx, &raw_nodes, &obj_to_idx, &mut means, &mut visiting);
-
-    // 3. Compile dense cache-friendly `Vec<PatternNode>` for lock-free parallel pixel evaluation
     let mut nodes: Vec<PatternNode> = Vec::with_capacity(n_nodes);
-    for (idx, rn) in raw_nodes.into_iter().enumerate() {
+    for rn in raw_nodes {
         let inv_m = rn.matrix.invert().unwrap_or(Matrix::IDENTITY);
         let [a, b, c, d, _, _] = rn.matrix.0;
         let mscale = 0.5 * (a.hypot(b) + c.hypot(d));
@@ -871,9 +977,12 @@ fn render_pattern_pyramid(
             inv_matrix: inv_m,
             matrix_scale: mscale,
             layers_top_first,
-            prefiltered_rgba: means[idx].unwrap_or([0.0, 0.0, 0.0, 0.0]),
+            prefiltered_rgba: [0.0; 5],
         });
     }
+    let mut means: Vec<Option<[f32; 5]>> = vec![None; n_nodes];
+    let mut visiting = vec![false; n_nodes];
+    compute_prefiltered_cell_color(root_idx, &mut nodes, &mut means, &mut visiting);
 
     // 3b. Exact affine-matrix zoom descent: when a single pattern cell dwarfs the viewport
     // (e.g. deep zoom 10^20 where transforming pixels to root space would suffer IEEE-754 f64
@@ -1061,7 +1170,7 @@ fn render_pattern_pyramid(
     let n_threads = crate::pool::available_threads().min(bh.max(1));
     let rows_per = (bh + n_threads - 1) / n_threads;
 
-    let mut colors = vec![[0.0f32; 4]; bw * bh];
+    let mut colors = vec![[0.0f32; 5]; bw * bh];
     let nodes_ref = &nodes;
 
     crate::pool::parallel_chunks_mut(&mut colors, rows_per * bw, |tid, chunk| {
@@ -1099,11 +1208,12 @@ fn render_pattern_pyramid(
                 let (cm, fm) = eval_pattern_point(nodes_ref, root_idx, root_scale, um, vm);
 
                 let any_fine = f00 || f10 || f01 || f11 || fm;
-                let close = |a: [f32; 4], b: [f32; 4]| {
+                let close = |a: [f32; 5], b: [f32; 5]| {
                     (a[0] - b[0]).abs() < EPS
                         && (a[1] - b[1]).abs() < EPS
                         && (a[2] - b[2]).abs() < EPS
                         && (a[3] - b[3]).abs() < EPS
+                        && (a[4] - b[4]).abs() < EPS
                 };
 
                 if !any_fine
@@ -1126,7 +1236,7 @@ fn render_pattern_pyramid(
                     let dv_y = id * step;
                     let (mut row_u, mut row_v) =
                         root_inv.transform(px as f64 + 0.5 * step, py as f64 + 0.5 * step);
-                    let mut acc = [0.0f32; 4];
+                    let mut acc = [0.0f32; 5];
                     for _ in 0..ss {
                         let mut u = row_u;
                         let mut v = row_v;
@@ -1136,6 +1246,7 @@ fn render_pattern_pyramid(
                             acc[1] += c[1];
                             acc[2] += c[2];
                             acc[3] += c[3];
+                            acc[4] += c[4];
                             u += du_x;
                             v += dv_x;
                         }
@@ -1147,13 +1258,14 @@ fn render_pattern_pyramid(
                         acc[1] * inv_ss2,
                         acc[2] * inv_ss2,
                         acc[3] * inv_ss2,
+                        acc[4] * inv_ss2,
                     ];
                 }
             }
         }
     });
 
-    // 5. Composite onto destination surface
+    // 5. Composite onto destination surface (preserving separate cell shape vs opacity for knockout groups!)
     let w = interp.surface.width;
     let clip_ref = interp.state.clip.clone();
     let smask_ref = interp.state.soft_mask.clone();
@@ -1176,18 +1288,24 @@ fn render_pattern_pyramid(
             }
             let p = colors[mrow + dc];
             let pa = p[3].clamp(0.0, 1.0);
-            if pa > 1e-6 {
-                let inv_a = 1.0 / pa;
-                let rgb = [
-                    (p[0] * inv_a).clamp(0.0, 1.0),
-                    (p[1] * inv_a).clamp(0.0, 1.0),
-                    (p[2] * inv_a).clamp(0.0, 1.0),
-                ];
+            let ps = p[4].max(pa).clamp(0.0, 1.0);
+            if ps > 1e-6 && (pa > 1e-6 || interp.surface.knockout) {
+                let rgb = if pa > 1e-6 {
+                    let inv_a = 1.0 / pa;
+                    [
+                        (p[0] * inv_a).clamp(0.0, 1.0),
+                        (p[1] * inv_a).clamp(0.0, 1.0),
+                        (p[2] * inv_a).clamp(0.0, 1.0),
+                    ]
+                } else {
+                    [0.0, 0.0, 0.0]
+                };
+                let q_cell = (pa / ps).clamp(0.0, 1.0);
                 interp.surface.composite_pixel(
                     srow + px,
                     rgb,
-                    cov * pa,
-                    opacity,
+                    cov * ps,
+                    opacity * q_cell,
                     mode,
                     smask_ref.as_deref(),
                 );
@@ -1268,7 +1386,6 @@ fn collect_pattern_dag(
         ystep,
         matrix,
         layers,
-        children: children.clone(),
     });
 
     for cid in children {
@@ -2002,8 +2119,10 @@ fn render_single_tile_and_repeat(
             interp.active_patterns.push(pat_obj_num);
         }
         if overlapping {
-            let ox = (raw_bb_w / xstep).ceil().max(1.0) as i64;
-            let oy = (raw_bb_h / ystep).ceil().max(1.0) as i64;
+            let ox_f = (raw_bb_w / xstep).ceil().max(1.0);
+            let oy_f = (raw_bb_h / ystep).ceil().max(1.0);
+            let ox = ox_f.min(4096.0) as i64;
+            let oy = (oy_f.min(4096.0) as i64).min((4096 / ox.max(1)).max(1));
             for dy in (-(oy - 1))..=0 {
                 for dx in (-(ox - 1))..=0 {
                     let shift_ctm = local_ctm.concat(Matrix([
@@ -2296,6 +2415,7 @@ fn render_single_tile_and_repeat(
         && mh >= 16
         && interp.surface.isolated
         && !interp.surface.knockout
+        && interp.surface.group_shape.is_none()
         && crate::pool::available_threads() >= 2;
 
     // Premultiplied `[r*a, g*a, b*a, a]` 8-bit integer fast-path for ALL axis-aligned tiles

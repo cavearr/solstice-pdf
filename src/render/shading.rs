@@ -1656,8 +1656,24 @@ fn read_mesh_coord(br: &mut MeshBits<'_>, bpc: usize, xmin: f64, xmax: f64, ymin
 
 const MAX_MESH_VERTS: usize = 12_000_000;
 const MAX_TYPE4_TRIANGLES: usize = 2_000_000;
-const MAX_TYPE67_PATCHES: usize = 200_000;
+const MAX_TYPE67_PATCHES: usize = 1_000_000;
 const MESH_FUNC_LUT_LEN: usize = 1024;
+
+/// Precompute a 1024-entry sRGB LUT over `[cmin, cmax]` for 1-channel non-DeviceGray mesh shadings
+/// without `/Function` (e.g. `/Separation`, 1-ch `/DeviceN`, `/CalGray`, 1-ch `/ICCBased`) so tint
+/// values are interpolated linearly in shading color space BEFORE `cs.to_rgb` (ISO 32000-1 §8.7.4.3).
+fn build_mesh_cs1_lut(cs: &ColorSpace, decode: &[f64]) -> Vec<[f32; 3]> {
+    let cmin = decode.get(4).copied().unwrap_or(0.0);
+    let cmax = decode.get(5).copied().unwrap_or(1.0);
+    let span = cmax - cmin;
+    let mut lut = Vec::with_capacity(MESH_FUNC_LUT_LEN);
+    for i in 0..MESH_FUNC_LUT_LEN {
+        let u = i as f64 / (MESH_FUNC_LUT_LEN - 1) as f64;
+        let t = cmin + u * span;
+        lut.push(cs.to_rgb(&[t]));
+    }
+    lut
+}
 
 /// Precompute a 1024-entry sRGB LUT over `[cmin, cmax]` for parametric mesh shadings with `/Function`
 /// (ISO 32000-1 §8.7.4.5.5: interpolate scalar `t` per pixel, THEN evaluate `/Function(t)`!).
@@ -1932,7 +1948,13 @@ fn paint_type4(
     let func = sh
         .dict_get(b"Function")
         .and_then(|o| ShadingFunc::from_obj(doc, o).ok());
-    let func_lut = func.as_ref().map(|f| build_mesh_func_lut(f, cs, &decode));
+    let func_lut = match func.as_ref() {
+        Some(f) => Some(build_mesh_func_lut(f, cs, &decode)),
+        None if cs.num_components() == 1 && !matches!(cs, ColorSpace::DeviceGray) => {
+            Some(build_mesh_cs1_lut(cs, &decode))
+        }
+        None => None,
+    };
     let ncomp = if func.is_some() { 1 } else { cs.num_components().max(1) };
 
     let raw = doc.decode_stream(st, 256 * 1024 * 1024)?;
@@ -2140,7 +2162,13 @@ fn paint_type5(
     let func = sh
         .dict_get(b"Function")
         .and_then(|o| ShadingFunc::from_obj(doc, o).ok());
-    let func_lut = func.as_ref().map(|f| build_mesh_func_lut(f, cs, &decode));
+    let func_lut = match func.as_ref() {
+        Some(f) => Some(build_mesh_func_lut(f, cs, &decode)),
+        None if cs.num_components() == 1 && !matches!(cs, ColorSpace::DeviceGray) => {
+            Some(build_mesh_cs1_lut(cs, &decode))
+        }
+        None => None,
+    };
     let ncomp = if func.is_some() { 1 } else { cs.num_components().max(1) };
 
     let raw = doc.decode_stream(st, 256 * 1024 * 1024)?;
@@ -2489,7 +2517,13 @@ fn paint_type6_or_7(
     let func = sh
         .dict_get(b"Function")
         .and_then(|o| ShadingFunc::from_obj(doc, o).ok());
-    let func_lut = func.as_ref().map(|f| build_mesh_func_lut(f, cs, &decode));
+    let func_lut = match func.as_ref() {
+        Some(f) => Some(build_mesh_func_lut(f, cs, &decode)),
+        None if cs.num_components() == 1 && !matches!(cs, ColorSpace::DeviceGray) => {
+            Some(build_mesh_cs1_lut(cs, &decode))
+        }
+        None => None,
+    };
     let has_func = func_lut.is_some();
     let ncomp = if func.is_some() { 1 } else { cs.num_components().max(1) };
 

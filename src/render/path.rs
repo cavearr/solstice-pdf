@@ -25,6 +25,8 @@ pub struct Path {
     pub has_cur: bool,
 }
 
+const MAX_PATH_OPS: usize = 2_000_000;
+
 impl Path {
     pub fn new() -> Self {
         Self::default()
@@ -43,7 +45,12 @@ impl Path {
 
     #[inline]
     pub fn move_to(&mut self, x: f64, y: f64) {
-        self.ops.push(PathOp::MoveTo(x, y));
+        if let Some(PathOp::MoveTo(px, py)) = self.ops.last_mut() {
+            *px = x;
+            *py = y;
+        } else if self.ops.len() < MAX_PATH_OPS {
+            self.ops.push(PathOp::MoveTo(x, y));
+        }
         self.cur_x = x;
         self.cur_y = y;
         self.start_x = x;
@@ -57,7 +64,9 @@ impl Path {
             self.move_to(x, y);
             return;
         }
-        self.ops.push(PathOp::LineTo(x, y));
+        if self.ops.len() < MAX_PATH_OPS {
+            self.ops.push(PathOp::LineTo(x, y));
+        }
         self.cur_x = x;
         self.cur_y = y;
     }
@@ -67,7 +76,9 @@ impl Path {
         if !self.has_cur {
             self.move_to(x1, y1);
         }
-        self.ops.push(PathOp::QuadTo(x1, y1, x2, y2));
+        if self.ops.len() < MAX_PATH_OPS {
+            self.ops.push(PathOp::QuadTo(x1, y1, x2, y2));
+        }
         self.cur_x = x2;
         self.cur_y = y2;
     }
@@ -77,14 +88,16 @@ impl Path {
         if !self.has_cur {
             self.move_to(x1, y1);
         }
-        if (x1 - self.cur_x).abs() <= 1e-12
-            && (y1 - self.cur_y).abs() <= 1e-12
-            && (x2 - x3).abs() <= 1e-12
-            && (y2 - y3).abs() <= 1e-12
-        {
-            self.ops.push(PathOp::LineTo(x3, y3));
-        } else {
-            self.ops.push(PathOp::CubicTo(x1, y1, x2, y2, x3, y3));
+        if self.ops.len() < MAX_PATH_OPS {
+            if (x1 - self.cur_x).abs() <= 1e-12
+                && (y1 - self.cur_y).abs() <= 1e-12
+                && (x2 - x3).abs() <= 1e-12
+                && (y2 - y3).abs() <= 1e-12
+            {
+                self.ops.push(PathOp::LineTo(x3, y3));
+            } else {
+                self.ops.push(PathOp::CubicTo(x1, y1, x2, y2, x3, y3));
+            }
         }
         self.cur_x = x3;
         self.cur_y = y3;
@@ -93,7 +106,9 @@ impl Path {
     #[inline]
     pub fn close(&mut self) {
         if self.has_cur {
-            self.ops.push(PathOp::Close);
+            if self.ops.len() < MAX_PATH_OPS {
+                self.ops.push(PathOp::Close);
+            }
             self.cur_x = self.start_x;
             self.cur_y = self.start_y;
         }
@@ -177,6 +192,7 @@ pub fn flatten_ops_into(ops: &[PathOp], ctm: Matrix, tol: f64, out: &mut Vec<Sub
 
     const MAX_FLATTEN_PTS: usize = 4_000_000;
     let mut total_pts = 0usize;
+    let mut last_start: Option<(f64, f64)> = None;
 
     for &op in ops {
         match op {
@@ -187,6 +203,7 @@ pub fn flatten_ops_into(ops: &[PathOp], ctm: Matrix, tol: f64, out: &mut Vec<Sub
                     }
                 }
                 let p = ctm.transform(x, y);
+                last_start = Some(p);
                 let idx = ensure_subpath(out, &mut used);
                 out[idx].pts.push(p);
                 total_pts += 1;
@@ -198,6 +215,10 @@ pub fn flatten_ops_into(ops: &[PathOp], ctm: Matrix, tol: f64, out: &mut Vec<Sub
                     Some(ai) => ai,
                     None => {
                         let i = ensure_subpath(out, &mut used);
+                        if let Some(sp0) = last_start {
+                            out[i].pts.push(sp0);
+                            total_pts += 1;
+                        }
                         active = Some(i);
                         i
                     }
@@ -208,7 +229,17 @@ pub fn flatten_ops_into(ops: &[PathOp], ctm: Matrix, tol: f64, out: &mut Vec<Sub
             PathOp::QuadTo(x1, y1, x2, y2) => {
                 let p1 = ctm.transform(x1, y1);
                 let p2 = ctm.transform(x2, y2);
-                if let Some(ai) = active {
+                let ai_opt = match active {
+                    Some(ai) => Some(ai),
+                    None => last_start.map(|sp0| {
+                        let i = ensure_subpath(out, &mut used);
+                        out[i].pts.push(sp0);
+                        total_pts += 1;
+                        active = Some(i);
+                        i
+                    }),
+                };
+                if let Some(ai) = ai_opt {
                     if total_pts >= MAX_FLATTEN_PTS {
                         out[ai].pts.push(p2);
                         total_pts += 1;
@@ -224,7 +255,17 @@ pub fn flatten_ops_into(ops: &[PathOp], ctm: Matrix, tol: f64, out: &mut Vec<Sub
                 let p1 = ctm.transform(x1, y1);
                 let p2 = ctm.transform(x2, y2);
                 let p3 = ctm.transform(x3, y3);
-                if let Some(ai) = active {
+                let ai_opt = match active {
+                    Some(ai) => Some(ai),
+                    None => last_start.map(|sp0| {
+                        let i = ensure_subpath(out, &mut used);
+                        out[i].pts.push(sp0);
+                        total_pts += 1;
+                        active = Some(i);
+                        i
+                    }),
+                };
+                if let Some(ai) = ai_opt {
                     if total_pts >= MAX_FLATTEN_PTS {
                         out[ai].pts.push(p3);
                         total_pts += 1;

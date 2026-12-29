@@ -638,6 +638,89 @@ fn build_fixed_packed_tables(lit: &mut PackedLitTable, dist: &mut PackedDistTabl
     let _ = dist.rebuild(&dist_len);
 }
 
+/// Zero-output RFC 1950 zlib stream length scanner for inline `/FlateDecode` images (`BI ... ID ... EI`).
+/// Walks Deflate block headers and Huffman codes without allocating or writing uncompressed bytes
+/// (skips stored `BTYPE == 0` payloads in O(1)), returning the exact compressed byte length
+/// (including the 2/6-byte zlib header and 4-byte Adler-32 trailer) so embedded `EI` byte sequences
+/// inside compressed payloads never truncate the inline image stream!
+pub fn zlib_compressed_stream_len(input: &[u8]) -> Option<usize> {
+    if input.len() < 6 {
+        return None;
+    }
+    let cmf = input[0];
+    let flg = input[1];
+    if (cmf & 0x0F) != 8
+        || ((cmf as usize) >> 4) > 7
+        || (((cmf as u16) << 8 | flg as u16) % 31) != 0
+    {
+        return None;
+    }
+    let start = if (flg & 0x20) != 0 { 6 } else { 2 };
+    if input.len() <= start {
+        return None;
+    }
+    let mut br = BitReader::new(&input[start..]);
+    let mut lit = PackedLitTable::new();
+    let mut dist = PackedDistTable::new();
+    loop {
+        let bfinal = br.read_bits(1).ok()?;
+        let btype = br.read_bits(2).ok()?;
+        match btype {
+            0 => {
+                let len = br.read_aligned_u16().ok()? as usize;
+                let nlen = br.read_aligned_u16().ok()? as usize;
+                if (len ^ nlen) != 0xFFFF {
+                    return None;
+                }
+                let mut rem = len;
+                while rem > 0 && br.bits >= 8 {
+                    br.buf >>= 8;
+                    br.bits -= 8;
+                    rem -= 1;
+                }
+                if rem > 0 {
+                    let end = br.pos.checked_add(rem)?;
+                    if end > br.data.len() {
+                        return None;
+                    }
+                    br.pos = end;
+                    br.buf = 0;
+                }
+            }
+            1 | 2 => {
+                if btype == 1 {
+                    build_fixed_packed_tables(&mut lit, &mut dist);
+                } else {
+                    read_dynamic_packed_tables(&mut br, &mut lit, &mut dist).ok()?;
+                }
+                loop {
+                    match lit.decode_safe(&mut br).ok()? {
+                        SafeLitSym::Literal(_) => {}
+                        SafeLitSym::Length(_) => {
+                            let _ = dist.decode_safe(&mut br).ok()?;
+                        }
+                        SafeLitSym::Eob => break,
+                    }
+                }
+            }
+            _ => return None,
+        }
+        if bfinal != 0 {
+            break;
+        }
+    }
+    br.align_byte();
+    let deflate_bytes = br.bit_pos() >> 3;
+    let end_no_adler = start.checked_add(deflate_bytes)?;
+    if end_no_adler + 4 <= input.len() {
+        Some(end_no_adler + 4)
+    } else if end_no_adler <= input.len() {
+        Some(end_no_adler)
+    } else {
+        None
+    }
+}
+
 fn read_dynamic_packed_tables(
     br: &mut BitReader<'_>,
     lit: &mut PackedLitTable,

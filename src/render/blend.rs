@@ -877,6 +877,13 @@ impl Surface {
             let y = idx / self.width;
             self.mark_dirty_rows(y, y + 1);
             blend_f32_pixel(&mut self.pixels[idx], src_rgb, a_s, true);
+            if let Some(gs) = self.group_shape.as_mut() {
+                f_s = f_s.clamp(0.0, 1.0);
+                gs[idx] = gs[idx] + f_s - gs[idx] * f_s;
+            }
+            if let Some(ga) = self.group_alpha.as_mut() {
+                ga[idx] = ga[idx] + a_s - ga[idx] * a_s;
+            }
             return;
         }
         self.dirty_y0 = 0;
@@ -1224,7 +1231,7 @@ impl Surface {
                     let cp = child.pixels[cidx];
                     if self.knockout {
                         if let Some(cgs) = cgs_opt {
-                            let f_g = cgs[cidx].clamp(0.0, 1.0);
+                            let f_g = cgs[cidx].max(cp[3]).clamp(0.0, 1.0);
                             if f_g <= 1e-6 {
                                 continue;
                             }
@@ -1270,7 +1277,7 @@ impl Surface {
                     let pidx = prow + dx;
                     if self.knockout {
                         if let Some(cgs) = cgs_opt {
-                            let f_g = cgs[cidx].clamp(0.0, 1.0);
+                            let f_g = cgs[cidx].max(a_g).clamp(0.0, 1.0);
                             if f_g <= 1e-6 {
                                 continue;
                             }
