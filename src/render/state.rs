@@ -372,6 +372,13 @@ pub struct ClipMask {
     pub row_x1: Vec<usize>,
     /// Cropped coverage buffer indexed by `(y - origin_y) * mask_w + (x - origin_x)`.
     pub alpha: Vec<f32>,
+    /// Pixel rectangle `[x0, y0, x1, y1)` whose coverage is exactly 1, when the clip is a
+    /// rectangle with rounded corners. Painters may skip the mask inside it.
+    pub solid: Option<[usize; 4]>,
+    /// One coverage-1 span `[x0, x1)` per mask row, in page coordinates. Empty when unused.
+    /// A row with no solid interior stores `(0, 0)`. Used for rectilinear clips such as an L,
+    /// where a single rectangle cannot cover the interior.
+    pub solid_rows: Vec<(u32, u32)>,
 }
 
 impl Drop for ClipMask {
@@ -397,6 +404,8 @@ impl ClipMask {
             row_x0: Vec::new(),
             row_x1: Vec::new(),
             alpha: Vec::new(),
+            solid: None,
+            solid_rows: Vec::new(),
         }
     }
 
@@ -418,6 +427,8 @@ impl ClipMask {
                 row_x0: Vec::new(),
                 row_x1: Vec::new(),
                 alpha: Vec::new(),
+                solid: None,
+                solid_rows: Vec::new(),
             };
         }
         let bx0 = (rx0.floor() as usize).min(width);
@@ -436,6 +447,8 @@ impl ClipMask {
             row_x0: Vec::new(),
             row_x1: Vec::new(),
             alpha: Vec::new(),
+            solid: None,
+            solid_rows: Vec::new(),
         }
     }
 
@@ -487,6 +500,8 @@ impl ClipMask {
         if !self.alpha.is_empty() || self.is_empty() {
             return;
         }
+        self.solid = None;
+        self.solid_rows.clear();
         let w = self.width;
         let h = self.height;
         let bx0 = self.bbox[0].max(window[0]).min(w);
@@ -605,6 +620,87 @@ impl ClipMask {
         self.alpha[ly * self.mask_w + lx]
     }
 
+    /// Columns `[x0, x1)` of row `y` where a rectangular clip has `alpha_at` exactly 1.
+    /// Bitmap clips return `None`: their coverage-1 interior is `solid_x_range`.
+    pub fn rect_full_cover_x(&self, y: usize) -> Option<(usize, usize)> {
+        if !self.alpha.is_empty() {
+            return None;
+        }
+        let [rx0, ry0, rx1, ry1] = self.rect?;
+        let py = y as f64;
+        let cy = (ry1.min(py + 1.0) - ry0.max(py)).clamp(0.0, 1.0);
+        if cy < 1.0 {
+            return None;
+        }
+        let full = |x: usize| -> bool {
+            let px = x as f64;
+            let cx = (rx1.min(px + 1.0) - rx0.max(px)).clamp(0.0, 1.0);
+            cx >= 1.0
+        };
+        let mut x0 = if rx0 <= 0.0 {
+            0
+        } else {
+            (rx0.ceil() as usize).min(self.width)
+        };
+        if x0 > 0 && full(x0 - 1) {
+            x0 -= 1;
+        }
+        while x0 < self.width && !full(x0) {
+            x0 += 1;
+        }
+        let mut x1 = if rx1 <= 0.0 {
+            0
+        } else {
+            (rx1.floor() as usize).min(self.width)
+        };
+        while x1 < self.width && full(x1) {
+            x1 += 1;
+        }
+        while x1 > x0 && !full(x1 - 1) {
+            x1 -= 1;
+        }
+        if x0 < x1 {
+            Some((x0, x1))
+        } else {
+            None
+        }
+    }
+
+    /// Coverage-1 column range `[x0, x1)` on row `y`, if this clip recorded one.
+    #[inline(always)]
+    pub fn solid_x_range(&self, y: usize) -> Option<(usize, usize)> {
+        if let Some([sx0, sy0, sx1, sy1]) = self.solid {
+            if y >= sy0 && y < sy1 && sx0 < sx1 {
+                return Some((sx0, sx1));
+            }
+        }
+        if self.solid_rows.is_empty() || y < self.origin_y {
+            return None;
+        }
+        let ly = y - self.origin_y;
+        if ly >= self.solid_rows.len() {
+            return None;
+        }
+        let (a, b) = self.solid_rows[ly];
+        if a < b {
+            Some((a as usize, b as usize))
+        } else {
+            None
+        }
+    }
+
+    /// True when pixel `(x, y)` lies inside a recorded coverage-1 interior.
+    #[inline(always)]
+    pub fn solid_contains(&self, x: usize, y: usize) -> bool {
+        matches!(self.solid_x_range(y), Some((x0, x1)) if x >= x0 && x < x1)
+    }
+
+    /// True when every pixel of the half-open span `[x0, x1) × {y}` has clip coverage 1.
+    #[inline(always)]
+    pub fn solid_span(&self, x0: usize, x1: usize, y: usize) -> bool {
+        matches!(self.solid_x_range(y), Some((sx0, sx1)) if x0 >= sx0 && x1 <= sx1)
+    }
+
     #[inline(always)]
     pub fn alpha_at_idx(&self, idx: usize) -> f32 {
         if self.width == 0 {
@@ -649,6 +745,8 @@ impl ClipMask {
                 bbox: [0, 0, 0, 0],
                 row_x0: Vec::new(),
                 row_x1: Vec::new(),
+                solid: None,
+                solid_rows: Vec::new(),
             });
         }
         if self.alpha.is_empty() {
@@ -676,6 +774,21 @@ impl ClipMask {
             return Some(Self::from_rect(gw, gh, [0.0, 0.0, 0.0, 0.0]));
         }
         let fully_in_bounds = ix0 == ox && iy0 == oy && ix1 == ox + gw && iy1 == oy + gh;
+        if fully_in_bounds && (!self.solid_rows.is_empty() || self.solid.is_some()) {
+            let mut all_solid = true;
+            for py in oy..oy + gh {
+                match self.solid_x_range(py) {
+                    Some((sx0, sx1)) if sx0 <= ox && sx1 >= ox + gw => {}
+                    _ => {
+                        all_solid = false;
+                        break;
+                    }
+                }
+            }
+            if all_solid {
+                return None;
+            }
+        }
         if fully_in_bounds {
             let mut all_one = true;
             'check: for py in iy0..iy1 {
@@ -742,6 +855,36 @@ impl ClipMask {
         } else {
             [0, 0, 0, 0]
         };
+        // Keep the coverage-1 interior, moved into the crop's own pixel grid.
+        let solid = self.solid.and_then(|[sx0, sy0, sx1, sy1]| {
+            let x0 = sx0.saturating_sub(ox).min(gw);
+            let y0 = sy0.saturating_sub(oy).min(gh);
+            let x1 = sx1.saturating_sub(ox).min(gw);
+            let y1 = sy1.saturating_sub(oy).min(gh);
+            if sx1 <= ox || sy1 <= oy || sx0 >= ox + gw || sy0 >= oy + gh {
+                return None;
+            }
+            (x1 >= x0 + 4 && y1 >= y0 + 4).then_some([x0, y0, x1, y1])
+        });
+        let mut solid_rows = Vec::new();
+        if solid.is_none() && !self.solid_rows.is_empty() {
+            solid_rows = vec![(0u32, 0u32); ch];
+            let mut any = false;
+            for dy in 0..ch {
+                let py = iy0 + dy;
+                if let Some((sx0, sx1)) = self.solid_x_range(py) {
+                    let a = sx0.max(ix0).saturating_sub(ox);
+                    let b = sx1.min(ix1).saturating_sub(ox);
+                    if b >= a + 4 && a < gw && b <= gw {
+                        solid_rows[dy] = (a as u32, b as u32);
+                        any = true;
+                    }
+                }
+            }
+            if !any {
+                solid_rows.clear();
+            }
+        }
         Some(Self {
             width: gw,
             height: gh,
@@ -754,6 +897,8 @@ impl ClipMask {
             bbox,
             row_x0,
             row_x1,
+            solid,
+            solid_rows,
         })
     }
 }

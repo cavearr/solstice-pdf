@@ -71,7 +71,13 @@ fn decode_one(
 ) -> Result<Vec<u8>> {
     match name {
         b"FlateDecode" | b"Fl" => {
+            #[cfg(feature = "trace")]
+            let _trace_inf = crate::trace::Phase::new("flate: inflate");
             let decoded = flate::inflate_zlib(input, max_out)?;
+            #[cfg(feature = "trace")]
+            drop(_trace_inf);
+            #[cfg(feature = "trace")]
+            let _trace_pred = crate::trace::Phase::new("flate: predictor");
             apply_parms_predictor(decoded, parms, max_out)
         }
         b"ASCIIHexDecode" | b"AHx" => ascii::decode_ascii_hex(input, max_out),

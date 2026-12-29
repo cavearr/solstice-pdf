@@ -254,7 +254,6 @@ pub fn paint_shading(
     }
 }
 
-#[inline(always)]
 fn pixel_cov(
     px: usize,
     py: usize,
@@ -1130,16 +1129,16 @@ fn paint_type3(
     let eps_a = 1e-12 * scale2;
     let inv_2a = if a.abs() >= eps_a { 1.0 / (2.0 * a) } else { 0.0 };
 
-    // Parallel multi-core Type 3 radial shading for large regions (including non-isolated groups & SoftMask radial shadings!)
+    // Parallel multi-core Type 3 radial shading for large regions (including non-isolated groups,
+    // soft masks, and blend modes other than Normal). Knockout stays on the serial path.
     if let Some(ref tbl) = lut {
         if bw.saturating_mul(bh) >= 32_768
             && bh >= 16
             && !surface.knockout
-            && mode == BlendMode::Normal
             && crate::pool::available_threads() >= 2
         {
             surface.ensure_bg();
-            if !surface.isolated {
+            if !surface.isolated || mode != BlendMode::Normal {
                 surface.promote_to_f32();
             }
             let is_rgb8 = surface.rgb8.is_some();
@@ -1165,59 +1164,209 @@ fn paint_type3(
             let bx1 = bbox[2];
             let by0 = bbox[1];
             let by1 = bbox[3];
-            crate::pool::parallel_for(nb, |tid| {
-                let ry0 = by0 + tid * rpb;
-                let ry1 = (ry0 + rpb).min(by1);
-                let write_p = |idx: usize, rgb: [f32; 3], cov: f32| {
+            // Axis-aligned inverse: sx depends on x and sy on y, with the same association as
+            // `Matrix::transform` (`(a*x + c*y) + e`). Cross terms stay in the tables so a
+            // signed zero in `b` or `c` still matches the per-pixel transform.
+            let axis_aligned = inv.0[1] == 0.0 && inv.0[2] == 0.0;
+            let no_bbox_bg = sh_bbox.is_none() && bg_rgb.is_none();
+            let mut col_ax = Vec::new();
+            let mut col_bx = Vec::new();
+            let mut row_cy = Vec::new();
+            let mut row_dy = Vec::new();
+            if axis_aligned {
+                col_ax.resize(bw, 0.0);
+                col_bx.resize(bw, 0.0);
+                row_cy.resize(bh, 0.0);
+                row_dy.resize(bh, 0.0);
+                for (i, px) in (bx0..bx1).enumerate() {
+                    let x = px as f64 + 0.5;
+                    col_ax[i] = inv.0[0] * x;
+                    col_bx[i] = inv.0[1] * x;
+                }
+                for (j, py) in (by0..by1).enumerate() {
+                    let y = py as f64 + 0.5;
+                    row_cy[j] = inv.0[2] * y;
+                    row_dy[j] = inv.0[3] * y;
+                }
+            }
+            let inv_e = inv.0[4];
+            let inv_f = inv.0[5];
+            // Concentric radial with a point start and unit end circle: the quadratic root is the
+            // distance from the common centre. Extend clamps that distance into the colour domain.
+            let concentric_unit = dx == 0.0
+                && dy == 0.0
+                && cx0 == cx1
+                && cy0 == cy1
+                && r0 == 0.0
+                && r1 == 1.0
+                && ext0
+                && ext1
+                && no_bbox_bg;
+            // Fat LTO still leaves the per-pixel Type 3 write as a real call. Keep the same
+            // arithmetic, but force it into the paint loop so each covered pixel does not pay
+            // that call, the same way the isolated f32 nearest blit stopped calling `write_px`.
+            #[inline(always)]
+            #[allow(clippy::too_many_arguments)]
+            fn write_type3_pixel(
+                idx: usize,
+                rgb: [f32; 3],
+                cov: f32,
+                mode: BlendMode,
+                opacity: f32,
+                smask: Option<&SoftMask>,
+                surf_ptr: usize,
+                gs_ptr: usize,
+                ga_ptr: usize,
+                is_rgb8: bool,
+                premul: bool,
+            ) {
+                // Non-Normal modes follow `Surface::composite_pixel`: same alpha product,
+                // blend, clamps, and group shape/alpha updates as the serial shading path.
+                if mode != BlendMode::Normal {
                     let f_s = cov.clamp(0.0, 1.0);
-                    if gs_ptr != 0 {
-                        unsafe {
-                            let gs = &mut *(gs_ptr as *mut f32).add(idx);
-                            *gs = *gs + f_s - *gs * f_s;
-                        }
+                    if f_s <= 0.0 {
+                        return;
                     }
                     let mut q_s = opacity.clamp(0.0, 1.0);
                     if let Some(sm) = smask {
                         q_s *= sm.sample_idx(idx);
                     }
-                    let a_s = (f_s * q_s).clamp(0.0, 1.0);
-                    if a_s <= 1e-6 {
+                    let a_s = f_s * q_s;
+                    if a_s <= 0.0 {
                         return;
                     }
-                    if is_rgb8 {
-                        unsafe {
-                            let sl = std::slice::from_raw_parts_mut(
-                                (surf_ptr as *mut u8).add(idx * 3),
-                                3,
-                            );
-                            crate::render::blend::blend_rgb8_pixel(sl, rgb[0], rgb[1], rgb[2], a_s);
+                    unsafe {
+                        let d = &mut *(surf_ptr as *mut [f32; 4]).add(idx);
+                        let dst = *d;
+                        let a_b = dst[3];
+                        let a_r = a_b + a_s - a_b * a_s;
+                        if a_r <= 1e-7 {
+                            return;
                         }
-                    } else {
-                        unsafe {
-                            let d = &mut *(surf_ptr as *mut [f32; 4]).add(idx);
-                            crate::render::blend::blend_f32_pixel(d, rgb, a_s, premul);
-                            if ga_ptr != 0 {
-                                let ga = &mut *(ga_ptr as *mut f32).add(idx);
-                                *ga = *ga + a_s - *ga * a_s;
-                            }
+                        let blended = if a_b <= 1e-7 {
+                            rgb
+                        } else {
+                            crate::render::blend::blend_rgb(mode, [dst[0], dst[1], dst[2]], rgb)
+                        };
+                        let inv_ar = 1.0 / a_r;
+                        let k_b = (1.0 - a_s) * a_b;
+                        let k_s_plain = (1.0 - a_b) * a_s;
+                        let k_s_blend = a_b * a_s;
+                        *d = [
+                            ((k_b * dst[0] + k_s_plain * rgb[0] + k_s_blend * blended[0]) * inv_ar)
+                                .clamp(0.0, 1.0),
+                            ((k_b * dst[1] + k_s_plain * rgb[1] + k_s_blend * blended[1]) * inv_ar)
+                                .clamp(0.0, 1.0),
+                            ((k_b * dst[2] + k_s_plain * rgb[2] + k_s_blend * blended[2]) * inv_ar)
+                                .clamp(0.0, 1.0),
+                            a_r.clamp(0.0, 1.0),
+                        ];
+                        if gs_ptr != 0 {
+                            let gs = &mut *(gs_ptr as *mut f32).add(idx);
+                            *gs = *gs + f_s - *gs * f_s;
+                        }
+                        if ga_ptr != 0 {
+                            let ga = &mut *(ga_ptr as *mut f32).add(idx);
+                            *ga = *ga + a_s - *ga * a_s;
                         }
                     }
-                };
+                    return;
+                }
+                let f_s = cov.clamp(0.0, 1.0);
+                if gs_ptr != 0 {
+                    unsafe {
+                        let gs = &mut *(gs_ptr as *mut f32).add(idx);
+                        *gs = *gs + f_s - *gs * f_s;
+                    }
+                }
+                let mut q_s = opacity.clamp(0.0, 1.0);
+                if let Some(sm) = smask {
+                    q_s *= sm.sample_idx(idx);
+                }
+                let a_s = (f_s * q_s).clamp(0.0, 1.0);
+                if a_s <= 1e-6 {
+                    return;
+                }
+                if is_rgb8 {
+                    unsafe {
+                        let sl = std::slice::from_raw_parts_mut(
+                            (surf_ptr as *mut u8).add(idx * 3),
+                            3,
+                        );
+                        crate::render::blend::blend_rgb8_pixel(sl, rgb[0], rgb[1], rgb[2], a_s);
+                    }
+                } else {
+                    unsafe {
+                        let d = &mut *(surf_ptr as *mut [f32; 4]).add(idx);
+                        crate::render::blend::blend_f32_pixel(d, rgb, a_s, premul);
+                        if ga_ptr != 0 {
+                            let ga = &mut *(ga_ptr as *mut f32).add(idx);
+                            *ga = *ga + a_s - *ga * a_s;
+                        }
+                    }
+                }
+            }
+            crate::pool::parallel_for(nb, |tid| {
+                let ry0 = by0 + tid * rpb;
+                let ry1 = (ry0 + rpb).min(by1);
                 for py in ry0..ry1 {
                     let srow = py * w;
                     let fy = py as f64 + 0.5;
+                    let row_j = py - by0;
                     for px in bx0..bx1 {
                         let cov = pixel_cov(px, py, w, path_mask, clip);
                         if cov <= 0.0 {
                             continue;
                         }
-                        let (sx, sy) = inv.transform(px as f64 + 0.5, fy);
-                        if let Some(bb) = sh_bbox {
-                            if sx < bb[0] || sx > bb[2] || sy < bb[1] || sy > bb[3] {
-                                if let Some(bg) = bg_rgb {
-                                    write_p(srow + px, bg, cov);
+                        let (sx, sy) = if axis_aligned {
+                            let col_i = px - bx0;
+                            (
+                                (col_ax[col_i] + row_cy[row_j]) + inv_e,
+                                (col_bx[col_i] + row_dy[row_j]) + inv_f,
+                            )
+                        } else {
+                            inv.transform(px as f64 + 0.5, fy)
+                        };
+                        if concentric_unit {
+                            let px0 = sx - cx0;
+                            let py0 = sy - cy0;
+                            let radius = (px0 * px0 + py0 * py0).sqrt();
+                            let s = if radius > 1.0 { 1.0 } else { radius };
+                            write_type3_pixel(
+                                srow + px,
+                                sample_lut3(tbl, s),
+                                cov,
+                                mode,
+                                opacity,
+                                smask,
+                                surf_ptr,
+                                gs_ptr,
+                                ga_ptr,
+                                is_rgb8,
+                                premul,
+                            );
+                            continue;
+                        }
+                        if !no_bbox_bg {
+                            if let Some(bb) = sh_bbox {
+                                if sx < bb[0] || sx > bb[2] || sy < bb[1] || sy > bb[3] {
+                                    if let Some(bg) = bg_rgb {
+                                        write_type3_pixel(
+                                            srow + px,
+                                            bg,
+                                            cov,
+                                            mode,
+                                            opacity,
+                                            smask,
+                                            surf_ptr,
+                                            gs_ptr,
+                                            ga_ptr,
+                                            is_rgb8,
+                                            premul,
+                                        );
+                                    }
+                                    continue;
                                 }
-                                continue;
                             }
                         }
                         let px0 = sx - cx0;
@@ -1253,25 +1402,83 @@ fn paint_type3(
                             }
                         };
                         let Some(s) = s_opt else {
-                            if let Some(bg) = bg_rgb {
-                                write_p(srow + px, bg, cov);
+                            if !no_bbox_bg {
+                                if let Some(bg) = bg_rgb {
+                                    write_type3_pixel(
+                                        srow + px,
+                                        bg,
+                                        cov,
+                                        mode,
+                                        opacity,
+                                        smask,
+                                        surf_ptr,
+                                        gs_ptr,
+                                        ga_ptr,
+                                        is_rgb8,
+                                        premul,
+                                    );
+                                }
                             }
                             continue;
                         };
                         let s_clamped = if s < 0.0 {
                             if ext0 { 0.0 } else {
-                                if let Some(bg) = bg_rgb { write_p(srow + px, bg, cov); }
+                                if !no_bbox_bg {
+                                    if let Some(bg) = bg_rgb {
+                                        write_type3_pixel(
+                                            srow + px,
+                                            bg,
+                                            cov,
+                                            mode,
+                                            opacity,
+                                            smask,
+                                            surf_ptr,
+                                            gs_ptr,
+                                            ga_ptr,
+                                            is_rgb8,
+                                            premul,
+                                        );
+                                    }
+                                }
                                 continue;
                             }
                         } else if s > 1.0 {
                             if ext1 { 1.0 } else {
-                                if let Some(bg) = bg_rgb { write_p(srow + px, bg, cov); }
+                                if !no_bbox_bg {
+                                    if let Some(bg) = bg_rgb {
+                                        write_type3_pixel(
+                                            srow + px,
+                                            bg,
+                                            cov,
+                                            mode,
+                                            opacity,
+                                            smask,
+                                            surf_ptr,
+                                            gs_ptr,
+                                            ga_ptr,
+                                            is_rgb8,
+                                            premul,
+                                        );
+                                    }
+                                }
                                 continue;
                             }
                         } else {
                             s
                         };
-                        write_p(srow + px, sample_lut3(tbl, s_clamped), cov);
+                        write_type3_pixel(
+                            srow + px,
+                            sample_lut3(tbl, s_clamped),
+                            cov,
+                            mode,
+                            opacity,
+                            smask,
+                            surf_ptr,
+                            gs_ptr,
+                            ga_ptr,
+                            is_rgb8,
+                            premul,
+                        );
                     }
                 }
             });

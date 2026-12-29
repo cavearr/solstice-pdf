@@ -15,8 +15,9 @@ use crate::render::path::{
     dash_subpaths, flatten_path, flatten_path_into, stroke_to_polygons, Path, PathOp, Subpath,
 };
 use crate::render::raster::{
-    accumulate_stroke_ops_batch, dda_hairline_segment, fill_rect_fast, fill_subpaths_micro_direct,
-    fill_surface_solid, flush_clip_pending_fill, intersect_clip_mask, rasterize_subpaths,
+    accumulate_stroke_ops_batch, coverage_axis_rect, dda_hairline_segment, fill_rect_fast,
+    fill_subpaths_micro_direct, fill_surface_solid, flush_clip_pending_fill, intersect_clip_mask,
+    rasterize_subpaths,
     rasterize_subpaths_analytical, rasterize_subpaths_exact, reduce_and_blend_stroke_rgb8,
     reduce_stroke_buffers_to_mask, stroke_oriented_segment_fast,
     stroke_path_ops_parallel_analytical, stroke_subpaths_parallel_analytical, ClipScratch,
@@ -404,8 +405,7 @@ impl<'a> Interpreter<'a> {
                 }
             }
             if chunks.len() == 1 {
-                interp.preparse_invoked_fonts(&chunks[0], &page.resources);
-                interp.predecode_invoked_images(&chunks[0], &page.resources);
+                interp.prepare_page_fonts_and_images(&chunks[0], &page.resources);
                 interp.execute_stream(&chunks[0], &page.resources)?;
             } else if chunks.len() >= 2 {
                 interp.preparse_invoked_fonts(&chunks[0], &page.resources);
@@ -414,8 +414,7 @@ impl<'a> Interpreter<'a> {
         } else {
             let mut chunks = doc.read_page_content_chunks(page, 1536 * 1024 * 1024)?;
             if chunks.len() == 1 {
-                interp.preparse_invoked_fonts(&chunks[0], &page.resources);
-                interp.predecode_invoked_images(&chunks[0], &page.resources);
+                interp.prepare_page_fonts_and_images(&chunks[0], &page.resources);
                 interp.execute_stream(&chunks[0], &page.resources)?;
             } else if chunks.len() >= 2 {
                 interp.preparse_invoked_fonts(&chunks[0], &page.resources);
@@ -894,6 +893,45 @@ impl<'a> Interpreter<'a> {
                                 let full_y_op = op >= 0.9999 && cov_y >= 0.9999;
                                 let y_op = cov_y * op;
                                 if full_y_op {
+                                    // Inside a proven coverage-1 interior the clip multiply is a no-op.
+                                    if let Some((sx0, sx1)) = cl.solid_x_range(py) {
+                                        let mid0 = r_lo.max(sx0).max(ix0_full);
+                                        let mid1 = r_hi.min(sx1).min(ix1_full);
+                                        if mid0 < mid1 {
+                                            let paint = |px: usize, row_slice: &mut [u8]| {
+                                                let ca = cl.alpha[(py - cl.origin_y) * cl.mask_w + (px - cl.origin_x)];
+                                                if ca <= 1e-6 {
+                                                    return;
+                                                }
+                                                let o = (px - bx0) * 3;
+                                                if px >= ix0_full && px < ix1_full {
+                                                    if ca >= 0.9999 {
+                                                        row_slice[o] = sr_u8;
+                                                        row_slice[o + 1] = sg_u8;
+                                                        row_slice[o + 2] = sb_u8;
+                                                    } else {
+                                                        blend_rgb8_pixel(&mut row_slice[o..o + 3], rgb[0], rgb[1], rgb[2], ca);
+                                                    }
+                                                } else {
+                                                    let cov_x = ((px as f64 + 1.0).min(erx1) - (px as f64).max(erx0)).clamp(0.0, 1.0) as f32;
+                                                    let a_s = cov_x * ca;
+                                                    if a_s > 1e-6 {
+                                                        blend_rgb8_pixel(&mut row_slice[o..o + 3], rgb[0], rgb[1], rgb[2], a_s);
+                                                    }
+                                                }
+                                            };
+                                            for px in r_lo..mid0 {
+                                                paint(px, row_slice);
+                                            }
+                                            let o0 = (mid0 - bx0) * 3;
+                                            let o1 = (mid1 - bx0) * 3;
+                                            crate::render::blend::fill_rgb8_slice(&mut row_slice[o0..o1], sr_u8, sg_u8, sb_u8);
+                                            for px in mid1..r_hi {
+                                                paint(px, row_slice);
+                                            }
+                                            continue;
+                                        }
+                                    }
                                     for (i, &ca) in cl_row.iter().enumerate() {
                                         if ca <= 1e-6 { continue; }
                                         let px = r_lo + i;
@@ -1115,13 +1153,17 @@ impl<'a> Interpreter<'a> {
                                         vis_w * 3,
                                     )
                                 };
-                                for (dc, &c8) in cov_row.iter().enumerate() {
-                                    if c8 == 0 { continue; }
-                                    let mut a_s = (c8 as f32 * INV255 * op).clamp(0.0, 1.0);
-                                    if let Some(cl) = cl_ref {
-                                        a_s *= cl.alpha_at(*dx_lo + dc, py);
-                                        if a_s <= 1e-6 { continue; }
-                                    }
+                                    for (dc, &c8) in cov_row.iter().enumerate() {
+                                        if c8 == 0 { continue; }
+                                        let mut a_s = (c8 as f32 * INV255 * op).clamp(0.0, 1.0);
+                                        if let Some(cl) = cl_ref {
+                                            let px = *dx_lo + dc;
+                                            let inside = cl.solid_contains(px, py);
+                                            if !inside {
+                                                a_s *= cl.alpha_at(px, py);
+                                            }
+                                            if a_s <= 1e-6 { continue; }
+                                        }
                                     let o = dc * 3;
                                     if a_s >= 0.99999 {
                                         dst_row[o] = sr_u8;
@@ -4852,10 +4894,16 @@ impl<'a> Interpreter<'a> {
                             (i, s)
                         };
                         let mkey = (font_uid, key_id, sx_q, sy_q, sub_x, sub_y);
-                        let can_batch = interp.surface.rgb8.is_some()
+                        // RGB8 pages and isolated float group surfaces both keep painter's order
+                        // in `fill_batch`; cold glyph masks are rasterized in parallel at flush.
+                        let on_group = interp.surface.rgb8.is_none()
                             && interp.surface.isolated
                             && !interp.surface.knockout
                             && interp.spec.is_none();
+                        let can_batch = interp.surface.isolated
+                            && !interp.surface.knockout
+                            && interp.spec.is_none()
+                            && (interp.surface.rgb8.is_some() || on_group);
                         let surf_px = interp.surface.width.saturating_mul(interp.surface.height);
 
                         if let Some(cached) = interp.cache.glyph_masks.get(&mkey).cloned() {
@@ -4876,7 +4924,7 @@ impl<'a> Interpreter<'a> {
                                     .max(bbox[0] as i64)
                                     .min(bbox[2] as i64) as usize;
                                 if dy_lo < dy_hi && dx_lo < dx_hi {
-                                    if can_batch && (!interp.fill_batch.is_empty() || surf_px >= 2_000_000) {
+                                    if can_batch && (on_group || !interp.fill_batch.is_empty() || surf_px >= 2_000_000) {
                                         interp.fill_batch.push(BandCmd::GlyphBlit {
                                             mask: gmask,
                                             gx0,
@@ -5007,8 +5055,8 @@ impl<'a> Interpreter<'a> {
                                     }
                                 }
                             }
-                        } else if can_batch && (surf_px >= 1_800_000 || !interp.fill_batch.is_empty()) {
-                            // Cold glyph miss on RGB8 page: defer rasterization to Stage 0 of `flush_fill_batch()`
+                        } else if can_batch && (on_group || surf_px >= 1_800_000 || !interp.fill_batch.is_empty()) {
+                            // Cold glyph miss: defer rasterization to Stage 0 of `flush_fill_batch()`
                             // so all unique cold glyphs rasterize in parallel across all 10 CPU cores!
                             let job_idx = if let Some(&existing) = interp.pending_glyph_idx.get(&mkey) {
                                 existing
@@ -5989,6 +6037,41 @@ impl<'a> Interpreter<'a> {
                 return;
             }
         }
+        // Non-isolated groups cannot take the isolated rectangle path, but an axis-aligned
+        // rectangle still has pixel-area coverage. The group blend stays in `fill_surface_solid`.
+        if !self.surface.isolated
+            && !self.surface.knockout
+            && self.surface.rgb8.is_none()
+            && self.state.fill_pattern.is_none()
+            && self.path.ops.len() <= 6
+        {
+            if let Some([rx0, ry0, rx1, ry1]) =
+                extract_axis_aligned_rect(&self.path, self.state.ctm)
+            {
+                self.surface.ensure_bg();
+                if let Some(mask) = coverage_axis_rect(
+                    self.surface.width,
+                    self.surface.height,
+                    bbox,
+                    rx0,
+                    ry0,
+                    rx1,
+                    ry1,
+                ) {
+                    let rgb = self.state.fill_rgb();
+                    fill_surface_solid(
+                        &mut self.surface,
+                        &mask,
+                        rgb,
+                        self.state.fill_alpha,
+                        self.state.blend_mode,
+                        self.state.clip.as_deref(),
+                        self.state.soft_mask.as_deref(),
+                    );
+                }
+                return;
+            }
+        }
         self.surface.ensure_bg();
 
         // Reuse `self.flat_scratch` to eliminate 1M+ `Vec<Subpath>` heap allocs in `abismo`!
@@ -6781,7 +6864,579 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// Luminosity soft mask whose group paints a single opaque DeviceGray image, nearest-neighbour.
+    /// Returns `None` when the group is anything else, so the caller renders `/G` normally.
+    fn luminosity_mask_from_gray_image(
+        &mut self,
+        g_stream: &PdfStream,
+        parent_res: &PdfObj,
+        ox: usize,
+        oy: usize,
+        cw: usize,
+        ch: usize,
+        bc: [f32; 3],
+        g_isolated: bool,
+    ) -> Option<Vec<f32>> {
+        if g_stream.obj_num != 0 && self.active_forms.contains(&g_stream.obj_num) {
+            return None;
+        }
+        #[cfg(feature = "trace")]
+        let _trace_gray = crate::trace::Phase::new("softmask: gray image");
+        let body = self.doc.decode_stream(g_stream, 1 << 20).ok()?;
+        let mut lex = Lexer::new(&body, 0);
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        let mut nums: Vec<f64> = Vec::new();
+        let mut cm: Option<[f64; 6]> = None;
+        let mut image_name: Option<Vec<u8>> = None;
+        let mut saw_q = false;
+        let mut saw_q_end = false;
+        let mut saw_gs = false;
+        let mut saw_ri = false;
+        while let Some(tok) = next_content_token(&mut lex) {
+            match tok {
+                ContentToken::Obj(PdfObj::Name(n)) => names.push(n),
+                ContentToken::Obj(PdfObj::Int(v)) => nums.push(v as f64),
+                ContentToken::Obj(PdfObj::Real(v)) => nums.push(v),
+                ContentToken::Op(op) => match op {
+                    b"q" if !saw_q && cm.is_none() && image_name.is_none() => saw_q = true,
+                    b"gs" if !saw_gs && names.len() == 1 && image_name.is_none() => {
+                        saw_gs = true;
+                        let gs_name = names.pop()?;
+                        if !self.extgstate_is_neutral(g_stream, parent_res, &gs_name) {
+                            return None;
+                        }
+                    }
+                    // `/Intent ri` does not change DeviceGray samples. The mask group may still
+                    // name a rendering intent before painting its single gray image.
+                    b"ri" if names.len() == 1
+                        && nums.is_empty()
+                        && image_name.is_none()
+                        && matches!(
+                            names[0].as_slice(),
+                            b"Perceptual"
+                                | b"RelativeColorimetric"
+                                | b"AbsoluteColorimetric"
+                                | b"Saturation"
+                        ) =>
+                    {
+                        names.clear();
+                        saw_ri = true;
+                    }
+                    b"cm" if cm.is_none() && nums.len() == 6 && image_name.is_none() => {
+                        cm = Some([nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]]);
+                        nums.clear();
+                    }
+                    b"Do" if image_name.is_none() && names.len() == 1 && nums.is_empty() => {
+                        image_name = names.pop();
+                    }
+                    b"Q" if saw_q && !saw_q_end && image_name.is_some() => saw_q_end = true,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        if !nums.is_empty() || !names.is_empty() || saw_q != saw_q_end {
+            return None;
+        }
+        // At the pasar side the full `/G` render of these small mask crops is already cheap.
+        // The gray shortcut pays off once the crop is large, as on `ampliar`.
+        if saw_ri && cw.saturating_mul(ch) < 250_000 {
+            return None;
+        }
+        let image_name = image_name?;
+        let cm = cm?;
+        if cm[1].abs() >= 1e-6 || cm[2].abs() >= 1e-6 || cm[0].abs() < 1e-9 || cm[3].abs() < 1e-9 {
+            return None;
+        }
+
+        let form_res = dict_get(&g_stream.dict, b"Resources").and_then(|r| self.doc.resolve_arc(r).ok());
+        let res: &PdfObj = form_res.as_deref().unwrap_or(parent_res);
+        let xo = res.dict_get(b"XObject").and_then(|o| self.doc.resolve_arc(o).ok())?;
+        let img_obj = xo.dict_get(&image_name)?;
+        let img = self.doc.resolve(img_obj).ok()?;
+        let st = img.as_stream()?;
+        if dict_get(&st.dict, b"Subtype").and_then(|o| o.as_name()) != Some(b"Image") {
+            return None;
+        }
+        if dict_get(&st.dict, b"ImageMask").and_then(|o| o.as_bool()).unwrap_or(false)
+            || dict_get(&st.dict, b"SMask").is_some()
+            || dict_get(&st.dict, b"Mask").is_some()
+            || dict_get(&st.dict, b"Matte").is_some()
+            || dict_get(&st.dict, b"OC").is_some()
+        {
+            return None;
+        }
+        let bpc = dict_get(&st.dict, b"BitsPerComponent")
+            .and_then(|o| self.doc.resolve_i64(o))
+            .unwrap_or(8);
+        if bpc != 8 {
+            return None;
+        }
+        let cs_name = dict_get(&st.dict, b"ColorSpace")
+            .or_else(|| dict_get(&st.dict, b"CS"))
+            .and_then(|o| self.doc.resolve(o).ok())
+            .and_then(|o| o.as_name().map(|n| n.to_vec()));
+        if cs_name.as_deref() != Some(b"DeviceGray") {
+            return None;
+        }
+        if let Some(dec) = dict_get(&st.dict, b"Decode").or_else(|| dict_get(&st.dict, b"D")) {
+            let arr = self.doc.resolve(dec).ok()?;
+            let a = arr.as_array()?;
+            if a.len() != 2 {
+                return None;
+            }
+            let d0 = self.doc.resolve_f64(&a[0])?;
+            let d1 = self.doc.resolve_f64(&a[1])?;
+            if d0.abs() > 1e-6 || (d1 - 1.0).abs() > 1e-6 {
+                return None;
+            }
+        }
+        let iw = dict_get(&st.dict, b"Width").and_then(|o| self.doc.resolve_i64(o))? as usize;
+        let ih = dict_get(&st.dict, b"Height").and_then(|o| self.doc.resolve_i64(o))? as usize;
+        if iw == 0 || ih == 0 || iw.saturating_mul(ih) > 16_000_000 {
+            return None;
+        }
+
+        let mut ctm = self.state.ctm;
+        ctm.0[4] -= ox as f64;
+        ctm.0[5] -= oy as f64;
+        if let Some(m) = read_form_matrix_opt(self.doc, g_stream) {
+            ctm = ctm.concat(m);
+        }
+        // Same bbox clip `render_form_body` installs on the cropped mask surface.
+        let clip = if let Some(bb) = read_form_bbox(self.doc, g_stream) {
+            let (ax, ay) = ctm.transform(bb[0], bb[1]);
+            let (bx, by) = ctm.transform(bb[2], bb[3]);
+            let rect = [ax.min(bx), ay.min(by), ax.max(bx), ay.max(by)];
+            let noop = rect[0] <= 1e-4
+                && rect[1] <= 1e-4
+                && rect[2] >= cw as f64 - 1e-4
+                && rect[3] >= ch as f64 - 1e-4;
+            if noop {
+                None
+            } else {
+                Some(ClipMask::from_rect(cw, ch, rect))
+            }
+        } else {
+            None
+        };
+        ctm = ctm.concat(Matrix(cm));
+        if ctm.0[1].abs() >= 1e-6 || ctm.0[2].abs() >= 1e-6 {
+            return None;
+        }
+        let inv = ctm.invert()?;
+
+        let p0 = ctm.transform(0.0, 0.0);
+        let p1 = ctm.transform(1.0, 0.0);
+        let p2 = ctm.transform(1.0, 1.0);
+        let p3 = ctm.transform(0.0, 1.0);
+        let min_x = p0.0.min(p1.0).min(p2.0).min(p3.0);
+        let max_x = p0.0.max(p1.0).max(p2.0).max(p3.0);
+        let min_y = p0.1.min(p1.1).min(p2.1).min(p3.1);
+        let max_y = p0.1.max(p1.1).max(p2.1).max(p3.1);
+        let cb = clip.as_ref().map(|c| c.bbox).unwrap_or([0, 0, cw, ch]);
+        let x0 = (min_x.floor().max(0.0) as usize).max(cb[0]).min(cb[2]);
+        let x1 = (max_x.ceil().max(0.0) as usize).min(cb[2]);
+        let y0 = (min_y.floor().max(0.0) as usize).max(cb[1]).min(cb[3]);
+        let y1 = (max_y.ceil().max(0.0) as usize).min(cb[3]);
+        if x0 >= x1 || y0 >= y1 {
+            return None;
+        }
+        let dst_w = x1 - x0;
+        let dst_h = y1 - y0;
+        // Same box-filter gate as `blit_image_impl`: axis-aligned and source larger than 1.5× dest.
+        let use_box = (iw > dst_w.saturating_mul(3) / 2 || ih > dst_h.saturating_mul(3) / 2)
+            && (iw as u64).saturating_mul(ih as u64) <= MAX_IMAGE_PIXELS;
+        // Scaled JPEG IDCT would change the samples the normal image path decodes.
+        let screen_w = (p1.0 - p0.0).hypot(p1.1 - p0.1);
+        let screen_h = (p3.0 - p0.0).hypot(p3.1 - p0.1);
+        let pixels = (iw as u64).saturating_mul(ih as u64);
+        let is_dct = dict_get(&st.dict, b"Filter")
+            .and_then(|o| self.doc.resolve(o).ok())
+            .map(|o| match o {
+                PdfObj::Name(n) => n == b"DCTDecode" || n == b"DCT",
+                PdfObj::Array(a) if a.len() == 1 => {
+                    matches!(a[0].as_name(), Some(b"DCTDecode" | b"DCT"))
+                }
+                _ => false,
+            })
+            .unwrap_or(false);
+        if is_dct && pixels >= 200_000 && iw >= 256 && ih >= 256 {
+            let ratio_x = iw as f64 / screen_w.max(1.0);
+            let ratio_y = ih as f64 / screen_h.max(1.0);
+            if ratio_x >= 2.0 && ratio_y >= 2.0 {
+                return None;
+            }
+        }
+
+        let data: Vec<u8> = if st.obj_num != 0 {
+            if let Some(hit) = self.cache.decoded_images.get(&(st.obj_num, 0)).cloned() {
+                // A converted cache entry (`bpc` / `cs_name`) is no longer raw DeviceGray samples.
+                if hit.bpc.is_none()
+                    && hit.cs_name.is_none()
+                    && hit.width == iw
+                    && hit.height == ih
+                    && hit.data.len() >= iw * ih
+                {
+                    hit.data.to_vec()
+                } else {
+                    return None;
+                }
+            } else if is_dct {
+                let raw = self.doc.stream_decrypted_bytes(st);
+                let ct = dict_get(&st.dict, b"DecodeParms")
+                    .and_then(|o| self.doc.resolve(o).ok())
+                    .and_then(|o| match o {
+                        PdfObj::Dict(_) => o
+                            .dict_get(b"ColorTransform")
+                            .and_then(|v| self.doc.resolve_i64(v)),
+                        PdfObj::Array(a) => a.iter().rev().find_map(|item| {
+                            self.doc.resolve_arc(item).ok().and_then(|d| {
+                                d.dict_get(b"ColorTransform")
+                                    .and_then(|v| self.doc.resolve_i64(v))
+                            })
+                        }),
+                        _ => None,
+                    });
+                let (dw, dh, nf, dec) =
+                    crate::filter::jpeg::decode_jpeg_scaled_with_ct(&raw, 0, ct, 64 * 1024 * 1024).ok()?;
+                if nf != 1 || dw != iw || dh != ih || dec.len() < iw * ih {
+                    return None;
+                }
+                dec
+            } else {
+                let row = iw;
+                let max_out = ih.saturating_mul(row + 4).saturating_add(65_536).min(64 * 1024 * 1024);
+                let dec = self.doc.decode_stream(st, max_out).ok()?;
+                if dec.len() < iw * ih {
+                    return None;
+                }
+                dec
+            }
+        } else {
+            return None;
+        };
+
+        let mut lut = [0.0f32; 256];
+        let mut tbl = [[0u8; 3]; 256];
+        for s in 0..256 {
+            let g = (s as f64 / 255.0) as f32;
+            lut[s] = g;
+            let u = (g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            tbl[s] = [u, u, u];
+        }
+        let outside = (0.3 * bc[0] + 0.59 * bc[1] + 0.11 * bc[2]).clamp(0.0, 1.0);
+        let mut alpha = vec![outside; cw * ch];
+        let clip_ref = clip.as_ref();
+        let mask_of = |rgb: [f32; 3], cov: f32| -> Option<f32> {
+            let a_s = cov.clamp(0.0, 1.0);
+            if a_s <= 1e-6 {
+                return None;
+            }
+            let mut p = if g_isolated {
+                [0.0, 0.0, 0.0, 0.0]
+            } else {
+                [bc[0], bc[1], bc[2], 1.0]
+            };
+            crate::render::blend::blend_f32_pixel(&mut p, rgb, a_s, false);
+            let a = p[3].clamp(0.0, 1.0);
+            let r = p[0] * a + bc[0] * (1.0 - a);
+            let g = p[1] * a + bc[1] * (1.0 - a);
+            let b = p[2] * a + bc[2] * (1.0 - a);
+            Some((0.3 * r + 0.59 * g + 0.11 * b).clamp(0.0, 1.0))
+        };
+        if use_box {
+            let mut box_x = Vec::with_capacity(dst_w);
+            let py_mid = y0 as f64 + 0.5;
+            for px in x0..x1 {
+                let (a0, _) = inv.transform(px as f64, py_mid);
+                let (a1, _) = inv.transform((px + 1) as f64, py_mid);
+                let span = (a1 - a0).abs();
+                let lo = a0.min(a1).clamp(0.0, 1.0);
+                let hi = a0.max(a1).clamp(0.0, 1.0);
+                if hi <= lo || span <= 1e-12 {
+                    box_x.push((0usize, 0usize, 1usize, 0.0f32));
+                } else {
+                    let frac = ((hi - lo) / span).clamp(0.0, 1.0) as f32;
+                    let i0 = ((lo * iw as f64).floor() as usize).min(iw - 1);
+                    let i1 = ((hi * iw as f64).ceil() as usize).clamp(1, iw);
+                    let i1 = i1.max(i0 + 1).min(iw);
+                    let step = ((i1 - i0) / 8).max(1);
+                    box_x.push((i0, i1, step, frac));
+                }
+            }
+            let box_x = &box_x;
+            let data = &data;
+            let tbl = &tbl;
+            crate::pool::parallel_chunks_mut(&mut alpha, cw, |py, row| {
+                if py < y0 || py >= y1 {
+                    return;
+                }
+                let (_, b0) = inv.transform(x0 as f64 + 0.5, py as f64);
+                let (_, b1) = inv.transform(x0 as f64 + 0.5, (py + 1) as f64);
+                let span = (b1 - b0).abs();
+                let lo = b0.min(b1).clamp(0.0, 1.0);
+                let hi = b0.max(b1).clamp(0.0, 1.0);
+                if hi <= lo || span <= 1e-12 {
+                    return;
+                }
+                let frac_y = ((hi - lo) / span).clamp(0.0, 1.0) as f32;
+                let iy0 = (((1.0 - hi) * ih as f64).floor() as usize).min(ih - 1);
+                let iy1 = (((1.0 - lo) * ih as f64).ceil() as usize).clamp(1, ih);
+                let iy1 = iy1.max(iy0 + 1).min(ih);
+                let step_y = ((iy1 - iy0) / 8).max(1);
+                for dx in 0..dst_w {
+                    let px = x0 + dx;
+                    let (ix0, ix1, step_x, frac_x) = box_x[dx];
+                    if ix0 >= ix1 {
+                        continue;
+                    }
+                    let clip_a = match clip_ref {
+                        Some(cl) => cl.alpha_at(px, py),
+                        None => 1.0,
+                    };
+                    if clip_a <= 0.0 {
+                        continue;
+                    }
+                    let (mut r_u, mut g_u, mut b_u, mut cnt_u) = (0u32, 0u32, 0u32, 0u32);
+                    let mut ey = iy0;
+                    while ey < iy1 {
+                        let roff = ey * iw;
+                        let mut ex = ix0;
+                        while ex < ix1 {
+                            let c = tbl[data[roff + ex] as usize];
+                            r_u += c[0] as u32;
+                            g_u += c[1] as u32;
+                            b_u += c[2] as u32;
+                            cnt_u += 1;
+                            ex += step_x;
+                        }
+                        ey += step_y;
+                    }
+                    if cnt_u > 0 {
+                        let half = cnt_u >> 1;
+                        const INV255: f32 = 1.0 / 255.0;
+                        let rgb = [
+                            ((r_u + half) / cnt_u) as u8 as f32 * INV255,
+                            ((g_u + half) / cnt_u) as u8 as f32 * INV255,
+                            ((b_u + half) / cnt_u) as u8 as f32 * INV255,
+                        ];
+                        let cov = (frac_x * frac_y * clip_a).clamp(0.0, 1.0);
+                        if let Some(v) = mask_of(rgb, cov) {
+                            row[px] = v;
+                        }
+                    }
+                }
+            });
+        } else {
+            let data = &data;
+            let lut = &lut;
+            crate::pool::parallel_chunks_mut(&mut alpha, cw, |py, row| {
+                let (_, v) = inv.transform(x0 as f64 + 0.5, py as f64 + 0.5);
+                let row_ok = v >= 0.0 && v <= 1.0 && py >= y0 && py < y1;
+                if !row_ok {
+                    return;
+                }
+                let iy = (((1.0 - v) * ih as f64).floor() as usize).min(ih - 1);
+                for px in x0..x1 {
+                    let clip_a = match clip_ref {
+                        Some(cl) => cl.alpha_at(px, py),
+                        None => 1.0,
+                    };
+                    if clip_a <= 1e-6 {
+                        continue;
+                    }
+                    let (u, _) = inv.transform(px as f64 + 0.5, py as f64 + 0.5);
+                    if u < 0.0 || u > 1.0 {
+                        continue;
+                    }
+                    let ix = ((u * iw as f64).floor() as usize).min(iw - 1);
+                    let g = lut[data[iy * iw + ix] as usize];
+                    let c = clip_a.clamp(0.0, 1.0);
+                    let r = g * c + bc[0] * (1.0 - c);
+                    let gg = g * c + bc[1] * (1.0 - c);
+                    let b = g * c + bc[2] * (1.0 - c);
+                    row[px] = (0.3 * r + 0.59 * gg + 0.11 * b).clamp(0.0, 1.0);
+                }
+            });
+        }
+        Some(alpha)
+    }
+
+    fn extgstate_is_neutral(&self, g_stream: &PdfStream, parent_res: &PdfObj, name: &[u8]) -> bool {
+        let form_res = dict_get(&g_stream.dict, b"Resources").and_then(|r| self.doc.resolve_arc(r).ok());
+        let res: &PdfObj = form_res.as_deref().unwrap_or(parent_res);
+        let Some(eg) = res.dict_get(b"ExtGState").and_then(|o| self.doc.resolve_arc(o).ok()) else {
+            return false;
+        };
+        let Some(raw) = eg.dict_get(name) else {
+            return false;
+        };
+        let Ok(obj) = self.doc.resolve(raw) else {
+            return false;
+        };
+        if let Some(sm) = obj.dict_get(b"SMask") {
+            let none = sm.as_name() == Some(b"None")
+                || self.doc.resolve(sm).ok().map(|o| o.is_null() || o.as_name() == Some(b"None")).unwrap_or(false);
+            if !none {
+                return false;
+            }
+        }
+        for key in [b"ca".as_slice(), b"CA".as_slice()] {
+            if let Some(v) = obj.dict_get(key).and_then(|o| self.doc.resolve_f64(o)) {
+                if (v - 1.0).abs() > 1e-4 {
+                    return false;
+                }
+            }
+        }
+        if let Some(bm) = obj.dict_get(b"BM").and_then(|o| self.doc.resolve(o).ok()) {
+            if bm.as_name() != Some(b"Normal") {
+                return false;
+            }
+        }
+        for key in [b"OP".as_slice(), b"op".as_slice()] {
+            if obj.dict_get(key).and_then(|o| self.doc.resolve(o).ok()).and_then(|o| o.as_bool()) == Some(true) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// True when a Form XObject's content stream contains no painting operator.
+    /// `Do` is followed into nested forms; images, text showing, fills, strokes, and
+    /// shadings count as paint. Unknown operators are treated as paint.
+    fn form_paints_nothing(&self, st: &PdfStream, parent_res: &PdfObj, depth: usize) -> bool {
+        if depth > 8 || st.data_len > 256 * 1024 {
+            return false;
+        }
+        if st.obj_num != 0 && self.active_forms.contains(&st.obj_num) {
+            return false;
+        }
+        let Ok(body) = self.doc.decode_stream(st, 4 * 1024 * 1024) else {
+            return false;
+        };
+        let form_res = dict_get(&st.dict, b"Resources").and_then(|r| self.doc.resolve_arc(r).ok());
+        let res: &PdfObj = form_res.as_deref().unwrap_or(parent_res);
+        let mut lex = Lexer::new(&body, 0);
+        let mut last_name: Option<Vec<u8>> = None;
+        while let Some(tok) = next_content_token(&mut lex) {
+            match tok {
+                ContentToken::Obj(PdfObj::Name(n)) => last_name = Some(n),
+                ContentToken::Obj(_) => {}
+                ContentToken::InlineImage { .. } => return false,
+                ContentToken::Op(op) => {
+                    if matches!(
+                        op,
+                        b"S" | b"s"
+                            | b"f"
+                            | b"F"
+                            | b"f*"
+                            | b"B"
+                            | b"B*"
+                            | b"b"
+                            | b"b*"
+                            | b"sh"
+                            | b"Tj"
+                            | b"TJ"
+                            | b"'"
+                            | b"\""
+                    ) {
+                        return false;
+                    }
+                    if op == b"Do" {
+                        let Some(name) = last_name.take() else {
+                            return false;
+                        };
+                        let Some(xo) = res.dict_get(b"XObject").and_then(|o| self.doc.resolve_arc(o).ok()) else {
+                            return false;
+                        };
+                        let Some(entry) = xo.dict_get(&name) else {
+                            return false;
+                        };
+                        let Ok(obj) = self.doc.resolve_arc(entry) else {
+                            return false;
+                        };
+                        let Some(child) = obj.as_stream() else {
+                            return false;
+                        };
+                        match dict_get(&child.dict, b"Subtype").and_then(|o| o.as_name()) {
+                            Some(b"Image") => return false,
+                            Some(b"Form") => {
+                                if !self.form_paints_nothing(child, res, depth + 1) {
+                                    return false;
+                                }
+                            }
+                            _ => return false,
+                        }
+                    } else if !matches!(
+                        op,
+                        b"q" | b"Q"
+                            | b"cm"
+                            | b"w"
+                            | b"J"
+                            | b"j"
+                            | b"M"
+                            | b"d"
+                            | b"ri"
+                            | b"gs"
+                            | b"cs"
+                            | b"CS"
+                            | b"sc"
+                            | b"SC"
+                            | b"scn"
+                            | b"SCN"
+                            | b"g"
+                            | b"G"
+                            | b"rg"
+                            | b"RG"
+                            | b"k"
+                            | b"K"
+                            | b"re"
+                            | b"m"
+                            | b"l"
+                            | b"c"
+                            | b"v"
+                            | b"y"
+                            | b"h"
+                            | b"W"
+                            | b"W*"
+                            | b"n"
+                            | b"BT"
+                            | b"ET"
+                            | b"Tf"
+                            | b"Td"
+                            | b"TD"
+                            | b"Tm"
+                            | b"T*"
+                            | b"Tc"
+                            | b"Tw"
+                            | b"Tz"
+                            | b"TL"
+                            | b"Tr"
+                            | b"Ts"
+                            | b"BMC"
+                            | b"BDC"
+                            | b"EMC"
+                            | b"MP"
+                            | b"DP"
+                            | b"BX"
+                            | b"EX"
+                            | b"d0"
+                            | b"d1"
+                            | b"i"
+                    ) {
+                        return false;
+                    }
+                    last_name = None;
+                }
+            }
+        }
+        true
+    }
+
     fn build_soft_mask(&mut self, sm_dict: &PdfObj, parent_res: &PdfObj) -> Option<Arc<SoftMask>> {
+        #[cfg(feature = "trace")]
+        let _trace_sm = crate::trace::Phase::new("softmask: build");
         if self.form_depth >= MAX_FORM_DEPTH {
             return None;
         }
@@ -6888,6 +7543,88 @@ impl<'a> Interpreter<'a> {
             }
         }
 
+        // A `/G` that paints nothing leaves the mask at the backdrop value everywhere:
+        // luminosity of `/BC`, or alpha 0. The sampled mask is that constant, including
+        // outside the form box, so the full group render is unnecessary.
+        if self.form_paints_nothing(g_stream, parent_res, 0) {
+            let sm = Arc::new(SoftMask {
+                width: w,
+                height: h,
+                origin_x: 0,
+                origin_y: 0,
+                crop_w: 0,
+                crop_h: 0,
+                outside_val,
+                alpha: Vec::new(),
+            });
+            if let Some(k) = cache_key {
+                if self.cache.soft_masks.len() < 64 {
+                    self.cache.charge_bytes(64);
+                    self.cache.soft_masks.insert(k, Arc::clone(&sm));
+                }
+            }
+            return Some(sm);
+        }
+
+        // A luminosity mask whose `/G` paints one opaque DeviceGray image can be sampled
+        // straight into the mask. The blit of that image onto the mask backdrop, followed by
+        // the luminosity conversion, produces the same values when the image is the only paint.
+        if is_luma && tr_func.is_none() && !g_knockout {
+            if let Some(bb) = read_form_bbox(self.doc, g_stream) {
+                let g_ctm = match read_form_matrix_opt(self.doc, g_stream) {
+                    Some(m) => self.state.ctm.concat(m),
+                    None => self.state.ctm,
+                };
+                let corners = [
+                    g_ctm.transform(bb[0], bb[1]),
+                    g_ctm.transform(bb[2], bb[1]),
+                    g_ctm.transform(bb[2], bb[3]),
+                    g_ctm.transform(bb[0], bb[3]),
+                ];
+                let min_x = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                let max_x = corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+                let min_y = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+                let max_y = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+                let gx0 = (min_x.floor().max(0.0) as usize).min(w);
+                let gy0 = (min_y.floor().max(0.0) as usize).min(h);
+                let gx1 = (max_x.ceil().max(0.0) as usize).min(w);
+                let gy1 = (max_y.ceil().max(0.0) as usize).min(h);
+                if gx0 < gx1 && gy0 < gy1 {
+                    if let Some(alpha) = self.luminosity_mask_from_gray_image(
+                        g_stream,
+                        parent_res,
+                        gx0,
+                        gy0,
+                        gx1 - gx0,
+                        gy1 - gy0,
+                        bc,
+                        g_isolated,
+                    ) {
+                        let sm = Arc::new(SoftMask {
+                            width: w,
+                            height: h,
+                            origin_x: gx0,
+                            origin_y: gy0,
+                            crop_w: gx1 - gx0,
+                            crop_h: gy1 - gy0,
+                            outside_val,
+                            alpha,
+                        });
+                        if let Some(k) = cache_key {
+                            if self.cache.soft_masks.len() < 64 && (gx1 - gx0) * (gy1 - gy0) <= 4_000_000 {
+                                self.cache.charge_bytes((gx1 - gx0) * (gy1 - gy0) * 4 + 64);
+                                self.cache.soft_masks.insert(k, Arc::clone(&sm));
+                            }
+                        }
+                        return Some(sm);
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "trace")]
+        let _trace_g = crate::trace::Phase::new("softmask: render G");
+
         // Crop SoftMask surface tightly to /G's transformed /BBox (avoids 190 MB full-page allocs!)
         let (ox, oy, cw, ch) = if let Some(bb) = read_form_bbox(self.doc, g_stream) {
             let g_ctm = match read_form_matrix_opt(self.doc, g_stream) {
@@ -6989,6 +7726,8 @@ impl<'a> Interpreter<'a> {
 
         let n_px = cw * ch;
         let mut alpha = vec![0.0f32; n_px];
+        #[cfg(feature = "trace")]
+        let _trace_sm_luma = crate::trace::Phase::new("softmask: luminosity");
         let src_px = &child_surf.pixels;
         let tr_ref = tr_func.as_ref();
         let convert_smask_slice = |start: usize, dst: &mut [f32]| {
@@ -7939,8 +8678,12 @@ impl<'a> Interpreter<'a> {
                     self.pending_clip = saved_clip;
                     return;
                 }
+                #[cfg(feature = "trace")]
+                let _trace_galloc = crate::trace::Phase::new("group: alloc cropped");
                 let child_surf =
                     Surface::new_group_cropped(&self.surface, isolated, knockout, ox, oy, gw, gh);
+                #[cfg(feature = "trace")]
+                drop(_trace_galloc);
                 let parent_surf = std::mem::replace(&mut self.surface, child_surf);
                 let saved_base = self.base_ctm;
 
@@ -7968,6 +8711,8 @@ impl<'a> Interpreter<'a> {
 
                 self.base_ctm = saved_base;
                 let finished_child = std::mem::replace(&mut self.surface, parent_surf);
+                #[cfg(feature = "trace")]
+                let _trace_gcomp = crate::trace::Phase::new("group: composite cropped");
                 self.surface.composite_group_cropped(
                     &finished_child,
                     ox,
@@ -8312,6 +9057,9 @@ impl<'a> Interpreter<'a> {
             }
         };
         self.base_ctm = saved_base;
+        // Glyphs (and any other queued work) on this Form's surface must land before the caller
+        // composites or samples it.
+        self.flush_pending_clip_fill();
         res
     }
 
@@ -9077,53 +9825,125 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// Page start: decode the coming images on the pool while the invoked fonts are parsed.
+    fn prepare_page_fonts_and_images(&mut self, stream: &[u8], resources: &PdfObj) {
+        let jobs = self.plan_invoked_images(stream, resources);
+        if jobs.is_empty() {
+            self.preparse_invoked_fonts(stream, resources);
+            return;
+        }
+        let results: Vec<std::sync::Mutex<Option<crate::render::CachedDecodedImage>>> =
+            (0..jobs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        let jobs_ref = &jobs;
+        let results_ref = &results;
+        let doc_ref = self.doc;
+        let decode = |idx: usize| {
+            if let Some(img) = decode_planned_image(doc_ref, &jobs_ref[idx]) {
+                *results_ref[idx].lock().unwrap() = Some(img);
+            }
+        };
+        let pending = crate::pool::fork(jobs.len(), &decode);
+        self.preparse_invoked_fonts(stream, resources);
+        drop(pending);
+        self.store_predecoded_images(&jobs, results);
+    }
+
     /// Decodes ahead, on all cores, the images this content stream is about to draw.
     ///
-    /// A light pass over the stream follows only `q`, `Q`, `cm` and `Do` (into small Form XObjects
-    /// too) to learn which images come and how large each will be on the page. That tells which
-    /// decoding the drawing code will ask for, a JPEG reduced to a half or a quarter or the whole
-    /// image, and under which cache key it will look for it. The images and their soft masks are
-    /// then decoded together. The pass only has to be right for speed: a decoding nobody asks for
-    /// is merely wasted, and one that is missing is done when the image is drawn.
+    /// A light pass over the stream follows `q`, `Q`, `cm`, `Do` and `gs` (into small Form XObjects
+    /// and soft-mask Forms too) to learn which images come and how large each will be on the page.
+    /// That tells which decoding the drawing code will ask for, a JPEG reduced to a half or a
+    /// quarter or the whole image, and under which cache key it will look for it. The images and
+    /// their soft masks are then decoded together. The pass only has to be right for speed: a
+    /// decoding nobody asks for is merely wasted, and one that is missing is done when the image
+    /// is drawn.
     fn predecode_invoked_images(&mut self, stream: &[u8], resources: &PdfObj) {
+        let jobs = self.plan_invoked_images(stream, resources);
+        if jobs.is_empty() {
+            return;
+        }
+        let results: Vec<std::sync::Mutex<Option<crate::render::CachedDecodedImage>>> =
+            (0..jobs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        let jobs_ref = &jobs;
+        let results_ref = &results;
+        let doc_ref = self.doc;
+        crate::pool::parallel_for(jobs.len(), |idx| {
+            if let Some(img) = decode_planned_image(doc_ref, &jobs_ref[idx]) {
+                *results_ref[idx].lock().unwrap() = Some(img);
+            }
+        });
+        self.store_predecoded_images(&jobs, results);
+    }
+
+    fn plan_invoked_images(&mut self, stream: &[u8], resources: &PdfObj) -> Vec<ImageJob> {
         #[cfg(feature = "trace")]
         let _trace_pre = crate::trace::Phase::new("images: plan + predecode");
         if stream.len() > 256 * 1024
             || crate::pool::available_threads() < 2
             || self.cache.decoded_images.len() >= 112
         {
-            return;
+            return Vec::new();
         }
-        // Nothing to do on the many pages that draw no XObject at all.
-        if !stream.windows(2).any(|w| w == b"Do") {
-            return;
+        // Nothing to do on the many pages that neither draw an XObject nor install a soft mask.
+        if !stream.windows(2).any(|w| w == b"Do" || w == b"gs") {
+            return Vec::new();
         }
         if !self.resources_may_draw_images(resources, 0) {
-            return;
+            return Vec::new();
         }
         let mut plan = ImagePlan::default();
         self.plan_stream_images(stream, resources, self.state.ctm, 0, &mut plan);
-        if plan.jobs.len() < 2 {
-            return;
+        // A pass that already had two images was predecoded before soft-mask planning existed,
+        // and those DeviceCMYK samples were converted to sRGB in the worker. Keep that for the
+        // same passes. A pass that only reaches two jobs because a soft mask was followed, or
+        // that has a single image, caches the filter output unchanged so the drawing stays the
+        // one the page produced when the image was decoded on demand.
+        let legacy = plan.jobs.iter().filter(|j| !j.from_soft_mask).count() >= 2;
+        for job in &mut plan.jobs {
+            job.convert_cmyk = legacy && !job.from_soft_mask;
         }
+        plan.jobs
+    }
 
-        let doc_ref = self.doc;
-        let jobs = plan.jobs;
-        let results: Vec<std::sync::Mutex<Option<crate::render::CachedDecodedImage>>> =
-            (0..jobs.len()).map(|_| std::sync::Mutex::new(None)).collect();
-        let jobs_ref = &jobs;
-        crate::pool::parallel_for(jobs.len(), |idx| {
-            let job = &jobs_ref[idx];
-            let done = match job.kind {
+    fn store_predecoded_images(
+        &mut self,
+        jobs: &[ImageJob],
+        results: Vec<std::sync::Mutex<Option<crate::render::CachedDecodedImage>>>,
+    ) {
+        for (job, slot) in jobs.iter().zip(results) {
+            if let Some(img) = slot.into_inner().unwrap() {
+                if self.cache.decoded_images.len() < 128 {
+                    let len = img.data.len();
+                    self.cache.charge_bytes(len + 64);
+                    self.cache.decoded_images.insert((job.st.obj_num, job.key), img);
+                }
+            }
+        }
+    }
+}
+
+/// Decode one planned image. Free function so a `fork` can run it while fonts are parsed.
+fn decode_planned_image(
+    doc_ref: &crate::pdf::doc::Document,
+    job: &ImageJob,
+) -> Option<crate::render::CachedDecodedImage> {
+    match job.kind {
                 ImageJobKind::Full { cmyk_inv_mask, max_out } => {
                     let Ok(data) = doc_ref.decode_stream(&job.st, max_out) else {
-                        return;
+                        return None;
                     };
                     let expected = job.w.saturating_mul(job.h).saturating_mul(4);
                     match cmyk_inv_mask {
-                        // 8-bit DeviceCMYK goes to sRGB here, in the worker.
+                        // 8-bit DeviceCMYK goes to sRGB here, in the worker, but only when this
+                        // pass would already have been predecoded before single images and soft
+                        // masks were included. Otherwise the samples stay as the filters left
+                        // them: box-filtering CMYK and box-filtering the converted RGB are not
+                        // the same colour.
                         Some(inv_mask)
-                            if data.len() >= expected && expected > 0 && job.w * job.h * 3 <= 16 * 1024 * 1024 =>
+                            if job.convert_cmyk
+                                && data.len() >= expected
+                                && expected > 0
+                                && job.w * job.h * 3 <= 16 * 1024 * 1024 =>
                         {
                             let mut rgb = vec![0u8; job.w * job.h * 3];
                             for (dst, src) in rgb.chunks_exact_mut(3).zip(data[..expected].chunks_exact(4)) {
@@ -9158,7 +9978,7 @@ impl<'a> Interpreter<'a> {
                     let payload = if flate_wrapped {
                         match crate::filter::flate::inflate_zlib(&raw, 64 * 1024 * 1024) {
                             Ok(v) => v,
-                            Err(_) => return,
+                            Err(_) => return None,
                         }
                     } else {
                         raw
@@ -9231,72 +10051,107 @@ impl<'a> Interpreter<'a> {
                         _ => None,
                     }
                 }
-            };
-            *results[idx].lock().unwrap() = done;
-        });
-
-        for (job, slot) in jobs.iter().zip(results) {
-            if let Some(img) = slot.into_inner().unwrap() {
-                if self.cache.decoded_images.len() < 128 {
-                    let len = img.data.len();
-                    self.cache.charge_bytes(len + 64);
-                    self.cache.decoded_images.insert((job.st.obj_num, job.key), img);
-                }
-            }
-        }
     }
+}
 
+impl<'a> Interpreter<'a> {
     /// Whether the XObjects of `resources` include an image, or a Form that may draw one. Decided
     /// from the resource dictionaries alone and remembered per dictionary: a document that stamps
     /// the same image-free Form on every page pays for this once.
     fn resources_may_draw_images(&mut self, resources: &PdfObj, depth: usize) -> bool {
-        let Some(xobj_raw) = resources.dict_get(b"XObject") else {
-            return false;
-        };
-        let dict_num = xobj_raw.as_ref().map(|(n, _)| n);
-        if let Some(n) = dict_num {
-            if let Some(&known) = self.cache.xobjects_with_images.get(&n) {
-                return known;
+        let mut xobj_found = false;
+        if let Some(xobj_raw) = resources.dict_get(b"XObject") {
+            let dict_num = xobj_raw.as_ref().map(|(n, _)| n);
+            if let Some(n) = dict_num {
+                if let Some(&known) = self.cache.xobjects_with_images.get(&n) {
+                    return known || self.extgstate_may_draw_images(resources, depth);
+                }
+            }
+            if let Ok(xobj_dict) = self.doc.resolve_arc(xobj_raw) {
+                if let Some(entries) = xobj_dict.as_dict() {
+                    for (_, val) in entries.iter().take(256) {
+                        let Ok(obj) = self.doc.resolve_arc(val) else {
+                            continue;
+                        };
+                        let Some(st) = obj.as_stream() else {
+                            continue;
+                        };
+                        xobj_found = match dict_get(&st.dict, b"Subtype").and_then(|o| o.as_name()) {
+                            Some(b"Image") => true,
+                            Some(b"Form") => match dict_get(&st.dict, b"Resources").and_then(|r| self.doc.resolve_arc(r).ok()) {
+                                // Its own resources say (past a few levels, assume so). Without any it draws
+                                // with the ones being examined here, which adds nothing.
+                                Some(form_res) if depth < 3 => self.resources_may_draw_images(&form_res, depth + 1),
+                                Some(_) => true,
+                                None => false,
+                            },
+                            _ => false,
+                        };
+                        if xobj_found {
+                            break;
+                        }
+                    }
+                    if entries.len() > 256 {
+                        xobj_found = true;
+                    }
+                }
+            }
+            if let Some(n) = dict_num {
+                if self.cache.xobjects_with_images.len() < 4096 {
+                    self.cache.xobjects_with_images.insert(n, xobj_found);
+                }
             }
         }
-        let Ok(xobj_dict) = self.doc.resolve_arc(xobj_raw) else {
+        xobj_found || self.extgstate_may_draw_images(resources, depth)
+    }
+
+    /// Whether any `/ExtGState` soft-mask Form of `resources` may draw an image.
+    fn extgstate_may_draw_images(&mut self, resources: &PdfObj, depth: usize) -> bool {
+        if depth >= 3 {
+            return resources.dict_get(b"ExtGState").is_some();
+        }
+        let Some(gs_raw) = resources.dict_get(b"ExtGState") else {
             return false;
         };
-        let Some(entries) = xobj_dict.as_dict() else {
+        let Ok(gs_dict) = self.doc.resolve_arc(gs_raw) else {
             return false;
         };
-        let mut found = false;
-        for (_, val) in entries.iter().take(256) {
-            let Ok(obj) = self.doc.resolve_arc(val) else {
+        let Some(entries) = gs_dict.as_dict() else {
+            return false;
+        };
+        for (_, val) in entries.iter().take(64) {
+            let Ok(gs) = self.doc.resolve_arc(val) else {
                 continue;
             };
-            let Some(st) = obj.as_stream() else {
+            let Some(sm_raw) = gs.dict_get(b"SMask") else {
                 continue;
             };
-            found = match dict_get(&st.dict, b"Subtype").and_then(|o| o.as_name()) {
-                Some(b"Image") => true,
-                Some(b"Form") => match dict_get(&st.dict, b"Resources").and_then(|r| self.doc.resolve_arc(r).ok()) {
-                    // Its own resources say (past a few levels, assume so). Without any it draws
-                    // with the ones being examined here, which adds nothing.
-                    Some(form_res) if depth < 3 => self.resources_may_draw_images(&form_res, depth + 1),
-                    Some(_) => true,
-                    None => false,
-                },
-                _ => false,
+            let Ok(sm) = self.doc.resolve_arc(sm_raw) else {
+                continue;
             };
-            if found {
-                break;
+            let Some(g_raw) = sm.dict_get(b"G") else {
+                continue;
+            };
+            let Ok(g_obj) = self.doc.resolve_arc(g_raw) else {
+                continue;
+            };
+            let Some(st) = g_obj.as_stream() else {
+                continue;
+            };
+            match dict_get(&st.dict, b"Resources").and_then(|r| self.doc.resolve_arc(r).ok()) {
+                Some(form_res) => {
+                    if self.resources_may_draw_images(&form_res, depth + 1) {
+                        return true;
+                    }
+                }
+                None => {
+                    if self.resources_may_draw_images(resources, depth + 1) {
+                        return true;
+                    }
+                }
             }
         }
-        if entries.len() > 256 {
-            found = true;
-        }
-        if let Some(n) = dict_num {
-            if self.cache.xobjects_with_images.len() < 4096 {
-                self.cache.xobjects_with_images.insert(n, found);
-            }
-        }
-        found
+        false
     }
 
     /// Follows `q`, `Q`, `cm` and `Do` through `stream` and notes, for every image it would draw,
@@ -9309,16 +10164,11 @@ impl<'a> Interpreter<'a> {
         depth: usize,
         plan: &mut ImagePlan,
     ) {
-        let Some(xobj_raw) = resources.dict_get(b"XObject") else {
-            return;
-        };
-        let Ok(xobj_dict) = self.doc.resolve_arc(xobj_raw) else {
-            return;
-        };
-        let Some(entries) = xobj_dict.as_dict() else {
-            return;
-        };
-        if entries.is_empty() {
+        let xobj_dict = resources
+            .dict_get(b"XObject")
+            .and_then(|r| self.doc.resolve_arc(r).ok());
+        let entries = xobj_dict.as_ref().and_then(|d| d.as_dict()).unwrap_or(&[]);
+        if entries.is_empty() && resources.dict_get(b"ExtGState").is_none() {
             return;
         }
         #[inline(always)]
@@ -9438,6 +10288,11 @@ impl<'a> Interpreter<'a> {
                                 }
                             }
                         }
+                        b"gs" => {
+                            if let Some((a, e)) = name {
+                                self.plan_gs_soft_mask(&stream[a..e], resources, ctm, depth, plan);
+                            }
+                        }
                         // Inline image data follows: telling it from operators is not worth it here.
                         b"BI" => return,
                         _ => {}
@@ -9450,6 +10305,44 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+    }
+
+    /// If `/gs` installs a soft mask, plan the images drawn by its `/G` Form.
+    fn plan_gs_soft_mask(
+        &mut self,
+        name: &[u8],
+        resources: &PdfObj,
+        ctm: Matrix,
+        depth: usize,
+        plan: &mut ImagePlan,
+    ) {
+        let Some(gs_raw) = resources.dict_get(b"ExtGState") else {
+            return;
+        };
+        let Ok(gs_dict) = self.doc.resolve_arc(gs_raw) else {
+            return;
+        };
+        let Some(entry) = gs_dict.dict_get(name) else {
+            return;
+        };
+        let Ok(gs) = self.doc.resolve_arc(entry) else {
+            return;
+        };
+        let Some(sm_raw) = gs.dict_get(b"SMask") else {
+            return;
+        };
+        let Ok(sm) = self.doc.resolve_arc(sm_raw) else {
+            return;
+        };
+        if sm.as_name() == Some(b"None") || sm.is_null() {
+            return;
+        }
+        let Some(g_raw) = sm.dict_get(b"G") else {
+            return;
+        };
+        plan.soft_mask_depth += 1;
+        self.plan_xobject(g_raw, resources, ctm, depth, plan);
+        plan.soft_mask_depth -= 1;
     }
 
     fn plan_xobject(&mut self, val: &PdfObj, resources: &PdfObj, ctm: Matrix, depth: usize, plan: &mut ImagePlan) {
@@ -9556,7 +10449,9 @@ impl<'a> Interpreter<'a> {
                 None => 0,
                 Some(hv) => 0x80 | ((hv / 128).clamp(0, 127) as u8),
             };
-            if !self.cache.decoded_images.contains_key(&(st.obj_num, key)) && !plan.seen.contains(&(st.obj_num, key)) {
+            if plan.seen.contains(&(st.obj_num, key)) {
+                plan.mark_direct(st.obj_num, key);
+            } else if !self.cache.decoded_images.contains_key(&(st.obj_num, key)) {
                 let bpc = dict_get(&st.dict, b"BitsPerComponent")
                     .and_then(|o| self.doc.resolve_i64(o))
                     .map(|v| v.clamp(1, 16) as usize);
@@ -9572,6 +10467,8 @@ impl<'a> Interpreter<'a> {
                         },
                         w,
                         h,
+                        from_soft_mask: false,
+                        convert_cmyk: false,
                     },
                     pixels,
                 );
@@ -9627,6 +10524,9 @@ impl<'a> Interpreter<'a> {
         }
         let key = scale_shift as u8;
         let have_whole = self.cache.decoded_images.contains_key(&(st.obj_num, 0));
+        if plan.seen.contains(&(st.obj_num, key)) {
+            plan.mark_direct(st.obj_num, key);
+        }
         if !have_whole && !self.cache.decoded_images.contains_key(&(st.obj_num, key)) && !plan.seen.contains(&(st.obj_num, key)) {
             let kind = if scale_shift > 0 {
                 let color_transform = match &decode_parms {
@@ -9644,7 +10544,10 @@ impl<'a> Interpreter<'a> {
                     flate_wrapped: dct_mode == 2,
                     color_transform,
                 })
-            } else if st.data_len >= 4096 && pixels <= 6_000_000 {
+            } else if (st.data_len >= 4096 || dct_mode != 0) && pixels <= 6_000_000 {
+                // JPEG streams under 4 KB still cost a full decode. On `3949072` page 13 the
+                // first visit hits the cache for every DCT image at or above that gate and
+                // decodes the smaller ones serially while the page is drawn.
                 let pdf_ncomp = pdf_cs.as_ref().map(|c| c.num_components());
                 let bpc = dict_get(&st.dict, b"BitsPerComponent")
                     .and_then(|o| self.doc.resolve_i64(o))
@@ -9687,7 +10590,18 @@ impl<'a> Interpreter<'a> {
                 None
             };
             if let Some(kind) = kind {
-                plan.push(ImageJob { st: st.clone(), key, kind, w, h }, pixels >> (2 * scale_shift));
+                plan.push(
+                    ImageJob {
+                        st: st.clone(),
+                        key,
+                        kind,
+                        w,
+                        h,
+                        from_soft_mask: false,
+                        convert_cmyk: false,
+                    },
+                    pixels >> (2 * scale_shift),
+                );
             }
         }
 
@@ -9707,7 +10621,7 @@ impl<'a> Interpreter<'a> {
             }
             let (sw, sh) = (sw as usize, sh as usize);
             let s_pixels = (sw as u64) * (sh as u64);
-            if s_pixels.saturating_mul(sbpc as u64) / 8 > 8 * 1024 * 1024 || sm_st.data_len < 2048 {
+            if s_pixels.saturating_mul(sbpc as u64) / 8 > 8 * 1024 * 1024 {
                 return;
             }
             let pure_dct = match dict_get(&sm_st.dict, b"Filter")
@@ -9718,6 +10632,12 @@ impl<'a> Interpreter<'a> {
                 Some(PdfObj::Array(a)) => a.len() == 1 && is_dct(&a[0]),
                 _ => false,
             };
+            // Flate masks under 2 KB stay on the drawing path. A small JPEG mask is still a
+            // serial decode on the first visit of the same page, and the mask decoder asks
+            // for the same full-resolution samples this job stores.
+            if sm_st.data_len < 2048 && !pure_dct {
+                return;
+            }
             let (s_key, s_kind) = if pure_dct && sbpc == 8 {
                 let dst_max = screen_w.max(screen_h).ceil().max(1.0) as usize;
                 let src_max = sw.max(sh);
@@ -9740,6 +10660,8 @@ impl<'a> Interpreter<'a> {
                         kind: s_kind,
                         w: sw,
                         h: sh,
+                        from_soft_mask: false,
+                        convert_cmyk: false,
                     },
                     s_pixels,
                 );
@@ -12317,7 +13239,22 @@ impl<'a> Interpreter<'a> {
                 && fast_rgb8_src
                 && data.len() >= ih * row_bytes;
 
-            let ix_lut: Vec<i32> = if direct_rgb8_fast || direct_rgb8_smask_fast {
+            // Nearest-neighbour axis-aligned blit that keeps the float composite of the
+            // general path: isolated groups (`rgb8: None`), image `/SMask` together with a
+            // graphics soft mask, partial opacity, and 8-bit 1-channel LUT sources.
+            // The integer RGB8 shortcuts above stay in charge of the opaque page canvas.
+            let nearest_axis_general = !use_box_filter
+                && is_axis_aligned
+                && !is_mask
+                && ck_opt.is_none()
+                && em_opt.is_none()
+                && img_matte.is_none()
+                && mode == BlendMode::Normal
+                && data.len() >= ih.saturating_mul(row_bytes)
+                && (fast_rgb8_src || (lut_ref.is_some() && bpc == 8))
+                && ism_opt.map_or(true, |(sw, sh, sa)| sa.len() >= (*sw).saturating_mul(*sh));
+
+            let ix_lut: Vec<i32> = if direct_rgb8_fast || direct_rgb8_smask_fast || nearest_axis_general {
                 let mut v = Vec::with_capacity(dst_w);
                 let py_mid = y0 as f64 + 0.5;
                 for px in x0..x1 {
@@ -12334,7 +13271,7 @@ impl<'a> Interpreter<'a> {
                 Vec::new()
             };
 
-            let sm_ix_lut: Vec<i32> = if direct_rgb8_smask_fast {
+            let sm_ix_lut: Vec<i32> = if ism_opt.is_some() && (direct_rgb8_smask_fast || nearest_axis_general) {
                 let (sw, _, _) = ism_opt.unwrap();
                 let mut v = Vec::with_capacity(dst_w);
                 let py_mid = y0 as f64 + 0.5;
@@ -12636,6 +13573,14 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 };
+                // Isolated Normal unpremultiplied f32 writes have no group buffers.
+                // The nearest axis-aligned blit of those surfaces still pays a call
+                // into `write_px` for every destination pixel.
+                let iso_f32_write = !is_rgb8_surf
+                    && mode == BlendMode::Normal
+                    && !premul
+                    && gs_ptr == 0
+                    && ga_ptr == 0;
 
                 if use_box_filter {
                     let fast_box_rgb8 = fast_rgb8_src
@@ -13263,6 +14208,126 @@ impl<'a> Interpreter<'a> {
                                     ]
                                 };
                                 write_px(srow + px, rgb, clip_a * cov, fill_alpha);
+                            }
+                        }
+                    }
+                } else if nearest_axis_general {
+                    const INV255: f32 = 1.0 / 255.0;
+                    let x0_f = x0 as f64 + 0.5;
+                    let lut = lut_ref;
+                    // Keep the original `write_px` loop for every other surface. The
+                    // isolated f32 case is a separate loop so those blits do not pay a
+                    // per-pixel branch.
+                    if iso_f32_write {
+                        for py in ry0..ry1 {
+                            let (_, v) = inv.transform(x0_f, py as f64 + 0.5);
+                            if v < 0.0 || v > 1.0 {
+                                continue;
+                            }
+                            let iy = (((1.0 - v) * ih as f64).floor() as usize).min(ih - 1);
+                            let roff = iy * row_bytes;
+                            let sy = ism_opt.map(|(_, sh, _)| {
+                                let sh = (*sh).max(1);
+                                (((1.0 - v) * sh as f64).floor() as usize).min(sh - 1)
+                            });
+                            let srow = py * w_surf;
+                            for dx in 0..dst_w {
+                                let ix = ix_lut_ref[dx];
+                                if ix < 0 {
+                                    continue;
+                                }
+                                let px = x0 + dx;
+                                let clip_a = match clip_opt {
+                                    Some(cl) => cl.alpha_at(px, py),
+                                    None => 1.0,
+                                };
+                                if clip_a <= 0.0 {
+                                    continue;
+                                }
+                                let ixu = ix as usize;
+                                let rgb = if fast_rgb8_src {
+                                    let off = roff + ixu * 3;
+                                    [
+                                        data.get(off).copied().unwrap_or(0) as f32 * INV255,
+                                        data.get(off + 1).copied().unwrap_or(0) as f32 * INV255,
+                                        data.get(off + 2).copied().unwrap_or(0) as f32 * INV255,
+                                    ]
+                                } else {
+                                    let s = data.get(roff + ixu).copied().unwrap_or(0);
+                                    lut.unwrap()[(s as usize).min(255)]
+                                };
+                                let mut pix_alpha = fill_alpha;
+                                if let (Some((sw, _, ref sa)), Some(sy)) = (ism_opt, sy) {
+                                    let sx = sm_ix_lut_ref[dx];
+                                    if sx < 0 {
+                                        continue;
+                                    }
+                                    pix_alpha *= sa[sy * *sw + sx as usize] as f32 * INV255;
+                                }
+                                let idx = srow + px;
+                                let f_s = clip_a.clamp(0.0, 1.0);
+                                let sm_a = match sm_opt {
+                                    Some(sm) => sm.sample_idx(idx),
+                                    None => 1.0,
+                                };
+                                let q_s = (pix_alpha * sm_a).clamp(0.0, 1.0);
+                                let a_s = (f_s * q_s).clamp(0.0, 1.0);
+                                if a_s <= 1e-6 {
+                                    continue;
+                                }
+                                unsafe {
+                                    let d = &mut *(surf_ptr as *mut [f32; 4]).add(idx);
+                                    blend_f32_pixel(d, rgb, a_s, false);
+                                }
+                            }
+                        }
+                    } else {
+                        for py in ry0..ry1 {
+                            let (_, v) = inv.transform(x0_f, py as f64 + 0.5);
+                            if v < 0.0 || v > 1.0 {
+                                continue;
+                            }
+                            let iy = (((1.0 - v) * ih as f64).floor() as usize).min(ih - 1);
+                            let roff = iy * row_bytes;
+                            let sy = ism_opt.map(|(_, sh, _)| {
+                                let sh = (*sh).max(1);
+                                (((1.0 - v) * sh as f64).floor() as usize).min(sh - 1)
+                            });
+                            let srow = py * w_surf;
+                            for dx in 0..dst_w {
+                                let ix = ix_lut_ref[dx];
+                                if ix < 0 {
+                                    continue;
+                                }
+                                let px = x0 + dx;
+                                let clip_a = match clip_opt {
+                                    Some(cl) => cl.alpha_at(px, py),
+                                    None => 1.0,
+                                };
+                                if clip_a <= 0.0 {
+                                    continue;
+                                }
+                                let ixu = ix as usize;
+                                let rgb = if fast_rgb8_src {
+                                    let off = roff + ixu * 3;
+                                    [
+                                        data.get(off).copied().unwrap_or(0) as f32 * INV255,
+                                        data.get(off + 1).copied().unwrap_or(0) as f32 * INV255,
+                                        data.get(off + 2).copied().unwrap_or(0) as f32 * INV255,
+                                    ]
+                                } else {
+                                    let s = data.get(roff + ixu).copied().unwrap_or(0);
+                                    lut.unwrap()[(s as usize).min(255)]
+                                };
+                                let mut pix_alpha = fill_alpha;
+                                if let (Some((sw, _, ref sa)), Some(sy)) = (ism_opt, sy) {
+                                    let sx = sm_ix_lut_ref[dx];
+                                    if sx < 0 {
+                                        continue;
+                                    }
+                                    pix_alpha *= sa[sy * *sw + sx as usize] as f32 * INV255;
+                                }
+                                write_px(srow + px, rgb, clip_a, pix_alpha);
                             }
                         }
                     }
@@ -14030,6 +15095,10 @@ struct ImageJob {
     kind: ImageJobKind,
     w: usize,
     h: usize,
+    /// Planned while following a `/gs` soft-mask Form, which earlier passes did not enter.
+    from_soft_mask: bool,
+    /// Convert DeviceCMYK samples to sRGB while decoding, matching the older multi-image passes.
+    convert_cmyk: bool,
 }
 
 struct ImagePlan {
@@ -14039,6 +15108,7 @@ struct ImagePlan {
     forms_left: usize,
     compressed_bytes: usize,
     pixels: u64,
+    soft_mask_depth: usize,
 }
 
 impl Default for ImagePlan {
@@ -14050,23 +15120,35 @@ impl Default for ImagePlan {
             forms_left: 48,
             compressed_bytes: 0,
             pixels: 0,
+            soft_mask_depth: 0,
         }
     }
 }
 
 impl ImagePlan {
     /// Adds a job unless it would take the plan over its budget of compressed bytes or pixels.
-    fn push(&mut self, job: ImageJob, pixels: u64) {
+    fn push(&mut self, mut job: ImageJob, pixels: u64) {
         if self.jobs.len() >= 48
             || self.compressed_bytes.saturating_add(job.st.data_len) > 24 * 1024 * 1024
             || self.pixels.saturating_add(pixels) > 48_000_000
         {
             return;
         }
+        job.from_soft_mask = self.soft_mask_depth > 0;
         self.compressed_bytes += job.st.data_len;
         self.pixels += pixels;
         self.seen.insert((job.st.obj_num, job.key));
         self.jobs.push(job);
+    }
+
+    /// A later direct `Do` of an image first seen inside a soft mask is an ordinary image again.
+    fn mark_direct(&mut self, obj_num: u32, key: u8) {
+        if self.soft_mask_depth > 0 {
+            return;
+        }
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.st.obj_num == obj_num && j.key == key) {
+            job.from_soft_mask = false;
+        }
     }
 }
 

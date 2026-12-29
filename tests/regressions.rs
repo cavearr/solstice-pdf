@@ -1759,3 +1759,323 @@ fn regression_single_object_group_is_drawn_with_the_groups_own_opacity() {
     assert!(near(alone, [128, 0, 128]), "one of two objects in a group: {alone:?}");
     assert!(near(overlap, [128, 0, 128]), "two objects of one group were composited separately: {overlap:?}");
 }
+
+/// PNG Sub (filter 1) scanlines do not depend on the row above, so they are reconstructed in
+/// parallel once the image is large enough. The reconstructed pixels must match a solid fill.
+#[test]
+fn regression_png_sub_predictor_parallel_rows() {
+    let w = 220usize;
+    let h = 220usize;
+    let zdata = zlib_png_sub_solid_rgb(w, h, [40, 90, 200]);
+    let content = b"q 100 0 0 100 0 0 cm /Im0 Do Q";
+    let img_dict = format!(
+        "/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB \
+         /BitsPerComponent 8 /Filter /FlateDecode \
+         /DecodeParms << /Predictor 11 /Colors 3 /BitsPerComponent 8 /Columns {w} >>"
+    );
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", content),
+        stream_obj(&img_dict, &zdata),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    let c = px_rgb(&pix, 50, 50);
+    assert!(
+        (c[0] as i32 - 40).abs() <= 2 && (c[1] as i32 - 90).abs() <= 2 && (c[2] as i32 - 200).abs() <= 2,
+        "PNG Sub predictor parallel rows: got {c:?}, expected [40, 90, 200]"
+    );
+}
+
+/// Text painted inside an isolated transparency group is queued and flushed with the group,
+/// so the glyphs still appear when the group is composited onto the page.
+#[test]
+fn regression_text_inside_isolated_group_is_flushed() {
+    let form = stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true /CS /DeviceRGB >> \
+         /Resources << /Font << /F1 6 0 R >> >>",
+        b"0 0 0 rg BT /F1 48 Tf 10 30 Td (Ag) Tj ET",
+    );
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /F 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", b"1 1 1 rg 0 0 100 100 re f /F Do"),
+        form,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    let dark = pix.rgb.chunks_exact(3).filter(|p| p[0] < 80 && p[1] < 80 && p[2] < 80).count();
+    assert!(dark > 20, "text inside an isolated group disappeared: {dark} dark pixels");
+}
+
+/// A fill under a rounded-rectangle clip covers the straight interior and leaves the cut corners
+/// and the outside of the clip untouched. The interior shortcut must not paint past the curve.
+#[test]
+fn regression_rounded_rect_clip_keeps_corner_and_interior() {
+    // Circle-arc corners, radius 12, from (15,15) to (85,85). Kappa ≈ 0.5523.
+    let content = b"q\n\
+        27 15 m\n\
+        73 15 l\n\
+        79.627 15 85 20.373 85 27 c\n\
+        85 73 l\n\
+        85 79.627 79.627 85 73 85 c\n\
+        27 85 l\n\
+        20.373 85 15 79.627 15 73 c\n\
+        15 27 l\n\
+        15 20.373 20.373 15 27 15 c\n\
+        h W n\n\
+        0 0 1 rg 0 0 100 100 re f\n\
+        Q\n";
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", content),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    let mid = px_rgb(&pix, 50, 50);
+    assert!(mid[2] > 240 && mid[0] < 15 && mid[1] < 15, "interior of rounded clip: {mid:?}");
+    // PDF y=15 is near the bottom of the pixmap. The page corner sits outside the clip.
+    let corner = px_rgb(&pix, 16, pix.height - 16);
+    assert!(
+        corner[0] > 240 && corner[1] > 240 && corner[2] > 240,
+        "cut corner of rounded clip was painted: {corner:?}"
+    );
+    let outside = px_rgb(&pix, 2, 2);
+    assert!(
+        outside[0] > 240 && outside[1] > 240 && outside[2] > 240,
+        "outside rounded clip was painted: {outside:?}"
+    );
+}
+
+/// An L-shaped clip has a coverage-1 interior that is not one rectangle. A fill under that
+/// clip must paint the arms of the L and leave the notch, where the clip is empty, untouched.
+#[test]
+fn regression_l_clip_solid_interior_keeps_notch() {
+    // Rendered at 800 px so the clip mask is large enough for the per-row interior.
+    let content = b"q\n\
+        10 10 m\n\
+        90 10 l\n\
+        90 40 l\n\
+        40 40 l\n\
+        40 90 l\n\
+        10 90 l\n\
+        h W n\n\
+        0 0 1 rg 0 0 100 100 re f\n\
+        Q\n";
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", content),
+    ]);
+    let pix = render_mem_pdf(pdf, 800);
+    let at = |x: usize, y_pdf: usize| px_rgb(&pix, x * 8, pix.height - y_pdf * 8 - 1);
+    let arm = at(25, 70);
+    assert!(arm[2] > 240 && arm[0] < 15 && arm[1] < 15, "L arm was not painted: {arm:?}");
+    let foot = at(70, 25);
+    assert!(foot[2] > 240 && foot[0] < 15 && foot[1] < 15, "L foot was not painted: {foot:?}");
+    let notch = at(70, 70);
+    assert!(
+        notch[0] > 240 && notch[1] > 240 && notch[2] > 240,
+        "L notch was painted: {notch:?}"
+    );
+    let outside = at(5, 5);
+    assert!(
+        outside[0] > 240 && outside[1] > 240 && outside[2] > 240,
+        "outside L clip was painted: {outside:?}"
+    );
+}
+
+/// An image `/SMask` and a luminosity soft mask both modulate the same blit, including inside
+/// an isolated group whose canvas is float. Transparent mask texels stay the backdrop; the
+/// opaque half is the image colour attenuated by the soft mask, not a full overwrite.
+#[test]
+fn regression_image_smask_and_luminosity_mask_inside_isolated_group() {
+    let (iw, ih) = (8usize, 8usize);
+    let rgb = [220u8, 30, 40].repeat(iw * ih);
+    let mut smask = vec![0u8; iw * ih];
+    for y in 0..ih {
+        for x in (iw / 2)..iw {
+            smask[y * iw + x] = 255;
+        }
+    }
+    let g_form = stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true /CS /DeviceRGB >>",
+        b"0.5 g 0 0 100 100 re f",
+    );
+    let image = stream_obj(
+        "/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 8 0 R",
+        &rgb,
+    );
+    let sm = stream_obj(
+        "/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        &smask,
+    );
+    let form = stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true /CS /DeviceRGB >> \
+         /Resources << /XObject << /Im 6 0 R >> >>",
+        b"q 80 0 0 80 10 10 cm /Im Do Q",
+    );
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /ExtGState << /GS0 5 0 R >> /XObject << /Fm 7 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", b"/GS0 gs /Fm Do"),
+        b"<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 9 0 R /BC [0 0 0] >> >>".to_vec(),
+        image,
+        form,
+        sm,
+        g_form,
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    let left = px_rgb(&pix, 25, 50);
+    assert!(
+        left[0] > 245 && left[1] > 245 && left[2] > 245,
+        "transparent /SMask half was painted: {left:?}"
+    );
+    let right = px_rgb(&pix, 75, 50);
+    // 50 % luminosity over white: 0.5*255 + 0.5*[220, 30, 40] ≈ [238, 143, 148].
+    // A full overwrite would stay near [220, 30, 40].
+    assert!(
+        (right[0] as i32 - 238).abs() <= 3
+            && (right[1] as i32 - 143).abs() <= 3
+            && (right[2] as i32 - 148).abs() <= 3,
+        "opaque /SMask half ignored the luminosity soft mask: {right:?}"
+    );
+    let outside = px_rgb(&pix, 4, 4);
+    assert_eq!(outside, [255, 255, 255], "outside the image group: {outside:?}");
+}
+
+#[test]
+fn regression_luminosity_mask_from_device_gray_image() {
+    // Soft-mask group paints one opaque DeviceGray image. Left half is black (mask 0),
+    // right half is white (mask 1). The page fill under that mask must keep the left white
+    // and paint the right, whether the mask is sampled directly or rendered as a group.
+    let mut gray = vec![0u8; 8 * 8];
+    for y in 0..8 {
+        for x in 4..8 {
+            gray[y * 8 + x] = 255;
+        }
+    }
+    let image = stream_obj(
+        "/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        &gray,
+    );
+    let g_form = stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I false /CS /DeviceGray >> \
+         /Resources << /XObject << /Im 7 0 R >> >>",
+        b"q 100 0 0 100 0 0 cm /Im Do Q",
+    );
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /ExtGState << /GS0 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", b"/GS0 gs 0.86 0.12 0.16 rg 0 0 100 100 re f"),
+        b"<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 6 0 R /BC [0 0 0] >> >>".to_vec(),
+        g_form,
+        image,
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    let left = px_rgb(&pix, 25, 50);
+    assert!(
+        left[0] > 245 && left[1] > 245 && left[2] > 245,
+        "black half of the gray-image luminosity mask painted: {left:?}"
+    );
+    let right = px_rgb(&pix, 75, 50);
+    assert!(
+        (right[0] as i32 - 219).abs() <= 3
+            && (right[1] as i32 - 31).abs() <= 3
+            && (right[2] as i32 - 41).abs() <= 3,
+        "white half of the gray-image luminosity mask did not pass the fill: {right:?}"
+    );
+}
+
+#[test]
+fn regression_luminosity_mask_box_downscale_of_gray_image() {
+    // 8×8 gray image painted into a 4×4 area: the mask path must box-filter, not nearest-sample.
+    // Left columns black, right columns white. A nearest sample of the boundary column would
+    // flip the middle of the fill; the box average leaves a partial luminosity there.
+    let mut gray = vec![0u8; 8 * 8];
+    for y in 0..8 {
+        for x in 4..8 {
+            gray[y * 8 + x] = 255;
+        }
+    }
+    let image = stream_obj(
+        "/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        &gray,
+    );
+    let g_form = stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 4 4] /Group << /S /Transparency /I false /CS /DeviceGray >> \
+         /Resources << /XObject << /Im 7 0 R >> >>",
+        b"q 4 0 0 4 0 0 cm /Im Do Q",
+    );
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 4 4] /Resources << /ExtGState << /GS0 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", b"/GS0 gs 1 0 0 rg 0 0 4 4 re f"),
+        b"<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 6 0 R /BC [0 0 0] >> >>".to_vec(),
+        g_form,
+        image,
+    ]);
+    let pix = render_mem_pdf(pdf, 4);
+    let left = px_rgb(&pix, 0, 2);
+    let right = px_rgb(&pix, 3, 2);
+    assert!(left[0] > 247 && left[1] > 247 && left[2] > 247, "left of box mask: {left:?}");
+    assert!(right[0] > 247 && right[1] < 8 && right[2] < 8, "right of box mask: {right:?}");
+}
+
+#[test]
+fn regression_radial_shading_multiply_matches_serial_composite() {
+    // A radial shading covering more than 32k pixels takes the parallel painter. With
+    // `/BM /Multiply` that painter must still multiply against the backdrop: mid gray under
+    // opaque red becomes about (128, 0, 0), not the Normal overwrite (255, 0, 0).
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /ExtGState << /GS0 5 0 R >> /Shading << /Sh0 6 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", b"0.5 g 0 0 200 200 re f /GS0 gs /Sh0 sh"),
+        b"<< /Type /ExtGState /BM /Multiply /ca 1 /CA 1 >>".to_vec(),
+        b"<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [100 100 0 100 100 140] /Domain [0 1] /Extend [true true] /Function 7 0 R >>".to_vec(),
+        b"<< /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >>".to_vec(),
+    ]);
+    let pix = render_mem_pdf(pdf, 200);
+    let mid = px_rgb(&pix, 100, 100);
+    assert!(
+        (mid[0] as i32 - 128).abs() <= 2 && mid[1] <= 2 && mid[2] <= 2,
+        "Multiply radial shading did not multiply the gray backdrop: {mid:?}"
+    );
+}
+
+/// A luminosity mask whose `/G` paints nothing is the `/BC` backdrop everywhere.
+/// White `/BC` leaves the painted square, black `/BC` hides it.
+#[test]
+fn regression_empty_luminosity_mask_is_the_backdrop() {
+    let empty_g = stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 20 20] /Group << /S /Transparency /I true /CS /DeviceGray >>",
+        b"q Q",
+    );
+    let painted = |bc: &str| {
+        build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Resources << /ExtGState << /GS0 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            stream_obj("", b"1 0 0 rg /GS0 gs 2 2 16 16 re f"),
+            format!(
+                "<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 6 0 R /BC [{bc}] >> >>"
+            )
+            .into_bytes(),
+            empty_g.clone(),
+        ])
+    };
+    let white = render_mem_pdf(painted("1"), 20);
+    let black = render_mem_pdf(painted("0"), 20);
+    let mid_w = px_rgb(&white, 10, 10);
+    let mid_b = px_rgb(&black, 10, 10);
+    assert!(mid_w[0] > 250 && mid_w[1] < 8 && mid_w[2] < 8, "empty mask with white BC hid the fill: {mid_w:?}");
+    assert!(mid_b[0] > 250 && mid_b[1] > 250 && mid_b[2] > 250, "empty mask with black BC painted the fill: {mid_b:?}");
+}

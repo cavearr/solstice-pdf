@@ -1086,7 +1086,9 @@ impl Surface {
                     }
                 };
                 let dst_ptr = dst_rgb8.as_mut_ptr() as usize;
-                if area >= 65_536 && ch >= 16 && crate::pool::available_threads() >= 2 {
+                // Serial and parallel RGB8 bands share `do_band`, so a lower area gate keeps
+                // the same pixels. 1811795 page 17 composites six ~45k groups onto RGB8.
+                if area >= 16_384 && ch >= 16 && crate::pool::available_threads() >= 2 {
                     let nt = crate::pool::available_threads().min(ch);
                     let rpb = (ch + nt - 1) / nt;
                     let nb = (ch + rpb - 1) / rpb;

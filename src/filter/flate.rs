@@ -4066,11 +4066,8 @@ pub fn apply_predictor(
         // TIFF Predictor 2 (horizontal differencing, ISO 32000-1 §7.4.4.4)
         let mut out = data;
         if bpc == 8 {
-            for row in out.chunks_mut(row_bytes) {
-                for i in bpp..row.len() {
-                    row[i] = row[i].wrapping_add(row[i - bpp]);
-                }
-            }
+            // Each scanline is independent: undo the horizontal difference in parallel.
+            tiff_unpredict_bpc8(&mut out, row_bytes, bpp);
         } else if bpc == 16 {
             for row in out.chunks_mut(row_bytes) {
                 let mut i = bpp;
@@ -4111,6 +4108,13 @@ pub fn apply_predictor(
         // PNG predictors: each scanline starts with a 1-byte filter type.
         // Capacity is bounded strictly by `data.len()` (never `nrows * row_bytes`, which could
         // allocate gigabytes for a tiny stream with a huge `/Columns` header!).
+        //
+        // Filters 0 (None) and 1 (Sub) do not depend on the previous scanline, so those rows
+        // can be reconstructed independently. Filters 2–4 need the reconstructed row above
+        // and stay on the serial path below.
+        if let Some(out) = png_unpredict_independent_rows(&data, bpp, row_bytes) {
+            return Ok(out);
+        }
         let mut out = Vec::with_capacity(data.len());
 
         let mut offset = 0usize;
@@ -4303,4 +4307,137 @@ pub fn apply_predictor(
     }
 
     Ok(data)
+}
+
+/// Undo TIFF Predictor 2 at 8 bits per component. Scanlines do not depend on each other.
+fn tiff_unpredict_bpc8(out: &mut [u8], row_bytes: usize, bpp: usize) {
+    let undo_row = |row: &mut [u8]| {
+        for i in bpp..row.len() {
+            row[i] = row[i].wrapping_add(row[i - bpp]);
+        }
+    };
+    let parallel = out.len() >= 64 * 1024
+        && row_bytes > 0
+        && crate::pool::available_threads() >= 2
+        && out.len() / row_bytes >= 8;
+    if parallel {
+        crate::pool::parallel_chunks_mut(out, row_bytes, |_, row| undo_row(row));
+    } else {
+        for row in out.chunks_mut(row_bytes) {
+            undo_row(row);
+        }
+    }
+}
+
+/// Reconstruct one PNG scanline that does not need the row above (filter 0 or 1).
+fn unpredict_png_indep_row(filter: u8, src: &[u8], dst: &mut [u8], bpp: usize) {
+    let avail = dst.len();
+    match filter {
+        0 => dst.copy_from_slice(src),
+        1 => {
+            let head = bpp.min(avail);
+            dst[..head].copy_from_slice(&src[..head]);
+            if bpp == 3 && avail > 3 {
+                let (mut a0, mut a1, mut a2) = (dst[0], dst[1], dst[2]);
+                let mut i = 3;
+                while i + 2 < avail {
+                    a0 = src[i].wrapping_add(a0);
+                    a1 = src[i + 1].wrapping_add(a1);
+                    a2 = src[i + 2].wrapping_add(a2);
+                    dst[i] = a0;
+                    dst[i + 1] = a1;
+                    dst[i + 2] = a2;
+                    i += 3;
+                }
+                while i < avail {
+                    dst[i] = src[i].wrapping_add(dst[i - 3]);
+                    i += 1;
+                }
+            } else if bpp == 4 && avail > 4 {
+                let (mut a0, mut a1, mut a2, mut a3) = (dst[0], dst[1], dst[2], dst[3]);
+                let mut i = 4;
+                while i + 3 < avail {
+                    a0 = src[i].wrapping_add(a0);
+                    a1 = src[i + 1].wrapping_add(a1);
+                    a2 = src[i + 2].wrapping_add(a2);
+                    a3 = src[i + 3].wrapping_add(a3);
+                    dst[i] = a0;
+                    dst[i + 1] = a1;
+                    dst[i + 2] = a2;
+                    dst[i + 3] = a3;
+                    i += 4;
+                }
+                while i < avail {
+                    dst[i] = src[i].wrapping_add(dst[i - 4]);
+                    i += 1;
+                }
+            } else {
+                for i in head..avail {
+                    dst[i] = src[i].wrapping_add(dst[i - bpp]);
+                }
+            }
+        }
+        _ => dst.copy_from_slice(src),
+    }
+}
+
+/// If every PNG scanline uses filter 0 or 1, reconstruct them in parallel and return the image.
+/// Returns `None` when any row needs the previous scanline, so the caller can take the serial path.
+fn png_unpredict_independent_rows(data: &[u8], bpp: usize, row_bytes: usize) -> Option<Vec<u8>> {
+    if row_bytes == 0 || data.is_empty() {
+        return None;
+    }
+    // Collect row layout and reject as soon as a dependent filter appears.
+    let mut rows: Vec<(usize, usize, usize)> = Vec::new(); // (payload_off, out_off, avail)
+    let mut offset = 0usize;
+    let mut out_len = 0usize;
+    while offset < data.len() {
+        let filter = data[offset];
+        if filter > 1 {
+            return None;
+        }
+        offset += 1;
+        let avail = (data.len() - offset).min(row_bytes);
+        if avail == 0 {
+            break;
+        }
+        rows.push((offset, out_len, avail));
+        offset += avail;
+        out_len += avail;
+    }
+    if rows.is_empty() {
+        return Some(Vec::new());
+    }
+
+    // Every output byte is written below: skip the zero-fill of a multi-megabyte image.
+    let mut out = Vec::with_capacity(out_len);
+    unsafe {
+        out.set_len(out_len);
+    }
+    let parallel = data.len() >= 64 * 1024
+        && crate::pool::available_threads() >= 2
+        && rows.len() >= 8;
+    if parallel {
+        let data_ptr = data.as_ptr() as usize;
+        let out_ptr = out.as_mut_ptr() as usize;
+        let rows_ref = &rows;
+        crate::pool::parallel_for(rows.len(), |ri| {
+            let (payload_off, out_off, avail) = rows_ref[ri];
+            let filter = unsafe { *(data_ptr as *const u8).add(payload_off - 1) };
+            let src = unsafe { std::slice::from_raw_parts((data_ptr as *const u8).add(payload_off), avail) };
+            let dst = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut u8).add(out_off), avail) };
+            unpredict_png_indep_row(filter, src, dst, bpp);
+        });
+    } else {
+        for &(payload_off, out_off, avail) in &rows {
+            let filter = data[payload_off - 1];
+            unpredict_png_indep_row(
+                filter,
+                &data[payload_off..payload_off + avail],
+                &mut out[out_off..out_off + avail],
+                bpp,
+            );
+        }
+    }
+    Some(out)
 }

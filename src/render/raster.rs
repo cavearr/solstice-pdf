@@ -283,13 +283,33 @@ fn rasterize_subpaths_mode(
             let band_by0 = by0 + band_r0;
             let band_fy0 = band_by0 as f64;
             let band_fy1 = (band_by0 + band_h) as f64;
-            let mut area = vec![0.0f32; band_h * stride];
-            let mut delta = vec![0.0f32; band_h * stride];
             // One bit per cell an edge has written to. Between marked cells the winding does not
             // change, so whole stretches of a row get one value (and their accumulator cells, never
             // written, are never read either: on large shapes that is nearly all of them).
             let words = (bw + 63) / 64;
-            let mut marks = vec![0u64; band_h * words];
+            // Reuse the band accumulators. Fresh `vec![0.0]` pages are paid with `madvise` on
+            // first touch; a warm buffer only needs the same zeros the sweep already assumes.
+            thread_local! {
+                static SUBPATH_BAND: std::cell::RefCell<(Vec<f32>, Vec<f32>, Vec<u64>)> =
+                    std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new()));
+            }
+            SUBPATH_BAND.with(|slot| {
+            let mut bufs = slot.borrow_mut();
+            let (area, delta, marks) = &mut *bufs;
+            let acc_len = band_h * stride;
+            if area.len() < acc_len {
+                area.resize(acc_len, 0.0);
+            }
+            area[..acc_len].fill(0.0);
+            if delta.len() < acc_len {
+                delta.resize(acc_len, 0.0);
+            }
+            delta[..acc_len].fill(0.0);
+            let mark_len = band_h * words;
+            if marks.len() < mark_len {
+                marks.resize(mark_len, 0);
+            }
+            marks[..mark_len].fill(0);
             for sp in subpaths {
                 let n = sp.pts.len();
                 if n < 2 {
@@ -316,8 +336,8 @@ fn rasterize_subpaths_mode(
                         band_by0,
                         bw,
                         stride,
-                        &mut area,
-                        &mut delta,
+                        area,
+                        delta,
                         |row, col| {
                             if col < bw {
                                 marks[row * words + (col >> 6)] |= 1u64 << (col & 63);
@@ -368,6 +388,7 @@ fn rasterize_subpaths_mode(
             }
             if lp { saw_pos_a.store(true, std::sync::atomic::Ordering::Relaxed); }
             if ln { saw_neg_a.store(true, std::sync::atomic::Ordering::Relaxed); }
+            });
         });
         if check_sign_reversal
             && saw_pos_a.load(std::sync::atomic::Ordering::Relaxed)
@@ -389,8 +410,35 @@ fn rasterize_subpaths_mode(
     // Two accumulators per pixel in the bounding box:
     // - `area[row * stride + col]`: exact signed area contribution inside pixel `(bx0 + col, by0 + row)`
     // - `delta[row * stride + col]`: signed vertical delta entering pixel `(bx0 + col, by0 + row)` (carried to right)
-    let mut area = vec![0.0f32; bh * stride];
-    let mut delta = vec![0.0f32; bh * stride];
+    thread_local! {
+        static SUBPATH_SERIAL: std::cell::RefCell<(Vec<f32>, Vec<f32>, Vec<u64>)> =
+            std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new()));
+    }
+    SUBPATH_SERIAL.with(|slot| -> Option<CoverageMask> {
+    let mut bufs = slot.borrow_mut();
+    let (area, delta, marks) = &mut *bufs;
+    let acc_len = bh * stride;
+    if area.len() < acc_len {
+        area.resize(acc_len, 0.0);
+    }
+    area[..acc_len].fill(0.0);
+    if delta.len() < acc_len {
+        delta.resize(acc_len, 0.0);
+    }
+    delta[..acc_len].fill(0.0);
+    // The batched fill path rasterizes 64-row bands. Those bands sit below the
+    // parallel area gate, and most 64-wide words never see an edge. Mark those
+    // words the same way the parallel rasterizer does, then fill them in one run.
+    // Other serial masks keep the per-pixel sweep.
+    let span_fill = bh == 64 && bw >= 64;
+    let words = (bw + 63) / 64;
+    if span_fill {
+        let mark_len = bh * words;
+        if marks.len() < mark_len {
+            marks.resize(mark_len, 0);
+        }
+        marks[..mark_len].fill(0);
+    }
 
     let fy0 = by0 as f64;
     let fy1 = by1 as f64;
@@ -404,53 +452,103 @@ fn rasterize_subpaths_mode(
         for i in 0..n {
             let p0 = sp.pts[i];
             let p1 = sp.pts[(i + 1) % n];
-            accumulate_edge(
-                p0.0,
-                p0.1,
-                p1.0,
-                p1.1,
-                fx0,
-                fx1,
-                fy0,
-                fy1,
-                bx0,
-                by0,
-                bw,
-                stride,
-                &mut area,
-                &mut delta,
-            );
+            if span_fill {
+                accumulate_edge_marking(
+                    p0.0,
+                    p0.1,
+                    p1.0,
+                    p1.1,
+                    fx0,
+                    fx1,
+                    fy0,
+                    fy1,
+                    bx0,
+                    by0,
+                    bw,
+                    stride,
+                    area,
+                    delta,
+                    |row, col| {
+                        if col < bw {
+                            marks[row * words + (col >> 6)] |= 1u64 << (col & 63);
+                        }
+                    },
+                );
+            } else {
+                accumulate_edge(
+                    p0.0,
+                    p0.1,
+                    p1.0,
+                    p1.1,
+                    fx0,
+                    fx1,
+                    fy0,
+                    fy1,
+                    bx0,
+                    by0,
+                    bw,
+                    stride,
+                    area,
+                    delta,
+                );
+            }
         }
     }
 
-    let mut cov = vec![0.0f32; bw * bh];
+    // The sweep writes every coverage cell, so a pooled buffer needs no zero fill.
+    let mut cov = take_coverage_buffer(bw * bh);
     let mut saw_pos = false;
     let mut saw_neg = false;
+    let coverage = |w: f32| -> f32 {
+        match rule {
+            FillRule::NonZero => w.abs().min(1.0),
+            FillRule::EvenOdd => {
+                let m = w.abs() % 2.0;
+                if m > 1.0 {
+                    2.0 - m
+                } else {
+                    m
+                }
+            }
+        }
+    };
     for r in 0..bh {
         let mut winding = 0.0f32;
         let row_acc = r * stride;
         let row_out = r * bw;
-        for c in 0..bw {
-            let w = winding + area[row_acc + c];
-            winding += delta[row_acc + c];
-            if check_sign_reversal {
-                if w > 0.25 { saw_pos = true; } else if w < -0.25 { saw_neg = true; }
-            }
-            let val = match rule {
-                FillRule::NonZero => w.abs().min(1.0),
-                FillRule::EvenOdd => {
-                    let m = w.abs() % 2.0;
-                    if m > 1.0 {
-                        2.0 - m
-                    } else {
-                        m
+        if span_fill {
+            for wi in 0..words {
+                let c0 = wi * 64;
+                let c1 = (c0 + 64).min(bw);
+                if marks[r * words + wi] == 0 {
+                    if check_sign_reversal {
+                        if winding > 0.25 { saw_pos = true; } else if winding < -0.25 { saw_neg = true; }
                     }
+                    cov[row_out + c0..row_out + c1].fill(coverage(winding));
+                    continue;
                 }
-            };
-            cov[row_out + c] = val;
+                for c in c0..c1 {
+                    let w = winding + area[row_acc + c];
+                    winding += delta[row_acc + c];
+                    if check_sign_reversal {
+                        if w > 0.25 { saw_pos = true; } else if w < -0.25 { saw_neg = true; }
+                    }
+                    cov[row_out + c] = coverage(w);
+                }
+            }
+        } else {
+            for c in 0..bw {
+                let w = winding + area[row_acc + c];
+                winding += delta[row_acc + c];
+                if check_sign_reversal {
+                    if w > 0.25 { saw_pos = true; } else if w < -0.25 { saw_neg = true; }
+                }
+                cov[row_out + c] = coverage(w);
+            }
         }
     }
     if check_sign_reversal && saw_pos && saw_neg {
+        recycle_coverage_buffer(cov);
         return Some(rasterize_exact_union_parallel(
             subpaths, bx0, by0, bx1, by1, rule,
         ));
@@ -462,6 +560,7 @@ fn rasterize_subpaths_mode(
         x1: bx1,
         y1: by1,
         cov,
+    })
     })
 }
 
@@ -1230,6 +1329,62 @@ fn accumulate_edge_marking<M: FnMut(usize, usize)>(
     }
 }
 
+/// Coverage of one axis-aligned rectangle, using the same pixel-area product as a direct
+/// rectangle fill. The mask bbox matches `rasterize_subpaths` for that rectangle.
+pub fn coverage_axis_rect(
+    width: usize,
+    height: usize,
+    clip_bbox: [usize; 4],
+    rx0: f64,
+    ry0: f64,
+    rx1: f64,
+    ry1: f64,
+) -> Option<CoverageMask> {
+    if width == 0 || height == 0 || clip_bbox[0] >= clip_bbox[2] || clip_bbox[1] >= clip_bbox[3] {
+        return None;
+    }
+    if !(rx0.is_finite() && ry0.is_finite() && rx1.is_finite() && ry1.is_finite()) {
+        return None;
+    }
+    let min_x = rx0.min(rx1);
+    let max_x = rx0.max(rx1);
+    let min_y = ry0.min(ry1);
+    let max_y = ry0.max(ry1);
+    let cx1 = clip_bbox[2].min(width);
+    let cy1 = clip_bbox[3].min(height);
+    let bx0 = (min_x.floor().max(0.0) as usize).max(clip_bbox[0]).min(cx1);
+    let bx1 = (max_x.ceil().max(0.0) as usize).min(cx1);
+    let by0 = (min_y.floor().max(0.0) as usize).max(clip_bbox[1]).min(cy1);
+    let by1 = (max_y.ceil().max(0.0) as usize).min(cy1);
+    if bx0 >= bx1 || by0 >= by1 {
+        return None;
+    }
+    let bw = bx1 - bx0;
+    let bh = by1 - by0;
+    let mut cov = take_coverage_buffer(bw * bh);
+    for y in by0..by1 {
+        let py = y as f64;
+        let cy = (max_y.min(py + 1.0) - min_y.max(py)).clamp(0.0, 1.0);
+        let row = (y - by0) * bw;
+        if cy <= 0.0 {
+            cov[row..row + bw].fill(0.0);
+            continue;
+        }
+        for x in bx0..bx1 {
+            let px = x as f64;
+            let cx = (max_x.min(px + 1.0) - min_x.max(px)).clamp(0.0, 1.0);
+            cov[row + (x - bx0)] = (cx * cy) as f32;
+        }
+    }
+    Some(CoverageMask {
+        x0: bx0,
+        y0: by0,
+        x1: bx1,
+        y1: by1,
+        cov,
+    })
+}
+
 /// Paint a `CoverageMask` onto a `Surface` with solid RGB color, opacity, blend mode, clip & SMask.
 pub fn fill_surface_solid(
     surface: &mut Surface,
@@ -1286,12 +1441,43 @@ pub fn fill_surface_solid(
                             )
                         };
                         if let Some(cl) = clip {
-                            for x in x0..x1 {
+                            // A rectangular clip leaves `solid` unset, so the coverage-1 interior
+                            // comes from the rectangle itself. Inside it the clip multiply is 1.
+                            let full = cl.rect_full_cover_x(y);
+                            let mut x = x0;
+                            while x < x1 {
                                 let mut c = cov_ref[mrow + (x - x0)];
-                                if c <= 0.0 { continue; }
-                                c *= cl.alpha_at(x, y);
-                                if c <= 0.0 { continue; }
+                                if c <= 0.0 {
+                                    x += 1;
+                                    continue;
+                                }
+                                let inside = matches!(full, Some((a, b)) if x >= a && x < b);
+                                if !inside {
+                                    c *= cl.alpha_at(x, y);
+                                    if c <= 0.0 {
+                                        x += 1;
+                                        continue;
+                                    }
+                                }
                                 let a_s = (c * opacity).clamp(0.0, 1.0);
+                                if inside && a_s >= 0.9999 {
+                                    let run0 = x;
+                                    x += 1;
+                                    while x < x1 && x < full.unwrap().1 {
+                                        let c2 = cov_ref[mrow + (x - x0)];
+                                        if c2 <= 0.0 {
+                                            break;
+                                        }
+                                        let a2 = (c2 * opacity).clamp(0.0, 1.0);
+                                        if a2 < 0.9999 {
+                                            break;
+                                        }
+                                        x += 1;
+                                    }
+                                    let off = run0 * 3;
+                                    fill_rgb8_slice(&mut out_row[off..off + (x - run0) * 3], r_u8, g_u8, b_u8);
+                                    continue;
+                                }
                                 let off = x * 3;
                                 if a_s >= 0.9999 {
                                     out_row[off] = r_u8;
@@ -1300,6 +1486,7 @@ pub fn fill_surface_solid(
                                 } else if a_s > 0.0 {
                                     blend_rgb8_pixel(&mut out_row[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
                                 }
+                                x += 1;
                             }
                         } else if opaque_op {
                             for x in x0..x1 {
@@ -1333,11 +1520,15 @@ pub fn fill_surface_solid(
                 let mrow = (y - mask.y0) * bw;
                 let srow = y * w;
                 if let Some(cl) = clip {
+                    let full = cl.rect_full_cover_x(y);
                     for x in mask.x0..mask.x1 {
                         let mut c = mask.cov[mrow + (x - mask.x0)];
                         if c <= 0.0 { continue; }
-                        c *= cl.alpha_at(x, y);
-                        if c <= 0.0 { continue; }
+                        let inside = matches!(full, Some((a, b)) if x >= a && x < b);
+                        if !inside {
+                            c *= cl.alpha_at(x, y);
+                            if c <= 0.0 { continue; }
+                        }
                         let a_s = (c * opacity).clamp(0.0, 1.0);
                         let off = (srow + x) * 3;
                         if a_s >= 0.9999 {
@@ -1396,22 +1587,54 @@ pub fn fill_surface_solid(
                     let out_row = unsafe {
                         std::slice::from_raw_parts_mut((base_ptr as *mut [f32; 4]).add(crow), w)
                     };
-                    for x in x0..x1 {
+                    let full = clip.and_then(|cl| cl.rect_full_cover_x(y));
+                    let mut x = x0;
+                    while x < x1 {
                         let mut c = cov_ref[mrow + (x - x0)];
                         if c <= 0.0 {
+                            x += 1;
                             continue;
                         }
+                        let inside = matches!(full, Some((a, b)) if x >= a && x < b);
                         if let Some(cl) = clip {
-                            c *= cl.alpha_at(x, y);
-                            if c <= 0.0 {
-                                continue;
+                            if !inside {
+                                c *= cl.alpha_at(x, y);
+                                if c <= 0.0 {
+                                    x += 1;
+                                    continue;
+                                }
                             }
                         }
                         let a_s = (c * opacity).clamp(0.0, 1.0);
                         if a_s <= 0.0 {
+                            x += 1;
+                            continue;
+                        }
+                        // `blend_f32_pixel` replaces the destination once alpha reaches 0.99999.
+                        // A run of such pixels inside the clip interior is the same store.
+                        if inside && a_s >= 0.99999 {
+                            let run0 = x;
+                            x += 1;
+                            let run1 = full.unwrap().1.min(x1);
+                            while x < run1 {
+                                let c2 = cov_ref[mrow + (x - x0)];
+                                if c2 <= 0.0 {
+                                    break;
+                                }
+                                let a2 = (c2 * opacity).clamp(0.0, 1.0);
+                                if a2 < 0.99999 {
+                                    break;
+                                }
+                                x += 1;
+                            }
+                            let px = [rgb[0], rgb[1], rgb[2], 1.0];
+                            for slot in &mut out_row[run0..x] {
+                                *slot = px;
+                            }
                             continue;
                         }
                         blend_f32_pixel(&mut out_row[x], rgb, a_s, premul);
+                        x += 1;
                     }
                 }
             });
@@ -1420,15 +1643,19 @@ pub fn fill_surface_solid(
         for y in mask.y0..mask.y1 {
             let mrow = (y - mask.y0) * bw;
             let srow = y * w;
+            let full = clip.and_then(|cl| cl.rect_full_cover_x(y));
             for x in mask.x0..mask.x1 {
                 let mut c = mask.cov[mrow + (x - mask.x0)];
                 if c <= 0.0 {
                     continue;
                 }
+                let inside = matches!(full, Some((a, b)) if x >= a && x < b);
                 if let Some(cl) = clip {
-                    c *= cl.alpha_at(x, y);
-                    if c <= 0.0 {
-                        continue;
+                    if !inside {
+                        c *= cl.alpha_at(x, y);
+                        if c <= 0.0 {
+                            continue;
+                        }
                     }
                 }
                 let a_s = (c * opacity).clamp(0.0, 1.0);
@@ -1477,15 +1704,23 @@ pub fn fill_surface_solid(
                 let y = y0 + r_start + dr;
                 let mrow = (r_start + dr) * bw;
                 let srow = y * w;
+                // Rectangular clips leave `solid` unset. Inside the coverage-1 interior the
+                // clip multiply is exactly 1, so the Porter-Duff inputs stay the same.
+                let full = clip.and_then(|cl| {
+                    cl.rect_full_cover_x(y).or_else(|| cl.solid_x_range(y))
+                });
                 for x in x0..x1 {
                     let mut f_s = cov_ref[mrow + (x - x0)];
                     if f_s <= 0.0 {
                         continue;
                     }
                     if let Some(cl) = clip {
-                        f_s *= cl.alpha_at(x, y);
-                        if f_s <= 0.0 {
-                            continue;
+                        let inside = matches!(full, Some((a, b)) if x >= a && x < b);
+                        if !inside {
+                            f_s *= cl.alpha_at(x, y);
+                            if f_s <= 0.0 {
+                                continue;
+                            }
                         }
                     }
                     f_s = f_s.clamp(0.0, 1.0);
@@ -1539,15 +1774,21 @@ pub fn fill_surface_solid(
     for y in mask.y0..mask.y1 {
         let mrow = (y - mask.y0) * bw;
         let srow = y * w;
+        let full = clip.and_then(|cl| {
+            cl.rect_full_cover_x(y).or_else(|| cl.solid_x_range(y))
+        });
         for x in mask.x0..mask.x1 {
             let mut c = mask.cov[mrow + (x - mask.x0)];
             if c <= 0.0 {
                 continue;
             }
             if let Some(cl) = clip {
-                c *= cl.alpha_at(x, y);
-                if c <= 0.0 {
-                    continue;
+                let inside = matches!(full, Some((a, b)) if x >= a && x < b);
+                if !inside {
+                    c *= cl.alpha_at(x, y);
+                    if c <= 0.0 {
+                        continue;
+                    }
                 }
             }
             surface.composite_pixel(srow + x, rgb, c, opacity, mode, smask);
@@ -1804,8 +2045,17 @@ pub fn intersect_clip_mask(
 ) {
     if clip.is_empty() {
         deferred.pending_fill = None;
+        clip.solid = None;
+        clip.solid_rows.clear();
         return;
     }
+    // A new path replaces the mask. Keep the previous interior only long enough to decide
+    // whether the intersected clip still has a coverage-1 rectangle.
+    let parent_was_rect = clip.is_rect();
+    let prev_solid = clip.solid;
+    let prev_origin_y = clip.origin_y;
+    let prev_rows = std::mem::take(&mut clip.solid_rows);
+    clip.solid = None;
 
     // Compute tight 2D bounds of the new clip path BEFORE materializing `clip` so
     // non-rectangular clips allocate ONLY their tight cropped window (`mask_w × mask_h`)!
@@ -1965,6 +2215,16 @@ pub fn intersect_clip_mask(
                 clip.row_x0 = row_x0;
                 clip.row_x1 = row_x1;
                 clip.bbox = if nx0 < nx1 && ny0 < ny1 { [nx0, ny0, nx1, ny1] } else { [0, 0, 0, 0] };
+                finish_clip_solid(
+                    clip,
+                    subpaths,
+                    rule,
+                    rect_opt,
+                    parent_was_rect,
+                    prev_solid,
+                    prev_origin_y,
+                    &prev_rows,
+                );
                 return;
             } else {
                 clip.rect = Some([0.0, 0.0, 0.0, 0.0]);
@@ -2410,6 +2670,376 @@ pub fn intersect_clip_mask(
     } else {
         clip.bbox = [nx0, ny0, nx1, ny1];
     }
+    finish_clip_solid(
+        clip,
+        subpaths,
+        rule,
+        clip.rect,
+        parent_was_rect,
+        prev_solid,
+        prev_origin_y,
+        &prev_rows,
+    );
+}
+
+/// Record a coverage-1 interior painters may skip. A rounded rectangle keeps one rectangle;
+/// any other large clip gets one span per row, taken from the path geometry and checked only
+/// at the span ends and the midpoint.
+fn finish_clip_solid(
+    clip: &mut ClipMask,
+    subpaths: &[Subpath],
+    rule: FillRule,
+    parent_rect: Option<[f64; 4]>,
+    parent_was_rect: bool,
+    prev_solid: Option<[usize; 4]>,
+    prev_origin_y: usize,
+    prev_rows: &[(u32, u32)],
+) {
+    let prev_had_rows = prev_rows.iter().any(|&(a, b)| a < b);
+    clip.solid = accept_rounded_solid(
+        rounded_rect_solid(clip, subpaths, parent_rect),
+        parent_was_rect,
+        prev_solid,
+        prev_had_rows,
+    );
+    clip.solid_rows.clear();
+    if clip.solid.is_some() {
+        return;
+    }
+    if !(parent_was_rect || prev_solid.is_some() || prev_had_rows) {
+        return;
+    }
+    record_solid_rows(
+        clip,
+        subpaths,
+        rule,
+        parent_rect,
+        prev_solid,
+        prev_origin_y,
+        prev_rows,
+    );
+}
+
+/// Keep a claimed coverage-1 rectangle only when the clip before this intersection already
+/// covered it: either that clip was a rectangle, or its own recorded interior contains the new one.
+fn accept_rounded_solid(
+    candidate: Option<[usize; 4]>,
+    parent_was_rect: bool,
+    prev_solid: Option<[usize; 4]>,
+    prev_had_rows: bool,
+) -> Option<[usize; 4]> {
+    let s = candidate?;
+    if parent_was_rect || prev_solid.is_some() || prev_had_rows {
+        // The previous clip already had a proven coverage-1 interior. The candidate border
+        // was checked on the final mask.
+        return Some(s);
+    }
+    None
+}
+
+#[inline]
+fn clip_alpha_is_one(clip: &ClipMask, x: usize, y: usize) -> bool {
+    if x < clip.origin_x || y < clip.origin_y {
+        return false;
+    }
+    let lx = x - clip.origin_x;
+    let ly = y - clip.origin_y;
+    lx < clip.mask_w && ly < clip.mask_h && clip.alpha[ly * clip.mask_w + lx] == 1.0
+}
+
+/// Build one coverage-1 span per mask row from the clip path, without scanning the mask area.
+/// The span is inset from the geometric interior, then the two ends and the midpoint are
+/// required to be coverage 1 on the mask that was just built.
+fn record_solid_rows(
+    clip: &mut ClipMask,
+    subpaths: &[Subpath],
+    rule: FillRule,
+    parent_rect: Option<[f64; 4]>,
+    prev_solid: Option<[usize; 4]>,
+    prev_origin_y: usize,
+    prev_rows: &[(u32, u32)],
+) {
+    if clip.alpha.is_empty() || clip.is_empty() || clip.mask_h == 0 || clip.mask_w == 0 {
+        return;
+    }
+    let area = clip.mask_w.saturating_mul(clip.mask_h);
+    if area < 300_000 {
+        return;
+    }
+
+    struct Edge {
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+    }
+    let mut edges: Vec<Edge> = Vec::new();
+    for sp in subpaths {
+        if sp.pts.len() < 2 {
+            continue;
+        }
+        for w in sp.pts.windows(2) {
+            let (x0, y0) = w[0];
+            let (x1, y1) = w[1];
+            if (y0 - y1).abs() > 1e-9 {
+                edges.push(Edge { x0, y0, x1, y1 });
+            }
+        }
+        if sp.closed || sp.pts.len() >= 2 {
+            let (x0, y0) = sp.pts[sp.pts.len() - 1];
+            let (x1, y1) = sp.pts[0];
+            if (x0 - x1).abs() > 1e-9 || (y0 - y1).abs() > 1e-9 {
+                if (y0 - y1).abs() > 1e-9 {
+                    edges.push(Edge { x0, y0, x1, y1 });
+                }
+            }
+        }
+    }
+    if edges.is_empty() || edges.len() > 4096 {
+        return;
+    }
+
+    // Each row only needs the edges that cross it. Sorting by the lower end keeps that
+    // set current as `ys` rises; hits are then emitted in the original edge order so the
+    // stable sort below sees the same sequence as a full scan.
+    let mut by_ymin: Vec<usize> = (0..edges.len()).collect();
+    by_ymin.sort_by(|&ia, &ib| {
+        let ya = edges[ia].y0.min(edges[ia].y1);
+        let yb = edges[ib].y0.min(edges[ib].y1);
+        ya.partial_cmp(&yb)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(ia.cmp(&ib))
+    });
+    let mut next_edge = 0usize;
+    let mut active: Vec<usize> = Vec::with_capacity(edges.len().min(64));
+
+    let mut rows = vec![(0u32, 0u32); clip.mask_h];
+    let mut hits: Vec<(f64, i32)> = Vec::with_capacity(edges.len());
+    let mut solid_px = 0usize;
+    let y_base = clip.origin_y;
+    for ly in 0..clip.mask_h {
+        let y = y_base + ly;
+        let ys = y as f64 + 0.5;
+        while next_edge < by_ymin.len() {
+            let ei = by_ymin[next_edge];
+            let ymin = edges[ei].y0.min(edges[ei].y1);
+            if ymin <= ys {
+                active.push(ei);
+                next_edge += 1;
+            } else {
+                break;
+            }
+        }
+        active.retain(|&ei| edges[ei].y0.max(edges[ei].y1) > ys);
+        if y < clip.bbox[1] || y >= clip.bbox[3] {
+            continue;
+        }
+        active.sort_unstable();
+        hits.clear();
+        for &ei in &active {
+            let e = &edges[ei];
+            let (y0, y1) = (e.y0, e.y1);
+            if (y0 <= ys && y1 > ys) || (y1 <= ys && y0 > ys) {
+                let t = (ys - y0) / (y1 - y0);
+                let x = e.x0 + t * (e.x1 - e.x0);
+                let wind = if y1 > y0 { 1 } else { -1 };
+                hits.push((x, wind));
+            }
+        }
+        if hits.len() < 2 {
+            continue;
+        }
+        hits.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut best: Option<(f64, f64)> = None;
+        let mut wind = 0i32;
+        let mut inside = false;
+        let mut start = 0.0f64;
+        for &(x, w) in &hits {
+            let was = inside;
+            match rule {
+                FillRule::NonZero => {
+                    wind += w;
+                    inside = wind != 0;
+                }
+                FillRule::EvenOdd => {
+                    wind += 1;
+                    inside = (wind & 1) != 0;
+                }
+            }
+            if !was && inside {
+                start = x;
+            } else if was && !inside {
+                let better = match best {
+                    Some((a, b)) => x - start > b - a,
+                    None => true,
+                };
+                if better {
+                    best = Some((start, x));
+                }
+            }
+        }
+        let Some((left, right)) = best else {
+            continue;
+        };
+        // Inset one pixel past the geometric edge so the span stays inside coverage 1.
+        let mut x0 = (left.ceil().max(0.0) as usize).saturating_add(1);
+        let mut x1 = (right.floor().max(0.0) as usize).saturating_sub(1);
+        if let Some([rx0, _, rx1, _]) = parent_rect {
+            x0 = x0.max(rx0.ceil().max(0.0) as usize + 1);
+            x1 = x1.min(rx1.floor().max(0.0) as usize);
+        }
+        if let Some([sx0, sy0, sx1, sy1]) = prev_solid {
+            if y < sy0 || y >= sy1 {
+                continue;
+            }
+            x0 = x0.max(sx0);
+            x1 = x1.min(sx1);
+        }
+        if !prev_rows.is_empty() {
+            if y < prev_origin_y {
+                continue;
+            }
+            let ply = y - prev_origin_y;
+            if ply >= prev_rows.len() {
+                continue;
+            }
+            let (px0, px1) = prev_rows[ply];
+            if px0 >= px1 {
+                continue;
+            }
+            x0 = x0.max(px0 as usize);
+            x1 = x1.min(px1 as usize);
+        }
+        x0 = x0.max(clip.bbox[0]).max(clip.origin_x);
+        x1 = x1.min(clip.bbox[2]).min(clip.origin_x + clip.mask_w);
+        // Pull the ends inward until both ends and the midpoint are coverage 1.
+        let mut ok = false;
+        for _ in 0..4 {
+            if x1 < x0 + 4 {
+                break;
+            }
+            let mid = x0 + (x1 - x0) / 2;
+            if clip_alpha_is_one(clip, x0, y)
+                && clip_alpha_is_one(clip, x1 - 1, y)
+                && clip_alpha_is_one(clip, mid, y)
+            {
+                ok = true;
+                break;
+            }
+            x0 += 1;
+            x1 -= 1;
+        }
+        if !ok {
+            continue;
+        }
+        rows[ly] = (x0 as u32, x1 as u32);
+        solid_px = solid_px.saturating_add(x1 - x0);
+    }
+    if solid_px >= 200_000 {
+        clip.solid_rows = rows;
+    }
+}
+
+/// When `subpaths` is one axis-aligned rectangle with optional rounded corners, return a
+/// conservative pixel rectangle whose coverage in `clip` is exactly 1. The mask itself is
+/// unchanged: this only records where painters may skip it.
+fn rounded_rect_solid(
+    clip: &ClipMask,
+    subpaths: &[Subpath],
+    parent_rect: Option<[f64; 4]>,
+) -> Option<[usize; 4]> {
+    if clip.alpha.is_empty() || clip.is_empty() || subpaths.len() != 1 {
+        return None;
+    }
+    let pts = &subpaths[0].pts;
+    if pts.len() < 4 {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &(x, y) in pts {
+        if x < min_x { min_x = x; }
+        if y < min_y { min_y = y; }
+        if x > max_x { max_x = x; }
+        if y > max_y { max_y = y; }
+    }
+    let bw = max_x - min_x;
+    let bh = max_y - min_y;
+    if !(bw > 8.0 && bh > 8.0) {
+        return None;
+    }
+    const EDGE: f64 = 0.75;
+    let mut radius = 0.0f64;
+    for &(x, y) in pts {
+        let dl = x - min_x;
+        let dr = max_x - x;
+        let db = y - min_y;
+        let dt = max_y - y;
+        if dl <= EDGE || dr <= EDGE || db <= EDGE || dt <= EDGE {
+            continue;
+        }
+        let dx = dl.min(dr);
+        let dy = db.min(dt);
+        if dx > radius { radius = dx; }
+        if dy > radius { radius = dy; }
+    }
+    if radius > 0.30 * bw.min(bh) {
+        return None;
+    }
+    let corner = radius + EDGE + 1.0;
+    for &(x, y) in pts {
+        let dl = x - min_x;
+        let dr = max_x - x;
+        let db = y - min_y;
+        let dt = max_y - y;
+        if dl <= EDGE || dr <= EDGE || db <= EDGE || dt <= EDGE {
+            continue;
+        }
+        if dl.min(dr) > corner || db.min(dt) > corner {
+            return None;
+        }
+    }
+    let inset = (radius.ceil() as usize).saturating_add(2);
+    let mut x0 = (min_x.ceil().max(0.0) as usize).saturating_add(inset);
+    let mut y0 = (min_y.ceil().max(0.0) as usize).saturating_add(inset);
+    let mut x1 = (max_x.floor().max(0.0) as usize).saturating_sub(inset);
+    let mut y1 = (max_y.floor().max(0.0) as usize).saturating_sub(inset);
+    if let Some([rx0, ry0, rx1, ry1]) = parent_rect {
+        x0 = x0.max(rx0.ceil().max(0.0) as usize + 1);
+        y0 = y0.max(ry0.ceil().max(0.0) as usize + 1);
+        x1 = x1.min(rx1.floor().max(0.0) as usize);
+        y1 = y1.min(ry1.floor().max(0.0) as usize);
+    }
+    x0 = x0.max(clip.bbox[0]);
+    y0 = y0.max(clip.bbox[1]);
+    x1 = x1.min(clip.bbox[2]);
+    y1 = y1.min(clip.bbox[3]);
+    if x1 < x0 + 4 || y1 < y0 + 4 {
+        return None;
+    }
+    // The claimed interior must really be coverage 1 on its border; a wrong guess is dropped.
+    let solid = |x: usize, y: usize| -> bool {
+        if x < clip.origin_x || y < clip.origin_y {
+            return false;
+        }
+        let lx = x - clip.origin_x;
+        let ly = y - clip.origin_y;
+        lx < clip.mask_w && ly < clip.mask_h && clip.alpha[ly * clip.mask_w + lx] == 1.0
+    };
+    for x in x0..x1 {
+        if !solid(x, y0) || !solid(x, y1 - 1) {
+            return None;
+        }
+    }
+    for y in y0..y1 {
+        if !solid(x0, y) || !solid(x1 - 1, y) {
+            return None;
+        }
+    }
+    Some([x0, y0, x1, y1])
 }
 
 /// Fast-path axis-aligned rectangle fill directly onto `surface` (parallelized across all cores for large rects!).
@@ -2563,6 +3193,225 @@ pub fn fill_rect_fast(
             }
             return;
         }
+        // Rounded-rectangle clip: inside `solid` the mask is exactly 1, so the fill interior is a
+        // plain rectangle. The ring around it still multiplies the clip coverage.
+        if let Some(cl) = clip {
+            if let Some([sx0, sy0, sx1, sy1]) = cl.solid {
+                let fx0 = ix0.max(sx0).min(ix1);
+                let fx1 = ix1.min(sx1).max(fx0);
+                let fy0 = iy0.max(sy0).min(iy1);
+                let fy1 = iy1.min(sy1).max(fy0);
+                let bulk_px = (fx1 - fx0).saturating_mul(fy1 - fy0);
+                // Below this the existing parallel clip multiply is already cheap, and the
+                // extra pass costs more than the mask reads it saves.
+                if fx0 < fx1 && fy0 < fy1 && bulk_px >= 300_000 {
+                    let opaque_src = opacity >= 0.9999;
+                    let base_ptr = rgb8.as_mut_ptr() as usize;
+                    let fill_rows = |r0: usize, r_cnt: usize| {
+                        for dr in 0..r_cnt {
+                            let y = fy0 + r0 + dr;
+                            unsafe {
+                                let row = std::slice::from_raw_parts_mut(
+                                    (base_ptr as *mut u8).add((y * w + fx0) * 3),
+                                    (fx1 - fx0) * 3,
+                                );
+                                if opaque_src {
+                                    fill_rgb8_slice(row, sr, sg, sb);
+                                } else {
+                                    for px in row.chunks_exact_mut(3) {
+                                        blend_rgb8_pixel(px, rgb[0], rgb[1], rgb[2], opacity);
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    let total_rows = fy1 - fy0;
+                    let bulk = (fx1 - fx0).saturating_mul(total_rows);
+                    if bulk >= 65_536 && total_rows >= 8 && crate::pool::available_threads() >= 2 {
+                        let n_threads = crate::pool::available_threads().min(total_rows);
+                        let rows_per = (total_rows + n_threads - 1) / n_threads;
+                        let n_bands = (total_rows + rows_per - 1) / rows_per;
+                        crate::pool::parallel_for(n_bands, |tid| {
+                            let r0 = tid * rows_per;
+                            let r_cnt = (total_rows - r0).min(rows_per);
+                            fill_rows(r0, r_cnt);
+                        });
+                    } else {
+                        fill_rows(0, total_rows);
+                    }
+                    let paint_ring = |y: usize| {
+                        let cy = ((y as f64 + 1.0).min(ry1) - (y as f64).max(ry0)).clamp(0.0, 1.0) as f32;
+                        if cy <= 0.0 {
+                            return;
+                        }
+                        let full_y = y >= iy0 && y < iy1;
+                        let in_bulk_y = y >= fy0 && y < fy1;
+                        unsafe {
+                            let row = std::slice::from_raw_parts_mut(
+                                (base_ptr as *mut u8).add(y * w * 3),
+                                w * 3,
+                            );
+                            let mut paint_x = |x: usize| {
+                                let mut c = if full_y && x >= ix0 && x < ix1 {
+                                    1.0f32
+                                } else {
+                                    let cx = ((x as f64 + 1.0).min(rx1) - (x as f64).max(rx0)).clamp(0.0, 1.0) as f32;
+                                    cx * cy
+                                };
+                                if c <= 0.0 {
+                                    return;
+                                }
+                                c *= cl.alpha_at(x, y);
+                                if c <= 0.0 {
+                                    return;
+                                }
+                                let off = x * 3;
+                                if opaque_src && c >= 0.9999 {
+                                    row[off] = sr;
+                                    row[off + 1] = sg;
+                                    row[off + 2] = sb;
+                                } else {
+                                    let a_s = (c * opacity).clamp(0.0, 1.0);
+                                    if a_s > 0.0 {
+                                        blend_rgb8_pixel(&mut row[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
+                                    }
+                                }
+                            };
+                            if in_bulk_y {
+                                for x in bx0..fx0.min(bx1) {
+                                    paint_x(x);
+                                }
+                                for x in fx1.max(bx0)..bx1 {
+                                    paint_x(x);
+                                }
+                            } else {
+                                for x in bx0..bx1 {
+                                    paint_x(x);
+                                }
+                            }
+                        }
+                    };
+                    let ring_rows = by1 - by0;
+                    if ring_rows >= 16 && crate::pool::available_threads() >= 2 {
+                        let n_threads = crate::pool::available_threads().min(ring_rows);
+                        let rows_per = (ring_rows + n_threads - 1) / n_threads;
+                        let n_bands = (ring_rows + rows_per - 1) / rows_per;
+                        crate::pool::parallel_for(n_bands, |tid| {
+                            let r0 = by0 + tid * rows_per;
+                            let r1 = (r0 + rows_per).min(by1);
+                            for y in r0..r1 {
+                                paint_ring(y);
+                            }
+                        });
+                    } else {
+                        for y in by0..by1 {
+                            paint_ring(y);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        // Rectilinear clip (an L, a frame): each row has a coverage-1 span. Paint that span
+        // as a plain fill and multiply the mask only outside it.
+        if let Some(cl) = clip {
+            if !cl.solid_rows.is_empty() && (bx1 - bx0).saturating_mul(by1 - by0) >= 300_000 {
+                let base_ptr = rgb8.as_mut_ptr() as usize;
+                let opaque_src = opacity >= 0.9999;
+                let paint_row = |y: usize| {
+                    let cy = ((y as f64 + 1.0).min(ry1) - (y as f64).max(ry0)).clamp(0.0, 1.0) as f32;
+                    if cy <= 0.0 {
+                        return;
+                    }
+                    let full_y = y >= iy0 && y < iy1;
+                    let span = if full_y { cl.solid_x_range(y) } else { None };
+                    let (mid0, mid1) = match span {
+                        Some((sx0, sx1)) => {
+                            let a = ix0.max(sx0).min(ix1);
+                            let b = ix1.min(sx1).max(a);
+                            (a, b)
+                        }
+                        None => (0, 0),
+                    };
+                    let paint_x = |x: usize| {
+                        let mut c = if full_y && x >= ix0 && x < ix1 {
+                            1.0f32
+                        } else {
+                            let cx = ((x as f64 + 1.0).min(rx1) - (x as f64).max(rx0)).clamp(0.0, 1.0) as f32;
+                            cx * cy
+                        };
+                        if c <= 0.0 {
+                            return;
+                        }
+                        if !cl.solid_contains(x, y) {
+                            c *= cl.alpha_at(x, y);
+                            if c <= 0.0 {
+                                return;
+                            }
+                        }
+                        unsafe {
+                            let p = std::slice::from_raw_parts_mut(
+                                (base_ptr as *mut u8).add((y * w + x) * 3),
+                                3,
+                            );
+                            if opaque_src && c >= 0.9999 {
+                                p[0] = sr;
+                                p[1] = sg;
+                                p[2] = sb;
+                            } else {
+                                let a_s = (c * opacity).clamp(0.0, 1.0);
+                                if a_s > 0.0 {
+                                    blend_rgb8_pixel(p, rgb[0], rgb[1], rgb[2], a_s);
+                                }
+                            }
+                        }
+                    };
+                    if mid0 < mid1 {
+                        for x in bx0..mid0 {
+                            paint_x(x);
+                        }
+                        unsafe {
+                            let dst = std::slice::from_raw_parts_mut(
+                                (base_ptr as *mut u8).add((y * w + mid0) * 3),
+                                (mid1 - mid0) * 3,
+                            );
+                            if opaque_src {
+                                fill_rgb8_slice(dst, sr, sg, sb);
+                            } else {
+                                for px in dst.chunks_exact_mut(3) {
+                                    blend_rgb8_pixel(px, rgb[0], rgb[1], rgb[2], opacity);
+                                }
+                            }
+                        }
+                        for x in mid1..bx1 {
+                            paint_x(x);
+                        }
+                    } else {
+                        for x in bx0..bx1 {
+                            paint_x(x);
+                        }
+                    }
+                };
+                let rows = by1 - by0;
+                if rows >= 16 && crate::pool::available_threads() >= 2 {
+                    let nt = crate::pool::available_threads().min(rows);
+                    let rpb = (rows + nt - 1) / nt;
+                    let nb = (rows + rpb - 1) / rpb;
+                    crate::pool::parallel_for(nb, |tid| {
+                        let r0 = by0 + tid * rpb;
+                        let r1 = (r0 + rpb).min(by1);
+                        for y in r0..r1 {
+                            paint_row(y);
+                        }
+                    });
+                } else {
+                    for y in by0..by1 {
+                        paint_row(y);
+                    }
+                }
+                return;
+            }
+        }
         // Parallel multi-core fallback on Direct RGB8 for large rectangles with non-rect clip masks!
         let bbox_rows = by1 - by0;
         let bbox_area = (bx1 - bx0).saturating_mul(bbox_rows);
@@ -2593,9 +3442,11 @@ pub fn fill_rect_fast(
                             continue;
                         }
                         if let Some(cl) = clip {
-                            c *= cl.alpha_at(x, y);
-                            if c <= 0.0 {
-                                continue;
+                            if !cl.solid_contains(x, y) {
+                                c *= cl.alpha_at(x, y);
+                                if c <= 0.0 {
+                                    continue;
+                                }
                             }
                         }
                         let off = (row + x) * 3;
@@ -2811,6 +3662,86 @@ pub fn fill_rect_fast(
     }
 }
 
+/// Bitmap-clip coverage of one pixel. Same result as `ClipMask::alpha_at` when the clip
+/// stores a mask; the caller only uses this for that case.
+#[inline(always)]
+fn bitmap_clip_alpha(clip: &ClipMask, x: usize, y: usize) -> f32 {
+    if x < clip.origin_x || y < clip.origin_y {
+        return 0.0;
+    }
+    let lx = x - clip.origin_x;
+    let ly = y - clip.origin_y;
+    if lx >= clip.mask_w || ly >= clip.mask_h {
+        return 0.0;
+    }
+    clip.alpha[ly * clip.mask_w + lx]
+}
+
+/// Paint a flat RGB8 fill span through a bitmap clip.
+/// Columns outside the clip row range have coverage 0 and stay untouched. Inside the range,
+/// a zero-coverage run is skipped, a run that stores opaquely is written in one slice, and
+/// partial coverage keeps the same per-pixel blend as the scalar path.
+fn paint_rgb8_flat_bitmap_clip(
+    out_row: &mut [u8],
+    mut x: usize,
+    mut x_end: usize,
+    y: usize,
+    cov: f32,
+    opacity: f32,
+    rgb: [f32; 3],
+    sr: u8,
+    sg: u8,
+    sb: u8,
+    clip: &ClipMask,
+) {
+    if x >= x_end {
+        return;
+    }
+    if !clip.row_x0.is_empty() && y >= clip.origin_y {
+        let ly = y - clip.origin_y;
+        if ly < clip.row_x0.len() && ly < clip.row_x1.len() {
+            let rx0 = clip.row_x0[ly];
+            let rx1 = clip.row_x1[ly];
+            if rx0 >= rx1 || x_end <= rx0 || x >= rx1 {
+                return;
+            }
+            if x < rx0 {
+                x = rx0;
+            }
+            if x_end > rx1 {
+                x_end = rx1;
+            }
+        }
+    }
+    while x < x_end {
+        let alpha = bitmap_clip_alpha(clip, x, y);
+        let a_s = (cov * alpha * opacity).clamp(0.0, 1.0);
+        if a_s <= 0.0 {
+            x += 1;
+            while x < x_end && bitmap_clip_alpha(clip, x, y) <= 0.0 {
+                x += 1;
+            }
+            continue;
+        }
+        if a_s >= 0.99999 {
+            let run0 = x;
+            x += 1;
+            while x < x_end {
+                let a2 = (cov * bitmap_clip_alpha(clip, x, y) * opacity).clamp(0.0, 1.0);
+                if a2 < 0.99999 {
+                    break;
+                }
+                x += 1;
+            }
+            fill_rgb8_slice(&mut out_row[run0 * 3..x * 3], sr, sg, sb);
+            continue;
+        }
+        let off = x * 3;
+        blend_rgb8_pixel(&mut out_row[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
+        x += 1;
+    }
+}
+
 /// 10-core L1-cached 1-row-at-a-time analytical band rasterizer directly onto `surface`!
 /// Uses only `2 * (bw + 1)` floats (~22 KB) per thread in L1 cache instead of allocating 135 MB
 /// of `area` + `delta` + `cov` buffers! Crushes `pergamino` 4000px `zoom` and 1000px `scroll`!
@@ -2996,7 +3927,6 @@ fn fill_subpaths_parallel_direct(
 
             let bx0_i = bx0 as isize;
             let bx1_i = (bx0 + bw) as isize;
-
             for r in 0..band_h {
                 let y = band_y0 + r;
                 let y_top = y as f64;
@@ -3112,14 +4042,92 @@ fn fill_subpaths_parallel_direct(
                         }
                         let run_len = col - start_c;
                         let x_start = bx0 + start_c;
-                        if is_rgb8 && clip.is_none() && a_s_base >= 0.99999 {
+                        let y = band_y0 + r;
+                        // A fill run often crosses the coverage-1 interior and sticks out past it.
+                        // Paint that middle in one go; the ends still multiply the clip.
+                        let solid_mid = match clip {
+                            Some(cl) => cl.solid_x_range(y).and_then(|(sx0, sx1)| {
+                                let mid0 = x_start.max(sx0);
+                                let mid1 = (x_start + run_len).min(sx1);
+                                (mid0 < mid1).then_some((mid0, mid1))
+                            }),
+                            None => None,
+                        };
+                        let span_open = clip.is_none()
+                            || solid_mid == Some((x_start, x_start + run_len));
+                        if is_rgb8 && span_open && a_s_base >= 0.99999 {
                             let dst_span = unsafe {
                                 std::slice::from_raw_parts_mut(
-                                    (base_ptr as *mut u8).add(((band_y0 + r) * w + x_start) * 3),
+                                    (base_ptr as *mut u8).add((y * w + x_start) * 3),
                                     run_len * 3,
                                 )
                             };
                             crate::render::blend::fill_rgb8_slice(dst_span, sr_u8, sg_u8, sb_u8);
+                        } else if is_rgb8 && a_s_base >= 0.99999 && solid_mid.is_some() {
+                            let (mid0, mid1) = solid_mid.unwrap();
+                            let out_row = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (base_ptr as *mut u8).add(y * w * 3),
+                                    w * 3,
+                                )
+                            };
+                            let cl = clip.unwrap();
+                            if !cl.alpha.is_empty() {
+                                paint_rgb8_flat_bitmap_clip(
+                                    out_row, x_start, mid0, y, cov, opacity, rgb, sr_u8, sg_u8, sb_u8, cl,
+                                );
+                            } else {
+                                for x in x_start..mid0 {
+                                    let a_s = (cov * cl.alpha_at(x, y) * opacity).clamp(0.0, 1.0);
+                                    if a_s <= 0.0 {
+                                        continue;
+                                    }
+                                    let off = x * 3;
+                                    if a_s >= 0.99999 {
+                                        out_row[off] = sr_u8;
+                                        out_row[off + 1] = sg_u8;
+                                        out_row[off + 2] = sb_u8;
+                                    } else {
+                                        blend_rgb8_pixel(&mut out_row[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
+                                    }
+                                }
+                            }
+                            crate::render::blend::fill_rgb8_slice(
+                                &mut out_row[mid0 * 3..mid1 * 3],
+                                sr_u8,
+                                sg_u8,
+                                sb_u8,
+                            );
+                            if !cl.alpha.is_empty() {
+                                paint_rgb8_flat_bitmap_clip(
+                                    out_row,
+                                    mid1,
+                                    x_start + run_len,
+                                    y,
+                                    cov,
+                                    opacity,
+                                    rgb,
+                                    sr_u8,
+                                    sg_u8,
+                                    sb_u8,
+                                    cl,
+                                );
+                            } else {
+                                for x in mid1..x_start + run_len {
+                                    let a_s = (cov * cl.alpha_at(x, y) * opacity).clamp(0.0, 1.0);
+                                    if a_s <= 0.0 {
+                                        continue;
+                                    }
+                                    let off = x * 3;
+                                    if a_s >= 0.99999 {
+                                        out_row[off] = sr_u8;
+                                        out_row[off + 1] = sg_u8;
+                                        out_row[off + 2] = sb_u8;
+                                    } else {
+                                        blend_rgb8_pixel(&mut out_row[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
+                                    }
+                                }
+                            }
                         } else if is_rgb8 {
                             let out_row = unsafe {
                                 std::slice::from_raw_parts_mut(
@@ -3127,20 +4135,48 @@ fn fill_subpaths_parallel_direct(
                                     w * 3,
                                 )
                             };
-                            for k in 0..run_len {
-                                let x = x_start + k;
-                                let a_s = match clip {
-                                    Some(cl) => (cov * cl.alpha_at(x, y) * opacity).clamp(0.0, 1.0),
-                                    None => a_s_base,
-                                };
-                                if a_s <= 0.0 { continue; }
-                                let off = x * 3;
-                                if a_s >= 0.99999 {
-                                    out_row[off] = sr_u8;
-                                    out_row[off + 1] = sg_u8;
-                                    out_row[off + 2] = sb_u8;
+                            if let Some(cl) = clip {
+                                if !cl.alpha.is_empty() {
+                                    paint_rgb8_flat_bitmap_clip(
+                                        out_row,
+                                        x_start,
+                                        x_start + run_len,
+                                        y,
+                                        cov,
+                                        opacity,
+                                        rgb,
+                                        sr_u8,
+                                        sg_u8,
+                                        sb_u8,
+                                        cl,
+                                    );
                                 } else {
-                                    blend_rgb8_pixel(&mut out_row[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
+                                    for k in 0..run_len {
+                                        let x = x_start + k;
+                                        let a_s = (cov * cl.alpha_at(x, y) * opacity).clamp(0.0, 1.0);
+                                        if a_s <= 0.0 { continue; }
+                                        let off = x * 3;
+                                        if a_s >= 0.99999 {
+                                            out_row[off] = sr_u8;
+                                            out_row[off + 1] = sg_u8;
+                                            out_row[off + 2] = sb_u8;
+                                        } else {
+                                            blend_rgb8_pixel(&mut out_row[off..off + 3], rgb[0], rgb[1], rgb[2], a_s);
+                                        }
+                                    }
+                                }
+                            } else {
+                                for k in 0..run_len {
+                                    let x = x_start + k;
+                                    if a_s_base <= 0.0 { continue; }
+                                    let off = x * 3;
+                                    if a_s_base >= 0.99999 {
+                                        out_row[off] = sr_u8;
+                                        out_row[off + 1] = sg_u8;
+                                        out_row[off + 2] = sb_u8;
+                                    } else {
+                                        blend_rgb8_pixel(&mut out_row[off..off + 3], rgb[0], rgb[1], rgb[2], a_s_base);
+                                    }
                                 }
                             }
                         } else {
