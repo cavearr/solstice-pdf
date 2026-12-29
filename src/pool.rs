@@ -186,6 +186,12 @@ pub fn num_threads() -> usize {
     get_pool().n_threads
 }
 
+/// Starts the worker threads now instead of on the first parallel loop (an application does this
+/// while it starts up, so no document pays for it).
+pub fn start() {
+    ensure_workers();
+}
+
 /// Workers with nothing to do right now (a hint: it can change at any moment).
 #[inline]
 pub fn idle_workers() -> usize {

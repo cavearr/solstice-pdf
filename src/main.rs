@@ -95,6 +95,8 @@ fn main() {
         .filter_map(|s| s.parse::<usize>().ok())
         .collect();
 
+    // Engine start-up: the worker threads exist before any document is opened.
+    solstice_pdf::pool::start();
     emit_motor();
 
     let t0 = Instant::now();
