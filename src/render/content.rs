@@ -6929,18 +6929,23 @@ impl<'a> Interpreter<'a> {
             }
         }
 
-        // Massive stroked path (>= 4096 PathOps, e.g. `abismo`'s 1M-box grids):
+        // Massive stroked path (e.g. `abismo`'s 1M-box hairline grids):
         // End-to-end 10-core parallel flatten + dash + stroke directly into pooled area/delta buffers!
-        if !has_anisotropy && self.path.ops.len() >= 4096 {
+        // For non-hairline strokes (`lw_px > 0.5`), keep up to 65k PathOps on the exact 1D interval-union
+        // path (`rasterize_subpaths_exact`) so multi-thousand-vertex overlapping strokes (`e_ida`, rosettes)
+        // never double-count AA boundary coverage or suffer `f32` winding drift.
+        let lw_px_est = if self.state.line_width == 0.0 {
+            self.hairline_scale
+        } else {
+            (self.state.line_width * scale).max(1e-6)
+        };
+        let massive_ops_thresh = if lw_px_est <= 0.5 { 4096 } else { 65_536 };
+        if !has_anisotropy && self.path.ops.len() >= massive_ops_thresh {
             if self.dash_layer.active {
                 self.dash_layer
                     .flush(&mut self.surface, self.state.clip.as_deref());
             }
-            let lw_px = if self.state.line_width == 0.0 {
-                self.hairline_scale
-            } else {
-                (self.state.line_width * scale).max(1e-6)
-            };
+            let lw_px = lw_px_est;
             let Some((mut mask, duty)) = stroke_path_ops_parallel_analytical(
                 &self.path.ops,
                 self.state.ctm,
@@ -7148,7 +7153,8 @@ impl<'a> Interpreter<'a> {
             && !self.surface.knockout
             && self.surface.group_shape.is_none();
 
-        let mask_opt = if dashed.len() >= 1024 {
+        let massive_dash_thresh = if lw_px <= 0.5 { 1024 } else { 16_384 };
+        let mask_opt = if dashed.len() >= massive_dash_thresh {
             // Massive stroked path (`abismo`'s 1M-box grid!): 10-core parallel analytical stroke (30× faster!)
             stroke_subpaths_parallel_analytical(
                 &dashed,
@@ -7162,6 +7168,16 @@ impl<'a> Interpreter<'a> {
                 &mut self.stroke_pool,
             )
         } else {
+            let raw_segs: usize = dashed
+                .iter()
+                .map(|s| {
+                    if s.closed {
+                        s.pts.len()
+                    } else {
+                        s.pts.len().saturating_sub(1)
+                    }
+                })
+                .sum();
             let polys = stroke_to_polygons(
                 &dashed,
                 lw_px,
@@ -7171,6 +7187,7 @@ impl<'a> Interpreter<'a> {
             );
             if fast_solid
                 && polys.len() < 128
+                && raw_segs < 128
                 && fill_subpaths_micro_direct(
                     &mut self.surface,
                     &polys,
@@ -7183,10 +7200,10 @@ impl<'a> Interpreter<'a> {
             {
                 return;
             }
-            // For dense multi-segment curved strokes (`polys.len() >= 128`, e.g. `fractal`/`infinito`
-            // 300-curve rosettes), use exact 4-subscanline 1D interval-union rasterization so overlapping
-            // segment quads and round join fans never double/triple-count analytical coverage!
-            if polys.len() >= 128 && lw_px >= 0.10 {
+            // For dense multi-segment strokes (`polys.len() >= 128 || raw_segs >= 128`, e.g. `fractal`/`infinito`
+            // 300-curve rosettes and `e_ida` 1500-pass back-and-forth strokes), use exact 1D interval-union
+            // rasterization so overlapping segment quads and round join fans never double-count AA coverage!
+            if (polys.len() >= 128 || raw_segs >= 128) && lw_px >= 0.10 {
                 rasterize_subpaths_exact(
                     &polys,
                     self.surface.width,
@@ -9724,8 +9741,10 @@ impl<'a> Interpreter<'a> {
                 self.flush_pending_clip_fill();
                 let saved_surf = std::mem::replace(&mut self.surface, stamp_surf);
                 let saved_state = self.state.clone();
+                let saved_stack = std::mem::take(&mut self.stack);
                 let saved_path = std::mem::take(&mut self.path);
                 let saved_clip = self.pending_clip.take();
+                self.active_font = None;
                 self.form_depth += 1;
                 if st.obj_num != 0 {
                     self.active_forms.push(st.obj_num);
@@ -9737,8 +9756,10 @@ impl<'a> Interpreter<'a> {
                 self.form_depth -= 1;
                 let done = std::mem::replace(&mut self.surface, saved_surf);
                 self.state = saved_state;
+                self.stack = saved_stack;
                 self.path = saved_path;
                 self.pending_clip = saved_clip;
+                self.active_font = None;
 
                 let mut spans = Vec::with_capacity(done.pixels.len() / 6);
                 for (idx, p) in done.pixels.iter().enumerate() {
@@ -9785,8 +9806,10 @@ impl<'a> Interpreter<'a> {
         self.total_form_calls += 1;
 
         let saved_state = self.state.clone();
+        let saved_stack = std::mem::take(&mut self.stack);
         let saved_path = std::mem::take(&mut self.path);
         let saved_clip = self.pending_clip.take();
+        self.active_font = None;
         self.form_depth += 1;
         if st.obj_num != 0 {
             self.active_forms.push(st.obj_num);
@@ -9832,8 +9855,10 @@ impl<'a> Interpreter<'a> {
                 }
                 self.form_depth -= 1;
                 self.state = saved_state;
+                self.stack = saved_stack;
                 self.path = saved_path;
                 self.pending_clip = saved_clip;
+                self.active_font = None;
                 return;
             }
             self.flush_pending_clip_fill();
@@ -9872,8 +9897,10 @@ impl<'a> Interpreter<'a> {
                     }
                     self.form_depth -= 1;
                     self.state = saved_state;
+                    self.stack = saved_stack;
                     self.path = saved_path;
                     self.pending_clip = saved_clip;
+                    self.active_font = None;
                     return;
                 }
                 let Ok(cropped_parent_clip) = self.resolve_clip_window([ox, oy, ox + gw, oy + gh]) else {
@@ -9882,8 +9909,10 @@ impl<'a> Interpreter<'a> {
                     }
                     self.form_depth -= 1;
                     self.state = saved_state;
+                    self.stack = saved_stack;
                     self.path = saved_path;
                     self.pending_clip = saved_clip;
+                    self.active_font = None;
                     return;
                 };
                 #[cfg(feature = "trace")]
@@ -9957,8 +9986,10 @@ impl<'a> Interpreter<'a> {
         }
         self.form_depth -= 1;
         self.state = saved_state;
+        self.stack = saved_stack;
         self.path = saved_path;
         self.pending_clip = saved_clip;
+        self.active_font = None;
     }
 
     /// Draw a plain (non-group) Form from a cache of object layers: each painting operator of its
@@ -16483,6 +16514,7 @@ fn read_inline_image<'a>(lex: &mut Lexer<'a>) -> ContentToken<'a> {
     let mut p = min_scan_pos;
     while p + 2 <= len {
         let prev_ok = p == start
+            || (min_scan_pos > start && p == min_scan_pos)
             || is_whitespace(data[p - 1])
             || (is_ahx && data[p - 1] == b'>')
             || (is_a85 && p >= start + 2 && data[p - 2] == b'~' && data[p - 1] == b'>');

@@ -172,24 +172,36 @@ impl PdfFont {
         } else {
             default_winansi_encoding()
         };
+        let has_explicit_encoding = fd.dict_get(b"Encoding").is_some();
         let mut has_base_encoding = false;
         let mut diff_codes = [false; 256];
         if let Some(enc_raw) = fd.dict_get(b"Encoding") {
             has_base_encoding = apply_pdf_encoding(doc, enc_raw, &mut code_to_name, &mut diff_codes);
         }
 
-        let first_char = fd
-            .dict_get(b"FirstChar")
+        let last_char_opt = fd
+            .dict_get(b"LastChar")
             .and_then(|o| doc.resolve(o).ok())
-            .and_then(|o| o.as_i64())
-            .unwrap_or(0)
-            .clamp(0, 255) as usize;
-        let widths = fd
+            .and_then(|o| o.as_i64());
+        let widths: Vec<f64> = fd
             .dict_get(b"Widths")
             .and_then(|o| doc.resolve(o).ok())
             .and_then(|o| o.as_array().map(|a| a.to_vec()))
             .map(|a| a.iter().map(|o| doc.resolve_f64(o).unwrap_or(0.0)).collect())
             .unwrap_or_default();
+        let first_char = fd
+            .dict_get(b"FirstChar")
+            .and_then(|o| doc.resolve(o).ok())
+            .and_then(|o| o.as_i64())
+            .unwrap_or_else(|| {
+                if let Some(lc) = last_char_opt {
+                    if !widths.is_empty() {
+                        return (lc + 1).saturating_sub(widths.len() as i64);
+                    }
+                }
+                0
+            })
+            .clamp(0, 255) as usize;
 
         let mut to_unicode: Option<CMap> = None;
         if let Some(tu_raw) = fd.dict_get(b"ToUnicode") {
@@ -208,6 +220,8 @@ impl PdfFont {
         let mut missing_w = 0.0;
         let mut has_explicit_missing_w = false;
         let mut is_symbolic = false;
+        let mut desc_bold = false;
+        let mut desc_italic = false;
         if let Some(desc_raw) = fd.dict_get(b"FontDescriptor") {
             if let Ok(desc) = doc.resolve(desc_raw) {
                 if let Some(mw) = desc.dict_get(b"MissingWidth").and_then(|o| doc.resolve_f64(o)) {
@@ -216,6 +230,18 @@ impl PdfFont {
                 }
                 if let Some(flags) = desc.dict_get(b"Flags").and_then(|o| doc.resolve_i64(o)) {
                     is_symbolic = (flags & 4) != 0;
+                    desc_italic |= (flags & 64) != 0;
+                    desc_bold |= (flags & (1 << 18)) != 0;
+                }
+                if let Some(ia) = desc.dict_get(b"ItalicAngle").and_then(|o| doc.resolve_f64(o)) {
+                    if ia.abs() >= 1.0 {
+                        desc_italic = true;
+                    }
+                }
+                if let Some(fw) = desc.dict_get(b"FontWeight").and_then(|o| doc.resolve_f64(o)) {
+                    if fw >= 600.0 {
+                        desc_bold = true;
+                    }
                 }
                 program = load_descriptor_program(doc, &desc);
             }
@@ -235,12 +261,21 @@ impl PdfFont {
             }
         }
 
-        // Fallback to Standard 14 system font if not embedded
+        // Fallback to Standard 14 / core system font if not embedded
         let mut is_system_fallback = false;
         if matches!(program, FontProgram::Empty) {
-            if let Some(tt) = load_standard14_font(&base_font) {
+            if let Some(tt) = load_standard14_font_styled(&base_font, desc_bold, desc_italic) {
                 program = FontProgram::TrueType(tt);
                 is_system_fallback = true;
+            }
+            // Per ISO 32000-1 §9.6.6.1 & Poppler/CoreGraphics (`issue7580`): an unembedded
+            // non-symbolic simple font without `/Encoding` uses `StandardEncoding`.
+            if !has_explicit_encoding
+                && !is_symbolic
+                && !base_font.eq_ignore_ascii_case("ZapfDingbats")
+                && !base_font.eq_ignore_ascii_case("Symbol")
+            {
+                code_to_name = default_standard_encoding();
             }
         }
 
@@ -280,7 +315,7 @@ impl PdfFont {
             Some(enc_raw) => {
                 if let Ok(PdfObj::Name(ref n)) = doc.resolve(enc_raw) {
                     let s = String::from_utf8_lossy(n);
-                    if s.starts_with("GBK-") || s.starts_with("GB-") || s.starts_with("GBpc-") {
+                    if is_gbk_predefined_cmap(&s) {
                         is_gbk_cmap = true;
                     }
                 }
@@ -462,18 +497,29 @@ impl PdfFont {
             .and_then(|o| doc.resolve(o).ok())
             .unwrap_or_else(|| PdfObj::Dict(crate::pdf::object::PdfDict::empty()));
 
-        let first_char = fd
-            .dict_get(b"FirstChar")
+        let last_char_opt = fd
+            .dict_get(b"LastChar")
             .and_then(|o| doc.resolve(o).ok())
-            .and_then(|o| o.as_i64())
-            .unwrap_or(0)
-            .clamp(0, 255) as usize;
-        let widths = fd
+            .and_then(|o| o.as_i64());
+        let widths: Vec<f64> = fd
             .dict_get(b"Widths")
             .and_then(|o| doc.resolve(o).ok())
             .and_then(|o| o.as_array().map(|a| a.to_vec()))
             .map(|a| a.iter().map(|o| doc.resolve_f64(o).unwrap_or(0.0)).collect())
             .unwrap_or_default();
+        let first_char = fd
+            .dict_get(b"FirstChar")
+            .and_then(|o| doc.resolve(o).ok())
+            .and_then(|o| o.as_i64())
+            .unwrap_or_else(|| {
+                if let Some(lc) = last_char_opt {
+                    if !widths.is_empty() {
+                        return (lc + 1).saturating_sub(widths.len() as i64);
+                    }
+                }
+                0
+            })
+            .clamp(0, 255) as usize;
 
         Ok(Self {
             uid: next_font_uid(),
@@ -555,9 +601,12 @@ impl PdfFont {
             };
             let (path, adv) = match &self.program {
                 FontProgram::TrueType(tt) => {
-                    if self.is_system_fallback && gname == Some(".notdef") {
-                        // Standard-14 / non-embedded Type1 fallback: `.notdef` has an empty outline
-                        // (no TrueType tofu box), preserving space advance for code 32 (ISO 32000 §9.6.6).
+                    if self.is_system_fallback
+                        && (gname == Some(".notdef")
+                            || (gname.is_none() && self.to_unicode.is_none()))
+                    {
+                        // Standard-14 / non-embedded fallback: `.notdef` and unencoded control/unused
+                        // codes have an empty outline (no TrueType tofu box or raw GID fallback).
                         let adv = pdf_w
                             .or_else(|| {
                                 if code == 32 {
@@ -608,7 +657,7 @@ impl PdfFont {
                                 .or_else(|| gname.and_then(|n| parse_gid_glyph_name(n, tt.num_glyphs)))
                                 .or_else(|| tt.gid_for_symbol(code).or_else(|| tt.gid_for_mac(code)))
                                 .or_else(|| {
-                                    if (code as usize) < tt.num_glyphs {
+                                    if !self.is_system_fallback && (code as usize) < tt.num_glyphs {
                                         Some(code as u16)
                                     } else {
                                         None
@@ -627,6 +676,12 @@ impl PdfFont {
                                     0x03A9 => tt.gid_for_unicode(0x2126),
                                     0x00B5 => tt.gid_for_unicode(0x03BC),
                                     0x03BC => tt.gid_for_unicode(0x00B5),
+                                    0x2329 => tt.gid_for_unicode(0x3008),
+                                    0x3008 => tt.gid_for_unicode(0x2329),
+                                    0x232A => tt.gid_for_unicode(0x3009),
+                                    0x3009 => tt.gid_for_unicode(0x232A),
+                                    0x2032 => tt.gid_for_unicode(0x02B9),
+                                    0x2033 => tt.gid_for_unicode(0x02BA),
                                     _ => None,
                                 })
                             };
@@ -635,7 +690,7 @@ impl PdfFont {
                                 .or_else(|| gname.and_then(|n| tt.gid_for_name(n)))
                                 .or_else(|| {
                                     gname.and_then(|n| {
-                                        if agl_cp.is_none() {
+                                        if agl_cp.is_none() && !self.is_system_fallback {
                                             parse_gid_glyph_name(n, tt.num_glyphs)
                                         } else {
                                             None
@@ -647,15 +702,27 @@ impl PdfFont {
                                         self.to_unicode
                                             .as_ref()
                                             .and_then(|tu| tu.map_code(code as u32))
-                                            .and_then(|u| tt.gid_for_unicode(u))
+                                            .and_then(alt_uni)
                                     } else {
                                         None
                                     }
                                 })
-                                .or_else(|| if is_diff { None } else { tt.gid_for_unicode(code as u32) })
-                                .or_else(|| if is_diff { None } else { tt.gid_for_mac(code) })
                                 .or_else(|| {
-                                    if !is_diff && (code as usize) < tt.num_glyphs {
+                                    if is_diff || self.is_system_fallback {
+                                        None
+                                    } else {
+                                        tt.gid_for_unicode(code as u32)
+                                    }
+                                })
+                                .or_else(|| {
+                                    if is_diff || self.is_system_fallback {
+                                        None
+                                    } else {
+                                        tt.gid_for_mac(code)
+                                    }
+                                })
+                                .or_else(|| {
+                                    if !is_diff && !self.is_system_fallback && (code as usize) < tt.num_glyphs {
                                         Some(code as u16)
                                     } else {
                                         None
@@ -663,9 +730,14 @@ impl PdfFont {
                                 })
                                 .unwrap_or(0)
                         };
-                        let path = tt.glyph_outline_1000(gid);
-                        let adv = pdf_w.or_else(|| tt.advance_width_1000(gid)).unwrap_or(500.0);
-                        (path, adv)
+                        if self.is_system_fallback && gid == 0 {
+                            let adv = pdf_w.or_else(|| tt.advance_width_1000(0)).unwrap_or(250.0);
+                            (Path::new(), adv)
+                        } else {
+                            let path = tt.glyph_outline_1000(gid);
+                            let adv = pdf_w.or_else(|| tt.advance_width_1000(gid)).unwrap_or(500.0);
+                            (path, adv)
+                        }
                     }
                 }
                 FontProgram::OpenTypeCff(tt, cff) => {
@@ -1214,18 +1286,27 @@ fn load_cjk_or_standard_fallback(
 }
 
 fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
-    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, Option<Arc<TrueTypeFont>>>>> =
+    load_standard14_font_styled(base_font, false, false)
+}
+
+fn load_standard14_font_styled(
+    base_font: &str,
+    bold_hint: bool,
+    italic_hint: bool,
+) -> Option<Arc<TrueTypeFont>> {
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<(String, bool, bool), Option<Arc<TrueTypeFont>>>>> =
         OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let key = base_font.to_ascii_lowercase();
+    let bold = bold_hint || key.contains("bold") || key.contains("black") || key.contains("heavy");
+    let italic = italic_hint || key.contains("oblique") || key.contains("italic");
+    let cache_key = (key.clone(), bold, italic);
     if let Ok(guard) = cache.lock() {
-        if let Some(v) = guard.get(&key) {
+        if let Some(v) = guard.get(&cache_key) {
             return v.clone();
         }
     }
 
-    let bold = key.contains("bold");
-    let italic = key.contains("oblique") || key.contains("italic");
     let narrow = key.contains("narrow") || key.contains("condensed");
     let paths: &[&str] = if key.contains("zapfdingbats") || key.contains("dingbats") {
         &[
@@ -1241,16 +1322,33 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
             "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
             "C:\\Windows\\Fonts\\symbol.ttf",
         ]
-    } else if key.contains("impact") {
-        &[
-            "/System/Library/Fonts/Supplemental/Impact.ttf",
-            "/System/Library/Fonts/Supplemental/Arial Black.ttf",
-            "/usr/share/fonts/truetype/msttcorefonts/Impact.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            "C:\\Windows\\Fonts\\impact.ttf",
-        ]
+    } else if key.contains("impact") || (key.contains("arial") && key.contains("black")) {
+        if key.contains("impact") {
+            &[
+                "/System/Library/Fonts/Supplemental/Impact.ttf",
+                "/System/Library/Fonts/Supplemental/Arial Black.ttf",
+                "/usr/share/fonts/truetype/msttcorefonts/Impact.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                "C:\\Windows\\Fonts\\impact.ttf",
+            ]
+        } else {
+            &[
+                "/System/Library/Fonts/Supplemental/Arial Black.ttf",
+                "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                "C:\\Windows\\Fonts\\ariblk.ttf",
+            ]
+        }
     } else if narrow && !key.contains("courier") && !key.contains("times") {
-        if bold {
+        if bold && italic {
+            &[
+                "/System/Library/Fonts/Supplemental/Arial Narrow Bold Italic.ttf",
+                "/System/Library/Fonts/Supplemental/Arial Narrow Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSansNarrow-BoldItalic.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf",
+            ]
+        } else if bold {
             &[
                 "/System/Library/Fonts/Supplemental/Arial Narrow Bold.ttf",
                 "/System/Library/Fonts/Supplemental/Arial Narrow.ttf",
@@ -1258,6 +1356,14 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
                 "/usr/share/fonts/truetype/liberation/LiberationSansNarrow-Regular.ttf",
                 "/System/Library/Fonts/Helvetica.ttc",
                 "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            ]
+        } else if italic {
+            &[
+                "/System/Library/Fonts/Supplemental/Arial Narrow Italic.ttf",
+                "/System/Library/Fonts/Supplemental/Arial Narrow.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSansNarrow-Italic.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
             ]
         } else {
             &[
@@ -1267,8 +1373,52 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
                 "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
             ]
         }
+    } else if key.contains("couriernew") || key.contains("courier new") {
+        if bold && italic {
+            &[
+                "/System/Library/Fonts/Supplemental/Courier New Bold Italic.ttf",
+                "/System/Library/Fonts/Courier.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationMono-BoldItalic.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-BoldOblique.ttf",
+                "C:\\Windows\\Fonts\\courbi.ttf",
+            ]
+        } else if bold {
+            &[
+                "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
+                "/System/Library/Fonts/Courier.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+                "C:\\Windows\\Fonts\\courbd.ttf",
+            ]
+        } else if italic {
+            &[
+                "/System/Library/Fonts/Supplemental/Courier New Italic.ttf",
+                "/System/Library/Fonts/Courier.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationMono-Italic.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf",
+                "C:\\Windows\\Fonts\\couri.ttf",
+            ]
+        } else {
+            &[
+                "/System/Library/Fonts/Supplemental/Courier New.ttf",
+                "/System/Library/Fonts/Courier.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+                "C:\\Windows\\Fonts\\cour.ttf",
+            ]
+        }
     } else if key.contains("courier") {
-        if bold {
+        if bold && italic {
+            &[
+                "/System/Library/Fonts/Courier.ttc",
+                "/System/Library/Fonts/Supplemental/Courier New Bold Italic.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationMono-BoldItalic.ttf",
+                "/usr/share/fonts/liberation-mono/LiberationMono-BoldItalic.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-BoldOblique.ttf",
+                "/usr/share/fonts/truetype/freefont/FreeMonoBoldOblique.ttf",
+                "C:\\Windows\\Fonts\\courbi.ttf",
+            ]
+        } else if bold {
             &[
                 "/System/Library/Fonts/Courier.ttc",
                 "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
@@ -1280,6 +1430,16 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
                 "/usr/share/fonts/truetype/freefont/FreeMonoBold.ttf",
                 "C:\\Windows\\Fonts\\courbd.ttf",
             ]
+        } else if italic {
+            &[
+                "/System/Library/Fonts/Courier.ttc",
+                "/System/Library/Fonts/Supplemental/Courier New Italic.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationMono-Italic.ttf",
+                "/usr/share/fonts/liberation-mono/LiberationMono-Italic.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf",
+                "/usr/share/fonts/truetype/freefont/FreeMonoOblique.ttf",
+                "C:\\Windows\\Fonts\\couri.ttf",
+            ]
         } else {
             &[
                 "/System/Library/Fonts/Courier.ttc",
@@ -1290,6 +1450,36 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
                 "/usr/share/fonts/dejavu/DejaVuSansMono.ttf",
                 "/usr/share/fonts/truetype/freefont/FreeMono.ttf",
                 "C:\\Windows\\Fonts\\cour.ttf",
+            ]
+        }
+    } else if key.contains("georgia") {
+        if bold && italic {
+            &[
+                "/System/Library/Fonts/Supplemental/Georgia Bold Italic.ttf",
+                "/System/Library/Fonts/Times.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-BoldItalic.ttf",
+                "C:\\Windows\\Fonts\\georgiab.ttf",
+            ]
+        } else if bold {
+            &[
+                "/System/Library/Fonts/Supplemental/Georgia Bold.ttf",
+                "/System/Library/Fonts/Times.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
+                "C:\\Windows\\Fonts\\georgiab.ttf",
+            ]
+        } else if italic {
+            &[
+                "/System/Library/Fonts/Supplemental/Georgia Italic.ttf",
+                "/System/Library/Fonts/Times.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf",
+                "C:\\Windows\\Fonts\\georgiai.ttf",
+            ]
+        } else {
+            &[
+                "/System/Library/Fonts/Supplemental/Georgia.ttf",
+                "/System/Library/Fonts/Times.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+                "C:\\Windows\\Fonts\\georgia.ttf",
             ]
         }
     } else if key.contains("timesnewroman") || key.contains("times new roman") {
@@ -1328,7 +1518,17 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
             ]
         }
     } else if key.contains("times") {
-        if bold {
+        if bold && italic {
+            &[
+                "/System/Library/Fonts/Times.ttc",
+                "/System/Library/Fonts/Supplemental/Times New Roman Bold Italic.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-BoldItalic.ttf",
+                "/usr/share/fonts/liberation-serif/LiberationSerif-BoldItalic.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSerif-BoldItalic.ttf",
+                "/usr/share/fonts/truetype/freefont/FreeSerifBoldItalic.ttf",
+                "C:\\Windows\\Fonts\\timesbi.ttf",
+            ]
+        } else if bold {
             &[
                 "/System/Library/Fonts/Times.ttc",
                 "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf",
@@ -1339,6 +1539,16 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
                 "/usr/share/fonts/dejavu/DejaVuSerif-Bold.ttf",
                 "/usr/share/fonts/truetype/freefont/FreeSerifBold.ttf",
                 "C:\\Windows\\Fonts\\timesbd.ttf",
+            ]
+        } else if italic {
+            &[
+                "/System/Library/Fonts/Times.ttc",
+                "/System/Library/Fonts/Supplemental/Times New Roman Italic.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf",
+                "/usr/share/fonts/liberation-serif/LiberationSerif-Italic.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf",
+                "/usr/share/fonts/truetype/freefont/FreeSerifItalic.ttf",
+                "C:\\Windows\\Fonts\\timesi.ttf",
             ]
         } else {
             &[
@@ -1352,8 +1562,73 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
                 "C:\\Windows\\Fonts\\times.ttf",
             ]
         }
+    } else if key.contains("verdana") {
+        if bold && italic {
+            &[
+                "/System/Library/Fonts/Supplemental/Verdana Bold Italic.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
+                "C:\\Windows\\Fonts\\verdanaz.ttf",
+            ]
+        } else if bold {
+            &[
+                "/System/Library/Fonts/Supplemental/Verdana Bold.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "C:\\Windows\\Fonts\\verdanab.ttf",
+            ]
+        } else if italic {
+            &[
+                "/System/Library/Fonts/Supplemental/Verdana Italic.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+                "C:\\Windows\\Fonts\\verdanai.ttf",
+            ]
+        } else {
+            &[
+                "/System/Library/Fonts/Supplemental/Verdana.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "C:\\Windows\\Fonts\\verdana.ttf",
+            ]
+        }
+    } else if key.contains("trebuchet") {
+        if bold && italic {
+            &[
+                "/System/Library/Fonts/Supplemental/Trebuchet MS Bold Italic.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf",
+            ]
+        } else if bold {
+            &[
+                "/System/Library/Fonts/Supplemental/Trebuchet MS Bold.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            ]
+        } else if italic {
+            &[
+                "/System/Library/Fonts/Supplemental/Trebuchet MS Italic.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
+            ]
+        } else {
+            &[
+                "/System/Library/Fonts/Supplemental/Trebuchet MS.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            ]
+        }
     } else if key.contains("arial") {
-        if bold {
+        if bold && italic {
+            &[
+                "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
+                "C:\\Windows\\Fonts\\arialbi.ttf",
+            ]
+        } else if bold {
             &[
                 "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
                 "/System/Library/Fonts/Helvetica.ttc",
@@ -1361,6 +1636,15 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
                 "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
                 "C:\\Windows\\Fonts\\arialbd.ttf",
+            ]
+        } else if italic {
+            &[
+                "/System/Library/Fonts/Supplemental/Arial Italic.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/System/Library/Fonts/Supplemental/Arial.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+                "C:\\Windows\\Fonts\\ariali.ttf",
             ]
         } else {
             &[
@@ -1371,6 +1655,19 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
                 "C:\\Windows\\Fonts\\arial.ttf",
             ]
         }
+    } else if bold && italic {
+        // Helvetica-BoldOblique / sans-serif bold italic
+        &[
+            "/System/Library/Fonts/Helvetica.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf",
+            "/usr/share/fonts/liberation-sans/LiberationSans-BoldItalic.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-BoldItalic.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSansBoldOblique.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-BoldItalic.ttf",
+            "C:\\Windows\\Fonts\\arialbi.ttf",
+        ]
     } else if bold {
         // Helvetica-Bold / sans-serif bold
         &[
@@ -1386,8 +1683,21 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
             "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
             "C:\\Windows\\Fonts\\arialbd.ttf",
         ]
+    } else if italic {
+        // Helvetica-Oblique / sans-serif italic
+        &[
+            "/System/Library/Fonts/Helvetica.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Italic.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
+            "/usr/share/fonts/liberation-sans/LiberationSans-Italic.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Italic.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSansOblique.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Italic.ttf",
+            "C:\\Windows\\Fonts\\ariali.ttf",
+        ]
     } else {
-        // Helvetica / Arial / sans-serif default
+        // Helvetica / sans-serif default
         &[
             "/System/Library/Fonts/Helvetica.ttc",
             "/System/Library/Fonts/Supplemental/Arial.ttf",
@@ -1414,7 +1724,7 @@ fn load_standard14_font(base_font: &str) -> Option<Arc<TrueTypeFont>> {
     }
 
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(key, loaded.clone());
+        guard.insert(cache_key, loaded.clone());
     }
     loaded
 }
@@ -1499,6 +1809,14 @@ impl PipeGbk for u32 {
     }
 }
 
+#[inline]
+fn is_gbk_predefined_cmap(name: &str) -> bool {
+    name.starts_with("GBK")
+        || name.starts_with("GB-")
+        || name.starts_with("GBpc-")
+        || name.starts_with("GBT")
+}
+
 fn parse_predefined_cmap_name(name: &str, is_unicode_cjk_cmap: &mut bool) -> CMap {
     let vertical = name.ends_with("-V");
     if name.starts_with("UniJIS-")
@@ -1531,7 +1849,7 @@ fn parse_predefined_cmap_name(name: &str, is_unicode_cjk_cmap: &mut bool) -> CMa
             cm.cid_chars.insert((2, 0x8178), 7914);
         }
         cm
-    } else if name.starts_with("GBK-") || name.starts_with("GB-") || name.starts_with("GBpc-") {
+    } else if is_gbk_predefined_cmap(name) {
         cjk_predefined::build_cjk_predefined(
             vertical,
             cjk_predefined::GBK_EUC_1B,
@@ -1921,37 +2239,92 @@ fn parse_type3_d0_d1_wx(bytes: &[u8]) -> Option<f64> {
 }
 
 fn default_zapf_encoding() -> [Option<String>; 256] {
+    // Complete ISO 32000-1 Annex D.6 ZapfDingbats encoding (exact Unicode codepoints).
     let mut enc: [Option<String>; 256] = std::array::from_fn(|_| None);
     enc[0x20] = Some("space".to_string());
-    // Standard ZapfDingbats PDF encoding (ISO 32000-1 Annex D.6): codes 0x21..0x7E -> U+2701..U+275E, 0xA1..0xFE -> U+2761..U+27BE
-    for c in 0x21u32..=0x7Eu32 {
-        enc[c as usize] = Some(format!("uni{:04X}", 0x2700 + (c - 0x20)));
-    }
-    for c in 0xA1u32..=0xFEu32 {
-        enc[c as usize] = Some(format!("uni{:04X}", 0x2760 + (c - 0xA0)));
+    const ZAPF_MAP: &[(u8, u16)] = &[
+        (33, 0x2701), (34, 0x2702), (35, 0x2703), (36, 0x2704), (37, 0x260E), (38, 0x2706),
+        (39, 0x2707), (40, 0x2708), (41, 0x2709), (42, 0x261B), (43, 0x261E), (44, 0x270C),
+        (45, 0x270D), (46, 0x270E), (47, 0x270F), (48, 0x2710), (49, 0x2711), (50, 0x2712),
+        (51, 0x2713), (52, 0x2714), (53, 0x2715), (54, 0x2716), (55, 0x2717), (56, 0x2718),
+        (57, 0x2719), (58, 0x271A), (59, 0x271B), (60, 0x271C), (61, 0x271D), (62, 0x271E),
+        (63, 0x271F), (64, 0x2720), (65, 0x2721), (66, 0x2722), (67, 0x2723), (68, 0x2724),
+        (69, 0x2725), (70, 0x2726), (71, 0x2727), (72, 0x2605), (73, 0x2729), (74, 0x272A),
+        (75, 0x272B), (76, 0x272C), (77, 0x272D), (78, 0x272E), (79, 0x272F), (80, 0x2730),
+        (81, 0x2731), (82, 0x2732), (83, 0x2733), (84, 0x2734), (85, 0x2735), (86, 0x2736),
+        (87, 0x2737), (88, 0x2738), (89, 0x2739), (90, 0x273A), (91, 0x273B), (92, 0x273C),
+        (93, 0x273D), (94, 0x273E), (95, 0x273F), (96, 0x2740), (97, 0x2741), (98, 0x2742),
+        (99, 0x2743), (100, 0x2744), (101, 0x2745), (102, 0x2746), (103, 0x2747), (104, 0x2748),
+        (105, 0x2749), (106, 0x274A), (107, 0x274B), (108, 0x25CF), (109, 0x274D), (110, 0x25A0),
+        (111, 0x274F), (112, 0x2750), (113, 0x2751), (114, 0x2752), (115, 0x25B2), (116, 0x25BC),
+        (117, 0x25C6), (118, 0x2756), (119, 0x25D7), (120, 0x2758), (121, 0x2759), (122, 0x275A),
+        (123, 0x275B), (124, 0x275C), (125, 0x275D), (126, 0x275E),
+        (128, 0x2768), (129, 0x2769), (130, 0x276A), (131, 0x276B), (132, 0x276C), (133, 0x276D),
+        (134, 0x276E), (135, 0x276F), (136, 0x2770), (137, 0x2771), (138, 0x2772), (139, 0x2773),
+        (140, 0x2774), (141, 0x2775),
+        (161, 0x2761), (162, 0x2762), (163, 0x2763), (164, 0x2764), (165, 0x2765), (166, 0x2766),
+        (167, 0x2767), (168, 0x2663), (169, 0x2666), (170, 0x2665), (171, 0x2660), (172, 0x2460),
+        (173, 0x2461), (174, 0x2462), (175, 0x2463), (176, 0x2464), (177, 0x2465), (178, 0x2466),
+        (179, 0x2467), (180, 0x2468), (181, 0x2469), (182, 0x2776), (183, 0x2777), (184, 0x2778),
+        (185, 0x2779), (186, 0x277A), (187, 0x277B), (188, 0x277C), (189, 0x277D), (190, 0x277E),
+        (191, 0x277F), (192, 0x2780), (193, 0x2781), (194, 0x2782), (195, 0x2783), (196, 0x2784),
+        (197, 0x2785), (198, 0x2786), (199, 0x2787), (200, 0x2788), (201, 0x2789), (202, 0x278A),
+        (203, 0x278B), (204, 0x278C), (205, 0x278D), (206, 0x278E), (207, 0x278F), (208, 0x2790),
+        (209, 0x2791), (210, 0x2792), (211, 0x2793), (212, 0x2794), (213, 0x2192), (214, 0x2194),
+        (215, 0x2195), (216, 0x2798), (217, 0x2799), (218, 0x279A), (219, 0x279B), (220, 0x279C),
+        (221, 0x279D), (222, 0x279E), (223, 0x279F), (224, 0x27A0), (225, 0x27A1), (226, 0x27A2),
+        (227, 0x27A3), (228, 0x27A4), (229, 0x27A5), (230, 0x27A6), (231, 0x27A7), (232, 0x27A8),
+        (233, 0x27A9), (234, 0x27AA), (235, 0x27AB), (236, 0x27AC), (237, 0x27AD), (238, 0x27AE),
+        (239, 0x27AF), (241, 0x27B1), (242, 0x27B2), (243, 0x27B3), (244, 0x27B4), (245, 0x27B5),
+        (246, 0x27B6), (247, 0x27B7), (248, 0x27B8), (249, 0x27B9), (250, 0x27BA), (251, 0x27BB),
+        (252, 0x27BC), (253, 0x27BD), (254, 0x27BE),
+    ];
+    for &(c, u) in ZAPF_MAP {
+        enc[c as usize] = Some(format!("uni{:04X}", u));
     }
     enc
 }
 
 fn default_symbol_encoding() -> [Option<String>; 256] {
-    let mut enc = default_winansi_encoding();
-    let sym: &[(u8, &str)] = &[
-        (0x41, "Alpha"), (0x42, "Beta"), (0x43, "Chi"), (0x44, "Delta"), (0x45, "Epsilon"),
-        (0x46, "Phi"), (0x47, "Gamma"), (0x48, "Eta"), (0x49, "Iota"), (0x4B, "Kappa"),
-        (0x4C, "Lambda"), (0x4D, "Mu"), (0x4E, "Nu"), (0x4F, "Omicron"), (0x50, "Pi"),
-        (0x51, "Theta"), (0x52, "Rho"), (0x53, "Sigma"), (0x54, "Tau"), (0x55, "Upsilon"),
-        (0x57, "Omega"), (0x58, "Xi"), (0x59, "Psi"), (0x5A, "Zeta"),
-        (0x61, "alpha"), (0x62, "beta"), (0x63, "chi"), (0x64, "delta"), (0x65, "epsilon"),
-        (0x66, "phi"), (0x67, "gamma"), (0x68, "eta"), (0x69, "iota"), (0x6B, "kappa"),
-        (0x6C, "lambda"), (0x6D, "mu"), (0x6E, "nu"), (0x6F, "omicron"), (0x70, "pi"),
-        (0x71, "theta"), (0x72, "rho"), (0x73, "sigma"), (0x74, "tau"), (0x75, "upsilon"),
-        (0x77, "omega"), (0x78, "xi"), (0x79, "psi"), (0x7A, "zeta"),
-        (0xA3, "lessequal"), (0xA5, "infinity"), (0xB0, "degree"), (0xB1, "plusminus"),
-        (0xB3, "greaterequal"), (0xB4, "multiply"), (0xB7, "bullet"), (0xB8, "divide"),
-        (0xB9, "notequal"), (0xBB, "approxequal"), (0xD6, "radical"),
+    // Complete ISO 32000-1 Annex D.5 SymbolSetEncoding (undefined slots stay `None`, never WinAnsi!).
+    let mut enc: [Option<String>; 256] = std::array::from_fn(|_| None);
+    enc[0x20] = Some("space".to_string());
+    const SYM_MAP: &[(u8, u16)] = &[
+        (33, 0x0021), (34, 0x2200), (35, 0x0023), (36, 0x2203), (37, 0x0025), (38, 0x0026),
+        (39, 0x220D), (40, 0x0028), (41, 0x0029), (42, 0x2217), (43, 0x002B), (44, 0x002C),
+        (45, 0x2212), (46, 0x002E), (47, 0x002F), (48, 0x0030), (49, 0x0031), (50, 0x0032),
+        (51, 0x0033), (52, 0x0034), (53, 0x0035), (54, 0x0036), (55, 0x0037), (56, 0x0038),
+        (57, 0x0039), (58, 0x003A), (59, 0x003B), (60, 0x003C), (61, 0x003D), (62, 0x003E),
+        (63, 0x003F), (64, 0x2245), (65, 0x0391), (66, 0x0392), (67, 0x03A7), (68, 0x0394),
+        (69, 0x0395), (70, 0x03A6), (71, 0x0393), (72, 0x0397), (73, 0x0399), (74, 0x03D1),
+        (75, 0x039A), (76, 0x039B), (77, 0x039C), (78, 0x039D), (79, 0x039F), (80, 0x03A0),
+        (81, 0x0398), (82, 0x03A1), (83, 0x03A3), (84, 0x03A4), (85, 0x03A5), (86, 0x03C2),
+        (87, 0x03A9), (88, 0x039E), (89, 0x03A8), (90, 0x0396), (91, 0x005B), (92, 0x2234),
+        (93, 0x005D), (94, 0x22A5), (95, 0x005F), (96, 0xF8E5), (97, 0x03B1), (98, 0x03B2),
+        (99, 0x03C7), (100, 0x03B4), (101, 0x03B5), (102, 0x03C6), (103, 0x03B3), (104, 0x03B7),
+        (105, 0x03B9), (106, 0x03D5), (107, 0x03BA), (108, 0x03BB), (109, 0x03BC), (110, 0x03BD),
+        (111, 0x03BF), (112, 0x03C0), (113, 0x03B8), (114, 0x03C1), (115, 0x03C3), (116, 0x03C4),
+        (117, 0x03C5), (118, 0x03D6), (119, 0x03C9), (120, 0x03BE), (121, 0x03C8), (122, 0x03B6),
+        (123, 0x007B), (124, 0x007C), (125, 0x007D), (126, 0x223C),
+        (160, 0x20AC), (161, 0x03D2), (162, 0x2032), (163, 0x2264), (164, 0x2044), (165, 0x221E),
+        (166, 0x0192), (167, 0x2663), (168, 0x2666), (169, 0x2665), (170, 0x2660), (171, 0x2194),
+        (172, 0x2190), (173, 0x2191), (174, 0x2192), (175, 0x2193), (176, 0x00B0), (177, 0x00B1),
+        (178, 0x2033), (179, 0x2265), (180, 0x00D7), (181, 0x221D), (182, 0x2202), (183, 0x2022),
+        (184, 0x00F7), (185, 0x2260), (186, 0x2261), (187, 0x2248), (188, 0x2026), (189, 0x23D0),
+        (190, 0x23AF), (191, 0x21B5), (192, 0x2135), (193, 0x2111), (194, 0x211C), (195, 0x2118),
+        (196, 0x2297), (197, 0x2295), (198, 0x2205), (199, 0x2229), (200, 0x222A), (201, 0x2283),
+        (202, 0x2287), (203, 0x2284), (204, 0x2282), (205, 0x2286), (206, 0x2208), (207, 0x2209),
+        (208, 0x2220), (209, 0x2207), (210, 0xF8E8), (211, 0xF8E9), (212, 0xF8EA), (213, 0x220F),
+        (214, 0x221A), (215, 0x22C5), (216, 0x00AC), (217, 0x2227), (218, 0x2228), (219, 0x21D4),
+        (220, 0x21D0), (221, 0x21D1), (222, 0x21D2), (223, 0x21D3), (224, 0x25CA), (225, 0x2329),
+        (226, 0x00AE), (227, 0x00A9), (228, 0x2122), (229, 0x2211), (230, 0x239B), (231, 0x239C),
+        (232, 0x239D), (233, 0x23A1), (234, 0x23A2), (235, 0x23A3), (236, 0x23A7), (237, 0x23A8),
+        (238, 0x23A9), (239, 0x23AA), (241, 0x232A), (242, 0x222B), (243, 0x2320), (244, 0x23AE),
+        (245, 0x2321), (246, 0x239E), (247, 0x239F), (248, 0x23A0), (249, 0x23A4), (250, 0x23A5),
+        (251, 0x23A6), (252, 0x23AB), (253, 0x23AC), (254, 0x23AD),
     ];
-    for &(c, n) in sym {
-        enc[c as usize] = Some(n.to_string());
+    for &(c, u) in SYM_MAP {
+        enc[c as usize] = Some(format!("uni{:04X}", u));
     }
     enc
 }

@@ -2678,3 +2678,211 @@ fn regression_image_smask_overrides_graphics_state_smask_iso_8_9_5_1() {
         "image XObject with its own /SMask must override graphics-state /SMask (ISO 32000-1 §8.9.5.1): got {right:?}"
     );
 }
+
+#[test]
+fn regression_inline_image_exact_len_ei_without_space_and_form_stack_isolation() {
+    // 1) Uncompressed inline image `/W 16 /H 17 /BPC 1 /IM true` (34 exact payload bytes) terminated
+    //    immediately by `EI Q` with NO space between payload byte `0x00` and `EI` (`issue10388_reduced`).
+    // 2) Text operators `/F1 1 Tf ... Tm [(00)] TJ` outside `BT..ET` following `q ... /X3 Do Q`,
+    //    plus an extra unmatched `q` inside `/X4` to prove Form XObject `q`/`Q` stack isolation.
+    let mut form_x3 = b"q 4 0 0 4 0 0 cm BI\n/W 16 /H 17 /BPC 1 /IM true\nID ".to_vec();
+    form_x3.extend_from_slice(&[0x00u8; 34]); // 34 bytes -> all 0 bits painted in ImageMask!
+    form_x3.extend_from_slice(b"EI Q ");
+    let form_x4 = b"q q 1 0 0 1 0 0 cm "; // deliberately unbalanced `q` inside Form!
+    let page_stream = b"1 1 1 rg 0 0 100 100 re f 0 0 0 rg /F1 1 Tf 14 0 0 14 10 45 Tm [($0)] TJ q 1 0 0 1 42 45 cm /X3 Do /X4 Do Q 14 0 0 14 55 45 Tm [(00)] TJ";
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Font << /F1 5 0 R >> /XObject << /X3 6 0 R /X4 7 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", page_stream),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>".to_vec(),
+        stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 4 4]", &form_x3),
+        stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 2 2]", form_x4),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    // Verify `[(00)] TJ` on the right half (`x in 54..95`) actually painted dark glyphs!
+    let mut right_dark = 0usize;
+    for y in 30..70 {
+        for x in 54..95 {
+            let c = px_rgb(&pix, x, y);
+            if c[0] < 128 {
+                right_dark += 1;
+            }
+        }
+    }
+    assert!(
+        right_dark >= 20,
+        "text after Form XObject with exact-length `\\x00EI Q` inline image must not be clipped out: right_dark={right_dark}"
+    );
+}
+
+#[test]
+fn regression_retraced_1500x_thick_stroke_exact_union_no_winding_leak() {
+    // `Corrientes` `e_ida` (`p363`): a thick `16 w 1 J 1 j` polyline retraced 1,400 times back and forth
+    // (~11,200 `l` ops >= 4096) must produce the exact same union as 1 pass, with zero `f32` horizontal
+    // winding-drift streaks to the right of the stroke and zero over-darkened AA boundary pixels!
+    let build_ida = |passes: usize| -> Vec<u8> {
+        let mut s = String::from("1 1 1 rg 0 0 200 200 re f 0.06 0.17 0.56 RG 16 w 1 J 1 j 20 140 m ");
+        let ida = "45 50 l 70 150 l 95 55 l 120 155 l ";
+        let vuelta = "95 55 l 70 150 l 45 50 l 20 140 l ";
+        for _ in 0..passes {
+            s.push_str(ida);
+            s.push_str(vuelta);
+        }
+        s.push_str("S");
+        build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>".to_vec(),
+            stream_obj("", s.as_bytes()),
+        ])
+    };
+    let build_single_open = || -> Vec<u8> {
+        let s = "1 1 1 rg 0 0 200 200 re f 0.06 0.17 0.56 RG 16 w 1 J 1 j 20 140 m 45 50 l 70 150 l 95 55 l 120 155 l S";
+        build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>".to_vec(),
+            stream_obj("", s.as_bytes()),
+        ])
+    };
+    let pix_open = render_mem_pdf(build_single_open(), 200);
+    let pix_32 = render_mem_pdf(build_ida(32), 200);
+    let pix_1400 = render_mem_pdf(build_ida(1400), 200);
+    // 1) Pure white background to the right of the stroke (`x in 150..199`) — zero winding leak!
+    for y in 20..180 {
+        for x in 150..199 {
+            assert_eq!(
+                px_rgb(&pix_1400, x, y),
+                [255, 255, 255],
+                "horizontal winding leak at ({x},{y})"
+            );
+        }
+    }
+    // 2) Bit-identical union between 32 passes (256 segs) and 1,400 passes (11,200 segs >= 4096)!
+    assert_eq!(
+        pix_32.rgb, pix_1400.rgb,
+        "1400x retraced thick stroke must match 32x union bit-for-bit"
+    );
+    // 3) Mean absolute difference against single non-retraced open polyline <= 1.0 RGB level (no over-darkened AA border!)
+    let mad: f64 = pix_open
+        .rgb
+        .iter()
+        .zip(pix_1400.rgb.iter())
+        .map(|(&a, &b)| (a as f64 - b as f64).abs())
+        .sum::<f64>()
+        / pix_open.rgb.len() as f64;
+    assert!(
+        mad < 0.5,
+        "1400x retraced stroke over-darkened AA edges vs single open stroke: mad={mad}"
+    );
+}
+
+#[test]
+fn regression_unembedded_font_omitted_firstchar_and_control_codes_blank() {
+    // 1) `standard_fonts`: ASCII control codes `0x01..0x1F` in unembedded `Courier` (`/WinAnsiEncoding`)
+    //    must render blank (never falling back to raw TrueType GIDs 1..31 or `.notdef` tofu boxes).
+    let ctrl_pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 60] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", b"1 1 1 rg 0 0 200 60 re f 0 0 0 rg BT /F1 24 Tf 10 20 Td (\\001\\002\\003\\010\\037) Tj ET"),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>".to_vec(),
+    ]);
+    let ctrl_pix = render_mem_pdf(ctrl_pdf, 200);
+    let non_white = ctrl_pix.rgb.chunks_exact(3).filter(|p| *p != [255, 255, 255]).count();
+    assert_eq!(
+        non_white, 0,
+        "unmapped control codes 0x01..0x1F on unembedded Standard-14 Courier must draw 0 ink pixels, got {non_white}"
+    );
+
+    // 2) `issue7580`: unembedded `/Subtype /TrueType /BaseFont /ArialMT` omitting `/FirstChar` (with
+    //    `/LastChar 249` and 218 `/Widths` entries -> inferred `FirstChar = 32`) and omitting `/Encoding`
+    //    (`StandardEncoding`: `\371 = 249 = oslash`).
+    let mut widths = vec!["556"; 218];
+    widths[0] = "278"; // code 32 space
+    let font_dict = format!(
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ArialMT /LastChar 249 /Widths [{}] /FontDescriptor 6 0 R >>",
+        widths.join(" ")
+    );
+    let f7580_pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 50] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", b"1 1 1 rg 0 0 200 50 re f 0 0 0 rg BT 10 15 Td /F1 18 Tf (A   \\371) Tj ET"),
+        font_dict.into_bytes(),
+        b"<< /Type /FontDescriptor /FontName /ArialMT /Flags 32 /FontBBox [-46 -210 980 728] >>".to_vec(),
+    ]);
+    let f7580_pix = render_mem_pdf(f7580_pdf, 200);
+    // With inferred `FirstChar = 32`, `'A'` is near `x ~ 10..22` and `'\371'` (`ø`) is shifted past 3 spaces (`x > 35`)!
+    let mut right_ink = 0usize;
+    for y in 5..45 {
+        for x in 35..120 {
+            if px_rgb(&f7580_pix, x, y)[0] < 180 {
+                right_ink += 1;
+            }
+        }
+    }
+    assert!(
+        right_ink >= 15,
+        "inferred FirstChar=32 + StandardEncoding \\371 must advance and paint oslash on right side: right_ink={right_ink}"
+    );
+
+    // 3) `bug847420`: unembedded `/Arial,Italic` (or `/FontDescriptor` with Italic flag 64 / ItalicAngle)
+    //    must select the italic face (`Arial Italic.ttf`), producing visibly different (slanted) pixels vs upright `/Arial`.
+    let upright_pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 50] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", b"1 1 1 rg 0 0 120 50 re f 0 0 0 rg BT 10 15 Td /F1 24 Tf (ItalicTest) Tj ET"),
+        b"<< /Type /Font /Subtype /TrueType /BaseFont /Arial /Encoding /WinAnsiEncoding >>".to_vec(),
+    ]);
+    let italic_pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 50] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", b"1 1 1 rg 0 0 120 50 re f 0 0 0 rg BT 10 15 Td /F1 24 Tf (ItalicTest) Tj ET"),
+        b"<< /Type /Font /Subtype /TrueType /BaseFont /Arial,Italic /Encoding /WinAnsiEncoding >>".to_vec(),
+    ]);
+    let p_up = render_mem_pdf(upright_pdf, 120);
+    let p_it = render_mem_pdf(italic_pdf, 120);
+    assert_ne!(
+        p_up.rgb, p_it.rgb,
+        "unembedded /Arial,Italic must load italic face rather than upright /Arial"
+    );
+}
+
+#[test]
+fn regression_gbkp_and_gbk2k_predefined_type0_cmaps() {
+    // `issue3521`: `/Encoding /GBKp-EUC-H` (and `/GBK2K-H`) must use the predefined Adobe-GB1 GBK CMap
+    // (`0xD6D0` -> CID 4559, ASCII `'!'` `0x21` -> CID 2), not fall back to 2-byte `Identity-H` (`0xD6D0` -> CID 54992).
+    // Give CID 4559 a huge width (`2500`) and `/DW 100`, then render `<D6D0> Tj` followed by `/F3` `(X) Tj`:
+    // only when `/GBKp-EUC-H` and `/GBK2K-H` decode `0xD6D0 -> CID 4559` does `'X'` advance past `x = 50`!
+    for enc in ["/GBKp-EUC-H", "/GBK2K-H"] {
+        let f0 = format!(
+            "<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding {enc} /DescendantFonts [5 0 R] >>"
+        );
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 50] /Resources << /Font << /F1 4 0 R /F2 6 0 R >> >> /Contents 7 0 R >>".to_vec(),
+            f0.into_bytes(),
+            b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /STSong-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 2 >> /DW 100 /W [4559 [2500]] >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>".to_vec(),
+            stream_obj("", b"1 1 1 rg 0 0 120 50 re f 0 0 0 rg BT 10 15 Td /F1 20 Tf <D6D0> Tj /F2 20 Tf (X) Tj ET"),
+        ]);
+        let pix = render_mem_pdf(pdf, 120);
+        let mut shifted_ink = 0usize;
+        for y in 5..45 {
+            for x in 55..115 {
+                if px_rgb(&pix, x, y)[0] < 150 {
+                    shifted_ink += 1;
+                }
+            }
+        }
+        assert!(
+            shifted_ink >= 15,
+            "{enc} failed to map 0xD6D0 to Adobe-GB1 CID 4559: shifted_ink={shifted_ink}"
+        );
+    }
+}

@@ -107,7 +107,7 @@ pub fn rasterize_subpaths_exact(
     clip_bbox: [usize; 4],
     rule: FillRule,
 ) -> Option<CoverageMask> {
-    rasterize_subpaths_mode(subpaths, width, height, clip_bbox, rule, 512)
+    rasterize_subpaths_mode(subpaths, width, height, clip_bbox, rule, 8)
 }
 
 pub fn rasterize_subpaths_analytical(

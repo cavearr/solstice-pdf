@@ -831,10 +831,26 @@ pub fn stroke_subpaths_into_edges<F>(
         // Emit positively-oriented (CCW) convex quads per segment + CCW join fans + CCW end caps.
         // Guarantees NonZero winding >= +1 everywhere covered by the pen — immune to self-intersection
         // winding cancellation on thick strokes, sharp turns, and 180° foldbacks!
+        // When `seg_count >= 128`, deduplicate exact bit-identical undirected segments and symmetric
+        // join triplets so retraced paths (`e_ida` 1500× back-and-forth) emit each unique polygon once!
         let _ = &mut right;
+        let mut seen_segs: Option<std::collections::HashSet<((u64, u64), (u64, u64))>> =
+            if seg_count >= 128 {
+                Some(std::collections::HashSet::with_capacity(seg_count.min(1024)))
+            } else {
+                None
+            };
         for i in 0..seg_count {
             let a = pts[i];
             let b = pts[(i + 1) % n];
+            if let Some(ref mut set) = seen_segs {
+                let ka = (a.0.to_bits(), a.1.to_bits());
+                let kb = (b.0.to_bits(), b.1.to_bits());
+                let key = if ka <= kb { (ka, kb) } else { (kb, ka) };
+                if !set.insert(key) {
+                    continue;
+                }
+            }
             let nm = normals[i];
             let q0 = (a.0 - nm.0 * hw, a.1 - nm.1 * hw);
             let q1 = (b.0 - nm.0 * hw, b.1 - nm.1 * hw);
@@ -847,10 +863,28 @@ pub fn stroke_subpaths_into_edges<F>(
         }
 
         let join_range = if sp.closed { 0..n } else { 1..(n - 1) };
+        let mut seen_joins: Option<
+            std::collections::HashSet<((u64, u64), (u64, u64), (u64, u64))>,
+        > = if seg_count >= 128 {
+            Some(std::collections::HashSet::with_capacity(seg_count.min(1024)))
+        } else {
+            None
+        };
         for i in join_range {
             let prev_s = (i + n - 1) % n;
             let next_s = i;
             let p = pts[i];
+            if let Some(ref mut set) = seen_joins {
+                let pa = pts[prev_s];
+                let pb = pts[(i + 1) % n];
+                let ka = (pa.0.to_bits(), pa.1.to_bits());
+                let kc = (p.0.to_bits(), p.1.to_bits());
+                let kb = (pb.0.to_bits(), pb.1.to_bits());
+                let key = if ka <= kb { (ka, kc, kb) } else { (kb, kc, ka) };
+                if !set.insert(key) {
+                    continue;
+                }
+            }
             let n0 = normals[prev_s];
             let n1 = normals[next_s];
             let t0 = tangents[prev_s];
@@ -1003,9 +1037,25 @@ pub fn stroke_to_polygons_scaled(
 
         // Emit positively-oriented (CCW) convex quads per segment + CCW join fans + CCW end caps
         // for BOTH closed and open polylines (NonZero union, immune to self-intersection holes!).
+        // When `seg_count >= 128`, deduplicate exact bit-identical undirected segments and symmetric
+        // join triplets so retraced paths (`e_ida` 1500× back-and-forth) emit each unique polygon once!
+        let mut seen_segs: Option<std::collections::HashSet<((u64, u64), (u64, u64))>> =
+            if seg_count >= 128 {
+                Some(std::collections::HashSet::with_capacity(seg_count.min(1024)))
+            } else {
+                None
+            };
         for i in 0..seg_count {
             let a = pts[i];
             let b = pts[(i + 1) % n];
+            if let Some(ref mut set) = seen_segs {
+                let ka = (a.0.to_bits(), a.1.to_bits());
+                let kb = (b.0.to_bits(), b.1.to_bits());
+                let key = if ka <= kb { (ka, kb) } else { (kb, ka) };
+                if !set.insert(key) {
+                    continue;
+                }
+            }
             let nm = normals[i];
             polys.push(Subpath {
                 pts: vec![
@@ -1018,10 +1068,28 @@ pub fn stroke_to_polygons_scaled(
             });
         }
         let join_range = if sp.closed { 0..n } else { 1..(n - 1) };
+        let mut seen_joins: Option<
+            std::collections::HashSet<((u64, u64), (u64, u64), (u64, u64))>,
+        > = if seg_count >= 128 {
+            Some(std::collections::HashSet::with_capacity(seg_count.min(1024)))
+        } else {
+            None
+        };
         for i in join_range {
             let prev_s = (i + n - 1) % n;
             let next_s = i;
             let p = pts[i];
+            if let Some(ref mut set) = seen_joins {
+                let pa = pts[prev_s];
+                let pb = pts[(i + 1) % n];
+                let ka = (pa.0.to_bits(), pa.1.to_bits());
+                let kc = (p.0.to_bits(), p.1.to_bits());
+                let kb = (pb.0.to_bits(), pb.1.to_bits());
+                let key = if ka <= kb { (ka, kc, kb) } else { (kb, kc, ka) };
+                if !set.insert(key) {
+                    continue;
+                }
+            }
             let n0 = normals[prev_s];
             let n1 = normals[next_s];
             let t0 = tangents[prev_s];
