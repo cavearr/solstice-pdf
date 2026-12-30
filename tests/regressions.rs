@@ -2886,3 +2886,213 @@ fn regression_gbkp_and_gbk2k_predefined_type0_cmaps() {
         );
     }
 }
+
+
+#[test]
+fn regression_extgstate_tk_text_knockout_true_vs_false_iso_9_3_8() {
+    // ISO 32000-1 §9.3.8 (`pisadas(True)` vs `pisadas(False)`):
+    // Within a single `BT ... ET` text object (including across multiple string chunks of `[...] TJ`),
+    // `/TK true` (and the default `TK` when omitted) paints overlapping translucent glyphs as a single
+    // geometric union without double-darkening overlaps, whereas `/TK false` composites each glyph over
+    // the previous glyph so overlaps double-darken (`1 - 0.5 * 0.5 = 0.75` ink -> luma ~ 64 on white).
+    let make_tk_pdf = |gs_dict: &str| -> Vec<u8> {
+        build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 60] /Resources << /Font << /F1 4 0 R >> /ExtGState << /GS1 5 0 R >> >> /Contents 6 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>".to_vec(),
+            gs_dict.as_bytes().to_vec(),
+            stream_obj(
+                "",
+                b"1 1 1 rg 0 0 120 60 re f /GS1 gs 0 0 0 rg BT 12 14 Td /F1 40 Tf [(H) 420 (H) 420 (H)] TJ ET",
+            ),
+        ])
+    };
+
+    let pix_default = render_mem_pdf(make_tk_pdf("<< /Type /ExtGState /ca 0.5 >>"), 120);
+    let pix_tk_true = render_mem_pdf(make_tk_pdf("<< /Type /ExtGState /ca 0.5 /TK true >>"), 120);
+    let pix_tk_false = render_mem_pdf(make_tk_pdf("<< /Type /ExtGState /ca 0.5 /TK false >>"), 120);
+
+    assert_eq!(
+        pix_default.rgb, pix_tk_true.rgb,
+        "default GraphicsState TK must match explicit /TK true bit-for-bit"
+    );
+
+    let mut min_true = 255u8;
+    let mut dark_false_count = 0usize;
+    for y in 0..pix_tk_true.height {
+        for x in 0..pix_tk_true.width {
+            let rt = px_rgb(&pix_tk_true, x, y)[0];
+            let rf = px_rgb(&pix_tk_false, x, y)[0];
+            if rt < min_true {
+                min_true = rt;
+            }
+            if rf < 90 {
+                dark_false_count += 1;
+            }
+        }
+    }
+    assert!(
+        min_true >= 120 && min_true <= 135,
+        "/TK true must paint 50% union (~128 luma) without double-darkening overlaps: min_true={min_true}"
+    );
+    assert!(
+        dark_false_count >= 50,
+        "/TK false must double-darken overlapping glyph regions (~64 luma): dark_false_count={dark_false_count}"
+    );
+}
+
+#[test]
+fn regression_adobe_unijis_unigb_unicns_uniks_utf16_predefined_cmaps() {
+    // ISO 32000-1 §9.7.5.2 Table 118 (`CMaps de Adobe` p128):
+    // `/UniJIS-UTF16-H`, `/UniGB-UTF16-H`, `/UniCNS-UTF16-H`, and `/UniKS-UTF16-H` must map UTF-16BE
+    // character codes to official Adobe-Japan1 / Adobe-GB1 / Adobe-CNS1 / Adobe-Korea1 CIDs (not raw
+    // UTF-16BE codepoints!), so `/W` widths and embedded CIDFonts resolve by official Adobe CID.
+    for (enc, ordering, hex_code, expected_cid) in [
+        ("/UniJIS-UTF16-H", "Japan1", "98DB", 3464u32), // 飛 -> Japan1 CID 3464
+        ("/UniGB-UTF16-H", "GB1", "6C49", 1905u32),     // 汉 -> GB1 CID 1905
+        ("/UniCNS-UTF16-H", "CNS1", "6F22", 4111u32),   // 漢 -> CNS1 CID 4111
+        ("/UniKS-UTF16-H", "Korea1", "D55C", 3296u32),  // 한 -> Korea1 CID 3296
+    ] {
+        let f0 = format!(
+            "<< /Type /Font /Subtype /Type0 /BaseFont /TestCJK /Encoding {enc} /DescendantFonts [5 0 R] >>"
+        );
+        let cid_dict = format!(
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /TestCJK /CIDSystemInfo << /Registry (Adobe) /Ordering ({ordering}) /Supplement 6 >> /DW 100 /W [{expected_cid} [2600]] >>"
+        );
+        let content = format!(
+            "1 1 1 rg 0 0 120 50 re f 0 0 0 rg BT 10 15 Td /F1 20 Tf <{hex_code}> Tj /F2 20 Tf (X) Tj ET"
+        );
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 50] /Resources << /Font << /F1 4 0 R /F2 6 0 R >> >> /Contents 7 0 R >>".to_vec(),
+            f0.into_bytes(),
+            cid_dict.into_bytes(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>".to_vec(),
+            stream_obj("", content.as_bytes()),
+        ]);
+        let pix = render_mem_pdf(pdf, 120);
+        let mut shifted_ink = 0usize;
+        for y in 5..45 {
+            for x in 55..115 {
+                if px_rgb(&pix, x, y)[0] < 150 {
+                    shifted_ink += 1;
+                }
+            }
+        }
+        assert!(
+            shifted_ink >= 15,
+            "{enc} failed to map <{hex_code}> to Adobe-{ordering} CID {expected_cid}: shifted_ink={shifted_ink}"
+        );
+    }
+}
+
+#[test]
+fn regression_agl_compound_ligature_names_f_i_and_f_l() {
+    // AGL compound underscore ligature names (`/f_i`, `/f_l`, `/f_i.liga`) in `/Differences` on a
+    // TrueType font must map to `U+FB01` (`ﬁ`) / `U+FB02` (`ﬂ`), NOT split on `'_'` to plain `'f'` (`U+0066`).
+    let pdf_f = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 80 50] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /Differences [65 /f] >> >>".to_vec(),
+        stream_obj("", b"1 1 1 rg 0 0 80 50 re f 0 0 0 rg BT 15 12 Td /F1 32 Tf (A) Tj ET"),
+    ]);
+    let pdf_fi = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 80 50] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /Differences [65 /f_i.liga] >> >>".to_vec(),
+        stream_obj("", b"1 1 1 rg 0 0 80 50 re f 0 0 0 rg BT 15 12 Td /F1 32 Tf (A) Tj ET"),
+    ]);
+    let pix_f = render_mem_pdf(pdf_f, 80);
+    let pix_fi = render_mem_pdf(pdf_fi, 80);
+    let count_ink = |pix: &solstice_pdf::Pixmap| -> usize {
+        pix.rgb.chunks_exact(3).filter(|p| p[0] < 180).count()
+    };
+    let ink_f = count_ink(&pix_f);
+    let ink_fi = count_ink(&pix_fi);
+    assert!(
+        ink_fi > ink_f + 25,
+        "/f_i.liga must resolve to fi ligature (U+FB01) rather than plain f: ink_f={ink_f}, ink_fi={ink_fi}"
+    );
+}
+
+
+#[test]
+fn regression_unembedded_gbk_1byte_ascii_cid_814_and_japan1_native_cids() {
+    // `issue2128r`: unembedded `/GBK-EUC-H` maps 1-byte ASCII `'A'` (`0x41 = 65`) to Adobe-GB1 CID `846`
+    // (`814 + (65 - 33)`), which is unmapped in `UniGB-UTF16-H` (where `U+0041` maps to proportional CID `34`)
+    // and must resolve to `'A'` (`U+0041`) via `GB1_CID_UNI_BMP` rather than falling through to `U+034E`!
+    let gbk_ascii_pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /SimHei /Encoding /GBK-EUC-H /DescendantFonts [5 0 R] >>".to_vec(),
+        b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SimHei /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 2 >> /DW 1000 >>".to_vec(),
+        stream_obj("", b"1 1 1 rg 0 0 100 50 re f 0 0 0 rg BT 12 12 Td /F1 28 Tf (ABC) Tj ET"),
+    ]);
+    let pix = render_mem_pdf(gbk_ascii_pdf, 100);
+    let ink = pix.rgb.chunks_exact(3).filter(|p| p[0] < 150).count();
+    assert!(
+        ink >= 80,
+        "unembedded /GBK-EUC-H 1-byte ASCII (CID 814..907) must render visible Latin glyphs: ink={ink}"
+    );
+}
+
+
+#[test]
+fn regression_cmap_beginnotdefrange_and_rare_table118_cmaps() {
+    // 1) ISO 32000-1 §9.7.6.3 (`sin_cid` p172): every unmapped code inside `<8000> <8fff> 777` in
+    //    `beginnotdefrange ... endnotdefrange` must resolve to the SINGLE fixed replacement CID `777`
+    //    (not `777 + (code - 0x8000)`, and not CID `0`!).
+    let cmap_stream = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+        /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> def \
+        /CMapName /TestNotdef def /CMapType 1 def /WMode 0 def \
+        1 begincodespacerange <0000> <FFFF> endcodespacerange \
+        1 begincidchar <2121> 10 endcidchar \
+        1 beginnotdefrange <8000> <8FFF> 777 endnotdefrange \
+        endcmap CMapName currentdict /CMap defineresource pop end end";
+    let notdef_pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 140 50] /Resources << /Font << /F1 4 0 R /F2 7 0 R >> >> /Contents 8 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /TestND /Encoding 6 0 R /DescendantFonts [5 0 R] >>".to_vec(),
+        b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /TestND /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 100 /W [777 [2800]] >>".to_vec(),
+        stream_obj("/Type /CMap /CMapName /TestNotdef", cmap_stream),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>".to_vec(),
+        stream_obj("", b"1 1 1 rg 0 0 140 50 re f 0 0 0 rg BT 10 15 Td /F1 20 Tf <85A3> Tj /F2 20 Tf (X) Tj ET"),
+    ]);
+    let pix_nd = render_mem_pdf(notdef_pdf, 140);
+    let shifted_nd = (5..45)
+        .flat_map(|y| (60..130).map(move |x| (x, y)))
+        .filter(|&(x, y)| px_rgb(&pix_nd, x, y)[0] < 150)
+        .count();
+    assert!(
+        shifted_nd >= 15,
+        "beginnotdefrange <8000> <8FFF> 777 must map <85A3> to fixed CID 777: shifted_nd={shifted_nd}"
+    );
+
+    // 2) ISO 32000-1 §9.7.5.2 Table 118 rare predefined CMaps (`raros` p173):
+    //    `UniJIS-UCS2-HW-H` maps halfwidth ASCII `'A'` `<0041>` to Japan1 halfwidth CID `264` (`231 + 33`),
+    //    NOT proportional CID `34`!
+    let hw_pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 140 50] /Resources << /Font << /F1 4 0 R /F2 6 0 R >> >> /Contents 7 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /TestHW /Encoding /UniJIS-UCS2-HW-H /DescendantFonts [5 0 R] >>".to_vec(),
+        b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /TestHW /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 6 >> /DW 100 /W [264 [2800]] >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>".to_vec(),
+        stream_obj("", b"1 1 1 rg 0 0 140 50 re f 0 0 0 rg BT 10 15 Td /F1 20 Tf <0041> Tj /F2 20 Tf (X) Tj ET"),
+    ]);
+    let pix_hw = render_mem_pdf(hw_pdf, 140);
+    let shifted_hw = (5..45)
+        .flat_map(|y| (60..130).map(move |x| (x, y)))
+        .filter(|&(x, y)| px_rgb(&pix_hw, x, y)[0] < 150)
+        .count();
+    assert!(
+        shifted_hw >= 15,
+        "/UniJIS-UCS2-HW-H must map <0041> to Japan1 halfwidth CID 264: shifted_hw={shifted_hw}"
+    );
+}

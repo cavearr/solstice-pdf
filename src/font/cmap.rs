@@ -31,8 +31,22 @@ pub struct CMap {
     /// Sorted, merged non-overlapping `(lo, hi)` codespace ranges indexed by `nbytes - 1` (`0..4`),
     /// enabling O(log N) lookup even on hostile 200k-range CMaps (`codigos_rangos`).
     pub codespaces_by_len: [Vec<(u32, u32)>; 4],
+    /// Exact unmerged `(lo, hi)` codespace rectangles indexed by `nbytes - 1` (`0..4`) for exact
+    /// per-byte ISO 32000-1 §9.7.6.2 bounds checking (e.g. `GBK2K-H` 2B `<8140>..<FEFE>` vs 4B `<81308130>..<FE39FE39>`).
+    pub raw_codespaces_by_len: [Vec<(u32, u32)>; 4],
     pub cid_chars: HashMap<(usize, u32), u32>,
     pub cid_ranges: Vec<CidRange>,
+    /// ISO 32000-1 §9.7.6.2–§9.7.6.3 `notdefchar` / `notdefrange` fallback mappings (each range maps to a fixed single CID).
+    pub notdef_chars: HashMap<(usize, u32), u32>,
+    pub notdef_ranges: Vec<CidRange>,
+    /// Zero-allocation static 2-byte `(lo, hi, start_cid)` ranges for predefined Adobe CMaps.
+    pub static_2b: &'static [(u16, u16, u16)],
+    /// Zero-allocation static 4-byte `(lo, hi, start_cid)` ranges (UTF-16BE surrogates, EUC-TW, GB18030).
+    pub static_4b: &'static [(u32, u32, u16)],
+    /// True when 4-byte codes are UTF-32BE scalar values (`Uni*-UTF32-H/V`) rather than UTF-16BE surrogates.
+    pub utf32_4b: bool,
+    /// True when variable 1..4-byte codes are UTF-8 sequences (`Uni*-UTF8-H/V`).
+    pub utf8_mode: bool,
     /// Optional parent CMap name referenced via `/Name usecmap` (ISO 32000-1 §9.7.5.2).
     pub use_cmap: Option<String>,
 }
@@ -63,8 +77,15 @@ impl CMap {
                 hi: 0xffff,
             }],
             codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            raw_codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             cid_chars: HashMap::new(),
             cid_ranges: Vec::new(),
+            notdef_chars: HashMap::new(),
+            notdef_ranges: Vec::new(),
+            static_2b: &[],
+            static_4b: &[],
+            utf32_4b: false,
+            utf8_mode: false,
             use_cmap: None,
         };
         cm.finalize_ranges();
@@ -81,8 +102,15 @@ impl CMap {
                 hi: 0xffff,
             }],
             codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            raw_codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             cid_chars: HashMap::new(),
             cid_ranges: Vec::new(),
+            notdef_chars: HashMap::new(),
+            notdef_ranges: Vec::new(),
+            static_2b: &[],
+            static_4b: &[],
+            utf32_4b: false,
+            utf8_mode: false,
             use_cmap: None,
         };
         cm.finalize_ranges();
@@ -101,8 +129,102 @@ impl CMap {
                 CodeSpaceRange { len: 4, lo: 0xD800DC00, hi: 0xDBFFDFFF },
             ],
             codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            raw_codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             cid_chars: HashMap::new(),
             cid_ranges: Vec::new(),
+            notdef_chars: HashMap::new(),
+            notdef_ranges: Vec::new(),
+            static_2b: &[],
+            static_4b: &[],
+            utf32_4b: false,
+            utf8_mode: false,
+            use_cmap: None,
+        };
+        cm.finalize_ranges();
+        cm
+    }
+
+    /// Predefined official Adobe Unicode-to-CID CMap (`UniJIS-*`, `UniGB-*`, `UniCNS-*`, `UniKS-*`,
+    /// supporting `-UTF16-H/V`, `-UCS2-H/V`, `-UTF32-H/V`, and `-UTF8-H/V` with zero heap copy of static ranges).
+    pub fn from_adobe_uni(
+        vertical: bool,
+        is_ucs2: bool,
+        is_utf32: bool,
+        is_utf8: bool,
+        static_2b: &'static [(u16, u16, u16)],
+        static_4b: &'static [(u32, u32, u16)],
+        diff_2b: &'static [(u16, u16, u16)],
+        vert_2b: &'static [(u16, u16, u16)],
+    ) -> Self {
+        let codespaces = if is_utf8 {
+            vec![
+                CodeSpaceRange { len: 1, lo: 0x00, hi: 0x7F },
+                CodeSpaceRange { len: 2, lo: 0xC280, hi: 0xDFBF },
+                CodeSpaceRange { len: 3, lo: 0xE08080, hi: 0xEFBFBF },
+                CodeSpaceRange { len: 4, lo: 0xF0808080, hi: 0xF48FBFBF },
+            ]
+        } else if is_utf32 {
+            vec![CodeSpaceRange {
+                len: 4,
+                lo: 0x0000_0000,
+                hi: 0x0010_FFFF,
+            }]
+        } else if is_ucs2 {
+            vec![CodeSpaceRange {
+                len: 2,
+                lo: 0x0000,
+                hi: 0xFFFF,
+            }]
+        } else {
+            vec![
+                CodeSpaceRange { len: 2, lo: 0x0000, hi: 0xD7FF },
+                CodeSpaceRange { len: 2, lo: 0xE000, hi: 0xFFFF },
+                CodeSpaceRange { len: 4, lo: 0xD800_DC00, hi: 0xDBFF_DFFF },
+            ]
+        };
+        let mut cid_chars = HashMap::new();
+        let insert_override = |map: &mut HashMap<(usize, u32), u32>, code16: u16, cid: u32| {
+            if is_utf8 {
+                let mut buf = [0u8; 4];
+                if let Some(ch) = char::from_u32(code16 as u32) {
+                    let s = ch.encode_utf8(&mut buf);
+                    let mut v = 0u32;
+                    for &b in s.as_bytes() {
+                        v = (v << 8) | (b as u32);
+                    }
+                    map.insert((s.len(), v), cid);
+                }
+            } else {
+                let key_len = if is_utf32 { 4usize } else { 2usize };
+                map.insert((key_len, code16 as u32), cid);
+            }
+        };
+        for &(lo, hi, cid0) in diff_2b {
+            for code in lo..=hi {
+                insert_override(&mut cid_chars, code, (cid0 as u32) + (code - lo) as u32);
+            }
+        }
+        if vertical {
+            for &(lo, hi, cid0) in vert_2b {
+                for code in lo..=hi {
+                    insert_override(&mut cid_chars, code, (cid0 as u32) + (code - lo) as u32);
+                }
+            }
+        }
+        let mut cm = Self {
+            wmode: if vertical { 1 } else { 0 },
+            is_identity: false,
+            codespaces,
+            codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            raw_codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            cid_chars,
+            cid_ranges: Vec::new(),
+            notdef_chars: HashMap::new(),
+            notdef_ranges: Vec::new(),
+            static_2b,
+            static_4b,
+            utf32_4b: is_utf32,
+            utf8_mode: is_utf8,
             use_cmap: None,
         };
         cm.finalize_ranges();
@@ -122,6 +244,7 @@ impl CMap {
                 CodeSpaceRange { len: 2, lo: hi_lo, hi: hi_hi },
             ],
             codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            raw_codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             cid_chars: HashMap::new(),
             cid_ranges: vec![
                 CidRange {
@@ -137,6 +260,12 @@ impl CMap {
                     start_cid: hi_lo,
                 },
             ],
+            notdef_chars: HashMap::new(),
+            notdef_ranges: Vec::new(),
+            static_2b: &[],
+            static_4b: &[],
+            utf32_4b: false,
+            utf8_mode: false,
             use_cmap: None,
         };
         cm.finalize_ranges();
@@ -195,8 +324,15 @@ impl CMap {
             is_identity: false,
             codespaces,
             codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            raw_codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             cid_chars,
             cid_ranges,
+            notdef_chars: HashMap::new(),
+            notdef_ranges: Vec::new(),
+            static_2b: &[],
+            static_4b: &[],
+            utf32_4b: false,
+            utf8_mode: false,
             use_cmap: None,
         };
         cm.finalize_ranges();
@@ -209,8 +345,15 @@ impl CMap {
             is_identity: false,
             codespaces: Vec::new(),
             codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            raw_codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             cid_chars: HashMap::new(),
             cid_ranges: Vec::new(),
+            notdef_chars: HashMap::new(),
+            notdef_ranges: Vec::new(),
+            static_2b: &[],
+            static_4b: &[],
+            utf32_4b: false,
+            utf8_mode: false,
             use_cmap: None,
         };
 
@@ -442,6 +585,44 @@ impl CMap {
                         }
                     }
                 }
+                CMapTok::Word(w) if w == "beginnotdefchar" => {
+                    p += 1;
+                    while p + 1 < toks.len() {
+                        if matches!(&toks[p], CMapTok::Word(e) if e == "endnotdefchar") {
+                            p += 1;
+                            break;
+                        }
+                        if let (CMapTok::Hex(l, code), CMapTok::Int(cid)) = (&toks[p], &toks[p + 1])
+                        {
+                            cmap.notdef_chars.insert((*l, *code), *cid);
+                            p += 2;
+                        } else {
+                            p += 1;
+                        }
+                    }
+                }
+                CMapTok::Word(w) if w == "beginnotdefrange" => {
+                    p += 1;
+                    while p + 2 < toks.len() {
+                        if matches!(&toks[p], CMapTok::Word(e) if e == "endnotdefrange") {
+                            p += 1;
+                            break;
+                        }
+                        if let (CMapTok::Hex(l, lo), CMapTok::Hex(_, hi), CMapTok::Int(cid)) =
+                            (&toks[p], &toks[p + 1], &toks[p + 2])
+                        {
+                            cmap.notdef_ranges.push(CidRange {
+                                len: *l,
+                                lo: *lo,
+                                hi: *hi,
+                                start_cid: *cid,
+                            });
+                            p += 3;
+                        } else {
+                            p += 1;
+                        }
+                    }
+                }
                 _ => p += 1,
             }
         }
@@ -467,6 +648,18 @@ impl CMap {
         }
         for (k, v) in base.cid_chars {
             self.cid_chars.entry(k).or_insert(v);
+        }
+        for (k, v) in base.notdef_chars {
+            self.notdef_chars.entry(k).or_insert(v);
+        }
+        self.notdef_ranges.extend(base.notdef_ranges);
+        if self.static_2b.is_empty() {
+            self.static_2b = base.static_2b;
+        }
+        if self.static_4b.is_empty() {
+            self.static_4b = base.static_4b;
+            self.utf32_4b = base.utf32_4b;
+            self.utf8_mode = base.utf8_mode;
         }
         if base.is_identity && self.cid_chars.is_empty() && self.cid_ranges.is_empty() {
             self.is_identity = true;
@@ -494,10 +687,15 @@ impl CMap {
 
     pub fn finalize_ranges(&mut self) {
         self.cid_ranges.sort_by_key(|r| (r.len, r.lo));
+        self.notdef_ranges.sort_by_key(|r| (r.len, r.lo));
         let mut by_len: [Vec<(u32, u32)>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut raw_by_len: [Vec<(u32, u32)>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         for cs in &self.codespaces {
             if cs.len >= 1 && cs.len <= 4 && cs.lo <= cs.hi {
                 by_len[cs.len - 1].push((cs.lo, cs.hi));
+                if raw_by_len[cs.len - 1].len() <= 64 {
+                    raw_by_len[cs.len - 1].push((cs.lo, cs.hi));
+                }
             }
         }
         for v in &mut by_len {
@@ -519,6 +717,21 @@ impl CMap {
             }
         }
         self.codespaces_by_len = by_len;
+        self.raw_codespaces_by_len = raw_by_len;
+    }
+
+    #[inline]
+    fn code_in_byte_rect(nbytes: usize, val: u32, lo: u32, hi: u32) -> bool {
+        for k in 0..nbytes {
+            let shift = (k * 8) as u32;
+            let b = (val >> shift) & 0xFF;
+            let l = (lo >> shift) & 0xFF;
+            let h = (hi >> shift) & 0xFF;
+            if b < l || b > h {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]
@@ -526,10 +739,16 @@ impl CMap {
         if !(1..=4).contains(&nbytes) {
             return false;
         }
-        let ranges = &self.codespaces_by_len[nbytes - 1];
-        if ranges.is_empty() {
+        let raw = &self.raw_codespaces_by_len[nbytes - 1];
+        if raw.is_empty() {
             return false;
         }
+        if nbytes >= 2 && raw.len() <= 64 {
+            return raw
+                .iter()
+                .any(|&(lo, hi)| Self::code_in_byte_rect(nbytes, val, lo, hi));
+        }
+        let ranges = &self.codespaces_by_len[nbytes - 1];
         let pos = ranges.partition_point(|&(lo, _)| lo <= val);
         pos > 0 && val <= ranges[pos - 1].1
     }
@@ -554,6 +773,110 @@ impl CMap {
             }
             checked += 1;
         }
+        self.lookup_static(nbytes, code)
+    }
+
+    #[inline]
+    fn lookup_unicode_scalar_static(&self, cp: u32) -> Option<u32> {
+        if cp <= 0xFFFF {
+            if !self.static_2b.is_empty() {
+                let pos = self
+                    .static_2b
+                    .partition_point(|&(lo, _, _)| (lo as u32) <= cp);
+                if pos > 0 {
+                    let (lo, hi, cid0) = self.static_2b[pos - 1];
+                    if cp <= hi as u32 {
+                        return Some((cid0 as u32) + (cp - lo as u32));
+                    }
+                }
+            }
+            return None;
+        }
+        if cp <= 0x10_FFFF && !self.static_4b.is_empty() {
+            let u = cp - 0x10000;
+            let surr = ((0xD800 + (u >> 10)) << 16) | (0xDC00 + (u & 0x3FF));
+            let pos = self.static_4b.partition_point(|&(lo, _, _)| lo <= surr);
+            if pos > 0 {
+                let (lo, hi, cid0) = self.static_4b[pos - 1];
+                if surr <= hi {
+                    return Some((cid0 as u32) + (surr - lo));
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn lookup_static(&self, nbytes: usize, code: u32) -> Option<u32> {
+        if self.utf8_mode {
+            let cp = match nbytes {
+                1 => Some(code),
+                2 => Some((((code >> 8) & 0x1F) << 6) | (code & 0x3F)),
+                3 => Some((((code >> 16) & 0x0F) << 12) | (((code >> 8) & 0x3F) << 6) | (code & 0x3F)),
+                4 => Some(
+                    (((code >> 24) & 0x07) << 18)
+                        | (((code >> 16) & 0x3F) << 12)
+                        | (((code >> 8) & 0x3F) << 6)
+                        | (code & 0x3F),
+                ),
+                _ => None,
+            }?;
+            return self.lookup_unicode_scalar_static(cp);
+        }
+        if nbytes == 2 && !self.static_2b.is_empty() {
+            let pos = self
+                .static_2b
+                .partition_point(|&(lo, _, _)| (lo as u32) <= code);
+            if pos > 0 {
+                let (lo, hi, cid0) = self.static_2b[pos - 1];
+                if code <= hi as u32 {
+                    return Some((cid0 as u32) + (code - lo as u32));
+                }
+            }
+            return None;
+        }
+        if nbytes == 4 {
+            if self.utf32_4b {
+                return self.lookup_unicode_scalar_static(code);
+            }
+            if !self.static_4b.is_empty() {
+                let pos = self.static_4b.partition_point(|&(lo, _, _)| lo <= code);
+                if pos > 0 {
+                    let (lo, hi, cid0) = self.static_4b[pos - 1];
+                    if code <= hi {
+                        return Some((cid0 as u32) + (code - lo));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// ISO 32000-1 §9.7.6.3 `notdefchar` / `notdefrange` fallback: every code in a matching
+    /// `notdefrange` maps to the SINGLE fixed `start_cid` (unlike `cidrange`, it does NOT increment).
+    #[inline]
+    fn lookup_notdef(&self, nbytes: usize, code: u32) -> Option<u32> {
+        if let Some(&c) = self.notdef_chars.get(&(nbytes, code)) {
+            return Some(c);
+        }
+        if !self.notdef_ranges.is_empty() {
+            let idx = self
+                .notdef_ranges
+                .partition_point(|r| (r.len, r.lo) <= (nbytes, code));
+            let mut j = idx;
+            let mut checked = 0usize;
+            while j > 0 && checked < 16 {
+                j -= 1;
+                let r = &self.notdef_ranges[j];
+                if r.len != nbytes {
+                    break;
+                }
+                if code >= r.lo && code <= r.hi && Self::code_in_byte_rect(nbytes, code, r.lo, r.hi) {
+                    return Some(r.start_cid);
+                }
+                checked += 1;
+            }
+        }
         None
     }
 
@@ -564,6 +887,11 @@ impl CMap {
                 return Some(v);
             }
             if let Some(v) = self.lookup_range(nbytes, code) {
+                return Some(v);
+            }
+        }
+        for nbytes in 1..=4usize {
+            if let Some(v) = self.lookup_notdef(nbytes, code) {
                 return Some(v);
             }
         }
@@ -605,6 +933,8 @@ impl CMap {
             let cid = if let Some(&c) = self.cid_chars.get(&(nbytes, code)) {
                 c
             } else if let Some(c) = self.lookup_range(nbytes, code) {
+                c
+            } else if let Some(c) = self.lookup_notdef(nbytes, code) {
                 c
             } else {
                 0

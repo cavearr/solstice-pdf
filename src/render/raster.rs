@@ -120,6 +120,196 @@ pub fn rasterize_subpaths_analytical(
     rasterize_subpaths_mode(subpaths, width, height, clip_bbox, rule, usize::MAX)
 }
 
+/// Exact geometric union (`\bigcup_g fill_NonZero(groups[g])`) across multiple glyphs/shapes
+/// in a `BT ... ET` text knockout object (ISO 32000-1 §9.3.8 `/TK true`).
+/// Each group resolves its own internal holes via `NonZero` winding independently, and their
+/// 1D scanline intervals are merged analytically across 8 vertical sub-scanlines per pixel row,
+/// avoiding both pixel-boundary knockout seams and opposite-winding cancellation between glyphs.
+pub fn rasterize_glyph_union(
+    groups: &[Vec<Subpath>],
+    width: usize,
+    height: usize,
+    clip_bbox: [usize; 4],
+) -> Option<CoverageMask> {
+    if groups.is_empty() || width == 0 || height == 0 || clip_bbox[0] >= clip_bbox[2] || clip_bbox[1] >= clip_bbox[3] {
+        return None;
+    }
+    if groups.len() == 1 {
+        return rasterize_subpaths(&groups[0], width, height, clip_bbox, FillRule::NonZero);
+    }
+
+    struct GroupEdges {
+        y_min: f64,
+        y_max: f64,
+        edges: Vec<(f64, f64, f64, f64, i32)>, // (y_lo, y_hi, x_at_ylo, inv_slope, dir)
+    }
+
+    let mut g_list: Vec<GroupEdges> = Vec::with_capacity(groups.len());
+    let mut ux0 = f64::INFINITY;
+    let mut uy0 = f64::INFINITY;
+    let mut ux1 = f64::NEG_INFINITY;
+    let mut uy1 = f64::NEG_INFINITY;
+
+    for subs in groups {
+        let mut gy0 = f64::INFINITY;
+        let mut gy1 = f64::NEG_INFINITY;
+        let mut edges = Vec::new();
+        for sp in subs {
+            let n = sp.pts.len();
+            if n < 2 {
+                continue;
+            }
+            for i in 0..n {
+                let (x0, y0) = sp.pts[i];
+                let (x1, y1) = if i + 1 < n {
+                    sp.pts[i + 1]
+                } else if sp.closed {
+                    sp.pts[0]
+                } else {
+                    continue;
+                };
+                if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+                    continue;
+                }
+                let dy = y1 - y0;
+                if dy.abs() < 1e-12 {
+                    continue;
+                }
+                ux0 = ux0.min(x0.min(x1));
+                ux1 = ux1.max(x0.max(x1));
+                let (ylo, yhi, xlo, dir) = if y0 < y1 {
+                    (y0, y1, x0, 1i32)
+                } else {
+                    (y1, y0, x1, -1i32)
+                };
+                gy0 = gy0.min(ylo);
+                gy1 = gy1.max(yhi);
+                edges.push((ylo, yhi, xlo, (x1 - x0) / (y1 - y0), dir));
+            }
+        }
+        if !edges.is_empty() {
+            uy0 = uy0.min(gy0);
+            uy1 = uy1.max(gy1);
+            g_list.push(GroupEdges {
+                y_min: gy0,
+                y_max: gy1,
+                edges,
+            });
+        }
+    }
+
+    if g_list.is_empty() || !ux0.is_finite() || !uy0.is_finite() {
+        return None;
+    }
+
+    let ix0 = (ux0.floor().max(0.0) as usize).max(clip_bbox[0]).min(width);
+    let iy0 = (uy0.floor().max(0.0) as usize).max(clip_bbox[1]).min(height);
+    let ix1 = (ux1.ceil().max(0.0) as usize).min(clip_bbox[2]).min(width);
+    let iy1 = (uy1.ceil().max(0.0) as usize).min(clip_bbox[3]).min(height);
+    if ix0 >= ix1 || iy0 >= iy1 {
+        return None;
+    }
+
+    let mw = ix1 - ix0;
+    let mh = iy1 - iy0;
+    let mut cov = vec![0.0f32; mw * mh];
+    let mut crossings: Vec<(f64, i32)> = Vec::with_capacity(16);
+    let mut intervals: Vec<(f64, f64)> = Vec::with_capacity(32);
+    const SUB_Y: usize = 8;
+    const WEIGHT: f32 = 1.0 / (SUB_Y as f32);
+    let fx0 = ix0 as f64;
+    let fx1 = ix1 as f64;
+
+    for row in 0..mh {
+        let py = iy0 + row;
+        let row_y0 = py as f64;
+        let row_y1 = row_y0 + 1.0;
+        let dst_row = &mut cov[row * mw..(row + 1) * mw];
+        // Quick skip if no glyph overlaps this row
+        if !g_list.iter().any(|g| g.y_min < row_y1 && g.y_max > row_y0) {
+            continue;
+        }
+        for s in 0..SUB_Y {
+            let sy = row_y0 + (s as f64 + 0.5) * (1.0 / SUB_Y as f64);
+            intervals.clear();
+            for g in &g_list {
+                if sy < g.y_min || sy >= g.y_max {
+                    continue;
+                }
+                crossings.clear();
+                for &(ylo, yhi, xlo, inv_m, dir) in &g.edges {
+                    if sy >= ylo && sy < yhi {
+                        crossings.push((xlo + (sy - ylo) * inv_m, dir));
+                    }
+                }
+                if crossings.len() < 2 {
+                    continue;
+                }
+                crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let mut w = 0i32;
+                let mut seg_start = 0.0f64;
+                for &(xc, dir) in &crossings {
+                    let prev = w;
+                    w += dir;
+                    if prev == 0 && w != 0 {
+                        seg_start = xc;
+                    } else if prev != 0 && w == 0 {
+                        let a = seg_start.max(fx0);
+                        let b = xc.min(fx1);
+                        if b > a {
+                            intervals.push((a, b));
+                        }
+                    }
+                }
+            }
+            if intervals.is_empty() {
+                continue;
+            }
+            intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let mut cur_a = intervals[0].0;
+            let mut cur_b = intervals[0].1;
+            let mut emit = |a: f64, b: f64| {
+                let c0 = ((a - fx0).floor().max(0.0) as usize).min(mw);
+                let c1 = ((b - fx0).ceil().max(0.0) as usize).min(mw);
+                if c0 >= c1 {
+                    return;
+                }
+                if c0 + 1 == c1 {
+                    dst_row[c0] += ((b - a) as f32) * WEIGHT;
+                    return;
+                }
+                let left_end = (ix0 + c0 + 1) as f64;
+                dst_row[c0] += ((left_end - a).clamp(0.0, 1.0) as f32) * WEIGHT;
+                for col in (c0 + 1)..(c1 - 1) {
+                    dst_row[col] += WEIGHT;
+                }
+                let right_start = (ix0 + c1 - 1) as f64;
+                dst_row[c1 - 1] += ((b - right_start).clamp(0.0, 1.0) as f32) * WEIGHT;
+            };
+            for &(a, b) in &intervals[1..] {
+                if a <= cur_b {
+                    if b > cur_b {
+                        cur_b = b;
+                    }
+                } else {
+                    emit(cur_a, cur_b);
+                    cur_a = a;
+                    cur_b = b;
+                }
+            }
+            emit(cur_a, cur_b);
+        }
+    }
+
+    Some(CoverageMask {
+        x0: ix0,
+        y0: iy0,
+        x1: ix1,
+        y1: iy1,
+        cov,
+    })
+}
+
 /// Returns `true` when a `NonZero` multi-subpath path contains BOTH positive and negative
 /// signed-area subpaths that are NOT simply a single outer contour enclosing inner holes
 /// (e.g. outlined glyphs `O`/`e`/`B`/`8` or frames). Used as a cheap pre-filter before the exact

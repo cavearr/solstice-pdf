@@ -3,6 +3,7 @@
 
 pub mod cff;
 pub mod cjk_predefined;
+pub mod cjk_uni_predefined;
 pub mod cmap;
 pub mod gbk;
 pub mod truetype;
@@ -85,6 +86,31 @@ pub struct CachedGlyph {
     pub origin_offset: (f64, f64),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CjkCollection {
+    None,
+    Japan1,
+    Gb1,
+    Cns1,
+    Korea1,
+}
+
+#[inline]
+fn ordering_to_collection(ord: &str) -> CjkCollection {
+    let key = ord.to_ascii_lowercase();
+    if key.contains("japan") {
+        CjkCollection::Japan1
+    } else if key.contains("gb1") {
+        CjkCollection::Gb1
+    } else if key.contains("cns1") {
+        CjkCollection::Cns1
+    } else if key.contains("korea") {
+        CjkCollection::Korea1
+    } else {
+        CjkCollection::None
+    }
+}
+
 pub struct PdfFont {
     /// Monotonically increasing unique ID for cache keys (immune to pointer-address ABA!).
     pub uid: u64,
@@ -93,13 +119,12 @@ pub struct PdfFont {
     pub cmap: Option<CMap>,
     /// Optional `/ToUnicode` CMap (used for non-embedded Type0/CID system-font fallback).
     pub to_unicode: Option<CMap>,
-    /// True when Type0 fell back to a non-embedded system font (CID/code maps via ToUnicode -> Unicode cmap).
+    /// True when Type0 fell back to a non-embedded system font (CID/code maps via Adobe CID / ToUnicode -> Unicode cmap).
     pub is_system_fallback: bool,
-    /// True when Type0 uses a predefined Unicode CJK CMap (`UniJIS-*`, `UniKS-*`, `UniGB-*`, `UniCNS-*`):
-    /// input 2-byte codes are Unicode codepoints, while `/W` ASCII widths are indexed by Adobe CID `code - 0x1F`.
-    pub is_unicode_cjk_cmap: bool,
-    /// True when Type0 uses a predefined GBK/GB2312 CMap (`GBK-EUC-*`, `GB-EUC-*`, `GBpc-*`).
-    pub is_gbk_cmap: bool,
+    /// Predefined Adobe CJK collection implied by `/Encoding` (or `CjkCollection::None` for `Identity-H/V` / custom).
+    pub cmap_collection: CjkCollection,
+    /// Adobe CJK collection declared in `/CIDSystemInfo /Ordering`.
+    pub ordering_collection: CjkCollection,
     /// CID -> GID table (None = Identity).
     pub cid_to_gid: Option<Vec<u16>>,
     /// Encoding map for simple fonts: byte code -> glyph name.
@@ -286,8 +311,8 @@ impl PdfFont {
             cmap: None,
             to_unicode,
             is_system_fallback,
-            is_unicode_cjk_cmap: false,
-            is_gbk_cmap: false,
+            cmap_collection: CjkCollection::None,
+            ordering_collection: CjkCollection::None,
             cid_to_gid: None,
             code_to_name,
             has_pdf_encoding: has_base_encoding,
@@ -309,18 +334,9 @@ impl PdfFont {
     }
 
     fn parse_type0(doc: &Document, fd: &PdfObj) -> Result<Self> {
-        let mut is_unicode_cjk_cmap = false;
-        let mut is_gbk_cmap = false;
+        let mut cmap_collection = CjkCollection::None;
         let cmap = match fd.dict_get(b"Encoding") {
-            Some(enc_raw) => {
-                if let Ok(PdfObj::Name(ref n)) = doc.resolve(enc_raw) {
-                    let s = String::from_utf8_lossy(n);
-                    if is_gbk_predefined_cmap(&s) {
-                        is_gbk_cmap = true;
-                    }
-                }
-                parse_cmap_obj(doc, enc_raw, &mut is_unicode_cjk_cmap, 0)
-            }
+            Some(enc_raw) => parse_cmap_obj(doc, enc_raw, &mut cmap_collection, 0),
             None => CMap::identity_h(),
         };
 
@@ -408,11 +424,14 @@ impl PdfFont {
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .unwrap_or_default();
 
+        let ordering_collection = ordering_to_collection(&cid_ordering);
         let mut is_system_fallback = false;
         if matches!(program, FontProgram::Empty) {
-            if let Some((fp, sys_fb)) =
-                load_cjk_or_standard_fallback(&base_font_name, &cid_ordering, is_unicode_cjk_cmap)
-            {
+            if let Some((fp, sys_fb)) = load_cjk_or_standard_fallback(
+                &base_font_name,
+                &cid_ordering,
+                cmap_collection != CjkCollection::None,
+            ) {
                 program = fp;
                 is_system_fallback = sys_fb;
             }
@@ -425,8 +444,8 @@ impl PdfFont {
             cmap: Some(cmap),
             to_unicode,
             is_system_fallback,
-            is_unicode_cjk_cmap,
-            is_gbk_cmap,
+            cmap_collection,
+            ordering_collection,
             cid_to_gid,
             code_to_name: std::array::from_fn(|_| None),
             has_pdf_encoding: false,
@@ -533,8 +552,8 @@ impl PdfFont {
             cmap: None,
             to_unicode: None,
             is_system_fallback: false,
-            is_unicode_cjk_cmap: false,
-            is_gbk_cmap: false,
+            cmap_collection: CjkCollection::None,
+            ordering_collection: CjkCollection::None,
             cid_to_gid: None,
             code_to_name,
             has_pdf_encoding: t3_has_base,
@@ -934,51 +953,57 @@ impl PdfFont {
 
     #[inline]
     fn cid_width(&self, cid: u32) -> f64 {
-        if self.is_unicode_cjk_cmap {
-            if (0x20..=0x7e).contains(&cid) {
-                return self
-                    .cid_widths
-                    .get(&(cid - 0x1f))
-                    .copied()
-                    .unwrap_or(self.default_w);
-            }
-            if (0xff61..=0xff9f).contains(&cid) {
-                return 500.0;
-            }
-        }
         self.cid_widths.get(&cid).copied().unwrap_or(self.default_w)
     }
 
     fn resolve_cid_to_gid(&self, cid: u32) -> u16 {
         if self.is_system_fallback {
+            // If the system fallback is a native Adobe-Japan1 CID-keyed OpenType-CFF font (e.g. macOS
+            // Hiragino, `ROS = Adobe-Japan1`) and `cid` is an Adobe-Japan1 CID (`UniJIS-*`, `90ms-RKSJ-*`,
+            // `EUC-*`, or `/Identity-H` with `/Ordering (Japan1)` and no `/ToUnicode`), resolve directly
+            // via `cff.gid_for_cid(cid)` to preserve halfwidth/proportional/variant Japan1 CIDs (`noembed-identity-2`),
+            // while pan-CJK `Adobe-Identity` fallback fonts (Linux Noto CJK) resolve via `adobe_cid_to_unicode`!
+            let is_native_jp_cid = self.cmap_collection == CjkCollection::Japan1
+                || (self.cmap_collection == CjkCollection::None
+                    && self.to_unicode.is_none()
+                    && self.ordering_collection == CjkCollection::Japan1);
+            if is_native_jp_cid {
+                if let FontProgram::OpenTypeCff(_, cff) = &self.program {
+                    if cff.is_cid && cff.is_adobe_japan1 {
+                        let g = cff.gid_for_cid(cid);
+                        if g != 0 || cid == 0 {
+                            return g as u16;
+                        }
+                    }
+                }
+            }
             let tt_opt = match &self.program {
                 FontProgram::TrueType(tt) => Some(tt),
                 FontProgram::OpenTypeCff(tt, _) => Some(tt),
                 _ => None,
             };
             if let Some(tt) = tt_opt {
-                let uni = self
-                    .to_unicode
-                    .as_ref()
-                    .and_then(|tu| tu.map_code(cid))
-                    .or_else(|| {
-                        if self.is_gbk_cmap {
-                            if (1..=95).contains(&cid) {
-                                Some(cid + 0x1F)
-                            } else if cid == 7716 {
-                                Some(0x20)
-                            } else if (814..=907).contains(&cid) {
-                                Some(cid - 814 + 33)
-                            } else {
+                let uni = if self.cmap_collection != CjkCollection::None {
+                    cjk_uni_predefined::adobe_cid_to_unicode(self.cmap_collection, cid)
+                        .or_else(|| {
+                            if self.cmap_collection == CjkCollection::Gb1 {
                                 cjk_predefined::adobe_gb1_cid_to_gbk(cid)
-                                    .unwrap_or(cid)
-                                    .pipe_gbk()
+                                    .and_then(|g| g.pipe_gbk())
+                            } else {
+                                None
                             }
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(cid);
+                        })
+                        .or_else(|| self.to_unicode.as_ref().and_then(|tu| tu.map_code(cid)))
+                        .unwrap_or(cid)
+                } else {
+                    self.to_unicode
+                        .as_ref()
+                        .and_then(|tu| tu.map_code(cid))
+                        .or_else(|| {
+                            cjk_uni_predefined::adobe_cid_to_unicode(self.ordering_collection, cid)
+                        })
+                        .unwrap_or(cid)
+                };
                 if let Some(g) = tt.gid_for_unicode(uni) {
                     return g;
                 }
@@ -1180,11 +1205,7 @@ fn load_cjk_or_standard_fallback(
             found
         };
         if let Some((tt, cff)) = pair {
-            if is_unicode_cjk_cmap {
-                return Some((FontProgram::OpenTypeCff(tt, cff), true));
-            } else if cff.is_cid {
-                return Some((FontProgram::Cff(cff), false));
-            }
+            return Some((FontProgram::OpenTypeCff(tt, cff), true));
         }
     }
 
@@ -1817,86 +1838,167 @@ fn is_gbk_predefined_cmap(name: &str) -> bool {
         || name.starts_with("GBT")
 }
 
-fn parse_predefined_cmap_name(name: &str, is_unicode_cjk_cmap: &mut bool) -> CMap {
-    let vertical = name.ends_with("-V");
-    if name.starts_with("UniJIS-")
-        || name.starts_with("UniKS-")
-        || name.starts_with("UniGB-")
-        || name.starts_with("UniCNS-")
-    {
-        *is_unicode_cjk_cmap = true;
-        if name.contains("UTF16") {
-            return CMap::utf16_cjk(vertical);
-        }
-    }
-    if name.contains("RKSJ") {
-        let mut cm = cjk_predefined::build_cjk_predefined(
+fn parse_predefined_cmap_name(name: &str, cmap_collection: &mut CjkCollection) -> CMap {
+    let vertical = name.ends_with("-V") || name == "V";
+    let is_ucs2 = name.contains("UCS2");
+    let is_utf32 = name.contains("UTF32");
+    let is_utf8 = name.contains("UTF8");
+    if name.starts_with("UniJIS-UCS2-HW-") {
+        *cmap_collection = CjkCollection::Japan1;
+        return CMap::from_adobe_uni(
             vertical,
-            cjk_predefined::RKSJ_90MS_1B,
-            cjk_predefined::RKSJ_90MS_2B,
-            &[(0x00, 0x80), (0xA0, 0xDF), (0xFD, 0xFF)],
-            &[(0x8140, 0x9FFC), (0xE040, 0xFCFC)],
+            true,
+            false,
+            false,
+            cjk_uni_predefined::UNIJIS_UTF16_H_2B,
+            &[],
+            cjk_predefined::UNIJIS_UCS2_HW_DIFF_2B,
+            cjk_predefined::UNIJIS_UCS2_HW_V_2B,
         );
-        if vertical {
-            cm.cid_chars.insert((2, 0x8141), 7887);
-            cm.cid_chars.insert((2, 0x8142), 7888);
-            cm.cid_chars.insert((2, 0x815B), 7895);
-            cm.cid_chars.insert((2, 0x8169), 7901);
-            cm.cid_chars.insert((2, 0x816A), 7902);
-            cm.cid_chars.insert((2, 0x8175), 7911);
-            cm.cid_chars.insert((2, 0x8176), 7912);
-            cm.cid_chars.insert((2, 0x8177), 7913);
-            cm.cid_chars.insert((2, 0x8178), 7914);
-        }
-        cm
-    } else if is_gbk_predefined_cmap(name) {
-        cjk_predefined::build_cjk_predefined(
+    }
+    if name.starts_with("UniJIS2004-") || name.starts_with("UniJISX02132004-") {
+        *cmap_collection = CjkCollection::Japan1;
+        return CMap::from_adobe_uni(
             vertical,
-            cjk_predefined::GBK_EUC_1B,
-            cjk_predefined::GBK_EUC_2B,
-            &[(0x00, 0x80)],
-            &[(0x8140, 0xFEFE)],
-        )
-    } else if name.starts_with("B5pc") {
-        cjk_predefined::build_cjk_predefined(
+            is_ucs2,
+            is_utf32,
+            is_utf8,
+            cjk_uni_predefined::UNIJIS_UTF16_H_2B,
+            cjk_uni_predefined::UNIJIS_UTF16_H_4B,
+            cjk_uni_predefined::UNIJIS2004_DIFF_2B,
+            cjk_uni_predefined::UNIJIS2004_V_2B,
+        );
+    }
+    if name.starts_with("UniJIS-") || name.starts_with("UniJISX0213-") {
+        *cmap_collection = CjkCollection::Japan1;
+        return CMap::from_adobe_uni(
             vertical,
-            cjk_predefined::B5PC_1B,
-            cjk_predefined::B5PC_2B,
-            &[(0x00, 0x80)],
-            &[(0xA140, 0xF9FE)],
-        )
-    } else if name.starts_with("ETen") || name.starts_with("HKscs") || name.starts_with("CNS-") {
-        cjk_predefined::build_cjk_predefined(
+            is_ucs2,
+            is_utf32,
+            is_utf8,
+            cjk_uni_predefined::UNIJIS_UTF16_H_2B,
+            cjk_uni_predefined::UNIJIS_UTF16_H_4B,
+            &[],
+            cjk_uni_predefined::UNIJIS_UTF16_V_2B,
+        );
+    }
+    if name.starts_with("UniGB-") {
+        *cmap_collection = CjkCollection::Gb1;
+        return CMap::from_adobe_uni(
             vertical,
-            cjk_predefined::ETEN_B5_1B,
-            cjk_predefined::ETEN_B5_2B,
-            &[(0x00, 0x80)],
-            &[(0xA140, 0xF9FE)],
-        )
-    } else if name.starts_with("KSCms-UHC") {
-        cjk_predefined::build_cjk_predefined(
+            is_ucs2,
+            is_utf32,
+            is_utf8,
+            cjk_uni_predefined::UNIGB_UTF16_H_2B,
+            cjk_uni_predefined::UNIGB_UTF16_H_4B,
+            &[],
+            cjk_uni_predefined::UNIGB_UTF16_V_2B,
+        );
+    }
+    if name.starts_with("UniCNS-") {
+        *cmap_collection = CjkCollection::Cns1;
+        return CMap::from_adobe_uni(
             vertical,
-            cjk_predefined::KSCMS_UHC_1B,
-            cjk_predefined::KSCMS_UHC_2B,
-            &[(0x00, 0x80)],
-            &[(0x8141, 0xFEFE)],
-        )
-    } else if name.starts_with("KSC") {
-        cjk_predefined::build_cjk_predefined(
+            is_ucs2,
+            is_utf32,
+            is_utf8,
+            cjk_uni_predefined::UNICNS_UTF16_H_2B,
+            cjk_uni_predefined::UNICNS_UTF16_H_4B,
+            &[],
+            cjk_uni_predefined::UNICNS_UTF16_V_2B,
+        );
+    }
+    if name.starts_with("UniKS-") {
+        *cmap_collection = CjkCollection::Korea1;
+        return CMap::from_adobe_uni(
             vertical,
-            cjk_predefined::KSC_EUC_1B,
-            cjk_predefined::KSC_EUC_2B,
-            &[(0x00, 0x80)],
-            &[(0xA1A1, 0xFEFE)],
-        )
+            is_ucs2,
+            is_utf32,
+            is_utf8,
+            cjk_uni_predefined::UNIKS_UTF16_H_2B,
+            &[],
+            &[],
+            cjk_uni_predefined::UNIKS_UTF16_V_2B,
+        );
+    }
+
+    // Complete ISO 32000-1 §9.7.5.2 Table 118 non-Unicode predefined Adobe CJK CMaps
+    if name.starts_with("83pv-RKSJ") {
+        *cmap_collection = CjkCollection::Japan1;
+        cjk_predefined::build_from_spec(&cjk_predefined::RKSJ_83PV, false)
+    } else if name.starts_with("90msp-RKSJ") {
+        *cmap_collection = CjkCollection::Japan1;
+        cjk_predefined::build_from_spec(&cjk_predefined::RKSJ_90MSP, vertical)
+    } else if name.starts_with("90pv-RKSJ") {
+        *cmap_collection = CjkCollection::Japan1;
+        cjk_predefined::build_from_spec(&cjk_predefined::RKSJ_90PV, vertical)
+    } else if name.starts_with("Add-RKSJ") {
+        *cmap_collection = CjkCollection::Japan1;
+        cjk_predefined::build_from_spec(&cjk_predefined::RKSJ_ADD, vertical)
+    } else if name.starts_with("Ext-RKSJ") {
+        *cmap_collection = CjkCollection::Japan1;
+        cjk_predefined::build_from_spec(&cjk_predefined::RKSJ_EXT, vertical)
+    } else if name.contains("RKSJ") {
+        *cmap_collection = CjkCollection::Japan1;
+        cjk_predefined::build_from_spec(&cjk_predefined::RKSJ_90MS, vertical)
     } else if name.starts_with("EUC-") {
-        cjk_predefined::build_cjk_predefined(
-            vertical,
-            cjk_predefined::EUC_JP_1B,
-            cjk_predefined::EUC_JP_2B,
-            &[(0x00, 0x80)],
-            &[(0x8EA0, 0x8EDF), (0xA1A1, 0xFEFE)],
-        )
+        *cmap_collection = CjkCollection::Japan1;
+        cjk_predefined::build_from_spec(&cjk_predefined::EUC_JP, vertical)
+    } else if name == "H" || name == "V" {
+        *cmap_collection = CjkCollection::Japan1;
+        cjk_predefined::build_from_spec(&cjk_predefined::JIS_7, vertical)
+    } else if name.starts_with("GB-EUC") || name == "GB-H" || name == "GB-V" {
+        *cmap_collection = CjkCollection::Gb1;
+        cjk_predefined::build_from_spec(&cjk_predefined::GB_EUC, vertical)
+    } else if name.starts_with("GBpc-EUC") {
+        *cmap_collection = CjkCollection::Gb1;
+        cjk_predefined::build_from_spec(&cjk_predefined::GBPC_EUC, vertical)
+    } else if name.starts_with("GBKp-EUC") {
+        *cmap_collection = CjkCollection::Gb1;
+        cjk_predefined::build_from_spec(&cjk_predefined::GBKP_EUC, vertical)
+    } else if name.starts_with("GBK2K") {
+        *cmap_collection = CjkCollection::Gb1;
+        cjk_predefined::build_from_spec(&cjk_predefined::GBK2K, vertical)
+    } else if name.starts_with("GBT") {
+        *cmap_collection = CjkCollection::Gb1;
+        cjk_predefined::build_from_spec(&cjk_predefined::GBT_EUC, vertical)
+    } else if is_gbk_predefined_cmap(name) {
+        *cmap_collection = CjkCollection::Gb1;
+        cjk_predefined::build_from_spec(&cjk_predefined::GBK_EUC, vertical)
+    } else if name.starts_with("B5pc") {
+        *cmap_collection = CjkCollection::Cns1;
+        cjk_predefined::build_from_spec(&cjk_predefined::B5PC, vertical)
+    } else if name.starts_with("B5-") {
+        *cmap_collection = CjkCollection::Cns1;
+        cjk_predefined::build_from_spec(&cjk_predefined::B5_STD, vertical)
+    } else if name.starts_with("HKscs") {
+        *cmap_collection = CjkCollection::Cns1;
+        cjk_predefined::build_from_spec(&cjk_predefined::HKSCS_B5, vertical)
+    } else if name.starts_with("ETenms") {
+        *cmap_collection = CjkCollection::Cns1;
+        cjk_predefined::build_from_spec(&cjk_predefined::ETENMS_B5, vertical)
+    } else if name.starts_with("CNS-EUC") || name.starts_with("CNS1-") || name.starts_with("CNS2-") {
+        *cmap_collection = CjkCollection::Cns1;
+        if vertical {
+            cjk_predefined::build_from_spec(&cjk_predefined::CNS_EUC_V_TAB, true)
+        } else {
+            cjk_predefined::build_from_spec(&cjk_predefined::CNS_EUC_H_TAB, false)
+        }
+    } else if name.starts_with("ETen") || name.starts_with("CNS-") {
+        *cmap_collection = CjkCollection::Cns1;
+        cjk_predefined::build_from_spec(&cjk_predefined::ETEN_B5, vertical)
+    } else if name.starts_with("KSCms-UHC-HW") {
+        *cmap_collection = CjkCollection::Korea1;
+        cjk_predefined::build_from_spec(&cjk_predefined::KSCMS_UHC_HW, vertical)
+    } else if name.starts_with("KSCms-UHC") {
+        *cmap_collection = CjkCollection::Korea1;
+        cjk_predefined::build_from_spec(&cjk_predefined::KSCMS_UHC, vertical)
+    } else if name.starts_with("KSCpc-EUC") {
+        *cmap_collection = CjkCollection::Korea1;
+        cjk_predefined::build_from_spec(&cjk_predefined::KSCPC_EUC, vertical)
+    } else if name.starts_with("KSC") {
+        *cmap_collection = CjkCollection::Korea1;
+        cjk_predefined::build_from_spec(&cjk_predefined::KSC_EUC, vertical)
     } else if vertical {
         CMap::identity_v()
     } else {
@@ -1907,7 +2009,7 @@ fn parse_predefined_cmap_name(name: &str, is_unicode_cjk_cmap: &mut bool) -> CMa
 fn parse_cmap_obj(
     doc: &Document,
     enc_raw: &PdfObj,
-    is_unicode_cjk_cmap: &mut bool,
+    cmap_collection: &mut CjkCollection,
     depth: usize,
 ) -> CMap {
     if depth >= 8 {
@@ -1918,7 +2020,7 @@ fn parse_cmap_obj(
         PdfObj::Name(ref n) if n == b"Identity-V" => CMap::identity_v(),
         PdfObj::Name(ref n) => {
             let s = String::from_utf8_lossy(n);
-            parse_predefined_cmap_name(&s, is_unicode_cjk_cmap)
+            parse_predefined_cmap_name(&s, cmap_collection)
         }
         PdfObj::Stream(ref st) => {
             let raw = doc.decode_stream(st, 8 * 1024 * 1024).unwrap_or_default();
@@ -1927,10 +2029,10 @@ fn parse_cmap_obj(
                 cm.wmode = wm.clamp(0, 1) as u8;
             }
             if let Some(use_obj) = dict_get(&st.dict, b"UseCMap") {
-                let base = parse_cmap_obj(doc, use_obj, is_unicode_cjk_cmap, depth + 1);
+                let base = parse_cmap_obj(doc, use_obj, cmap_collection, depth + 1);
                 cm.merge_base(base);
             } else if let Some(ref base_name) = cm.use_cmap.clone() {
-                let base = parse_predefined_cmap_name(base_name, is_unicode_cjk_cmap);
+                let base = parse_predefined_cmap_name(base_name, cmap_collection);
                 cm.merge_base(base);
             }
             cm
@@ -2534,7 +2636,11 @@ fn glyph_name_to_unicode_exact(name: &str) -> Option<u32> {
         "element" => Some(0x2208), "notelement" => Some(0x2209), "intersection" => Some(0x2229),
         "union" => Some(0x222A), "arrowleft" => Some(0x2190), "arrowup" => Some(0x2191),
         "arrowright" => Some(0x2192), "arrowdown" => Some(0x2193), "arrowboth" => Some(0x2194),
-        "ff" => Some(0xFB00), "ffi" => Some(0xFB03), "ffl" => Some(0xFB04),
+        "ff" | "f_f" => Some(0xFB00),
+        "ffi" | "f_f_i" => Some(0xFB03),
+        "ffl" | "f_f_l" => Some(0xFB04),
+        "longs_t" => Some(0xFB05),
+        "st" | "s_t" => Some(0xFB06),
         "oneeighth" => Some(0x215B), "threeeighths" => Some(0x215C),
         "fiveeighths" => Some(0x215D), "seveneighths" => Some(0x215E),
         "onethird" => Some(0x2153), "twothirds" => Some(0x2154),
@@ -2551,7 +2657,7 @@ fn glyph_name_to_unicode_exact(name: &str) -> Option<u32> {
         "minus" => Some(0x2212), "radical" => Some(0x221A), "infinity" => Some(0x221E),
         "approxequal" => Some(0x2248), "notequal" => Some(0x2260), "lessequal" => Some(0x2264),
         "greaterequal" => Some(0x2265), "lozenge" => Some(0x25CA),
-        "fi" => Some(0xFB01), "fl" => Some(0xFB02),
+        "fi" | "f_i" => Some(0xFB01), "fl" | "f_l" => Some(0xFB02),
         "Alpha" => Some(0x0391), "Beta" => Some(0x0392), "Gamma" => Some(0x0393),
         "Delta" => Some(0x0394), "Epsilon" => Some(0x0395), "Zeta" => Some(0x0396),
         "Eta" => Some(0x0397), "Theta" => Some(0x0398), "Iota" => Some(0x0399),

@@ -17,7 +17,7 @@ use crate::render::path::{
 use crate::render::raster::{
     accumulate_stroke_ops_batch, coverage_axis_rect, dda_hairline_segment, fill_rect_fast,
     fill_subpaths_micro_direct, fill_surface_solid, flush_clip_pending_fill, intersect_clip_mask,
-    rasterize_subpaths,
+    rasterize_glyph_union, rasterize_subpaths,
     rasterize_subpaths_analytical, rasterize_subpaths_exact, reduce_and_blend_stroke_rgb8,
     reduce_stroke_buffers_to_mask, stroke_oriented_segment_fast,
     stroke_path_ops_parallel_analytical, stroke_subpaths_parallel_analytical, ClipScratch,
@@ -167,8 +167,22 @@ pub struct Interpreter<'a> {
     /// Deduplicated cold glyph rasterization jobs resolved in parallel in Stage 0 of `flush_fill_batch()`.
     pending_glyphs: Vec<PendingGlyphJob>,
     pending_glyph_idx: FxHashMap<(u64, u32, i32, i32, u8, u8), usize>,
+    /// Accumulated glyph groups for an active translucent `BT ... ET` text knockout object (ISO 32000-1 §9.3.8 `/TK true`).
+    text_ko_items: Vec<TextKoItem>,
     /// Active speculative purity/state-dependency tracker during parallel worker execution.
     pub spec: Option<SpecGuard>,
+}
+
+struct TextKoItem {
+    is_stroke: bool,
+    rgb: [f32; 3],
+    pattern: Option<crate::render::state::BoundPattern>,
+    alpha: f32,
+    blend_mode: BlendMode,
+    clip: Option<Arc<ClipMask>>,
+    soft_mask: Option<Arc<SoftMask>>,
+    clip_bbox: [usize; 4],
+    groups: Vec<Vec<Subpath>>,
 }
 
 struct PendingGlyphJob {
@@ -374,6 +388,7 @@ impl<'a> Interpreter<'a> {
             fill_batch: Vec::new(),
             pending_glyphs: Vec::new(),
             pending_glyph_idx: FxHashMap::default(),
+            text_ko_items: Vec::new(),
             spec: None,
         };
         let use_wave_pipeline = crate::pool::num_threads() >= 2 && wpx * hpx <= 4_000_000;
@@ -495,6 +510,9 @@ impl<'a> Interpreter<'a> {
         }
         #[cfg(feature = "trace")]
         let trace_end = crate::trace::Phase::new("page: final flush + annotations");
+        if !interp.text_ko_items.is_empty() {
+            interp.flush_text_knockout(&page.resources);
+        }
         interp.flush_pending_clip_fill();
         interp.render_annotations(page);
         #[cfg(feature = "trace")]
@@ -2671,6 +2689,7 @@ impl<'a> Interpreter<'a> {
                     fill_batch: Vec::new(),
                     pending_glyphs: Vec::new(),
                     pending_glyph_idx: FxHashMap::default(),
+                    text_ko_items: Vec::new(),
                     spec: Some(SpecGuard::default()),
                 };
                 let ok_exec = sub.execute_stream_serial(run_segs[k], resources).is_ok();
@@ -3648,10 +3667,14 @@ impl<'a> Interpreter<'a> {
                     fill_batch: Vec::new(),
                     pending_glyphs: Vec::new(),
                     pending_glyph_idx: FxHashMap::default(),
+                    text_ko_items: Vec::new(),
                     spec: None,
                 };
                 let seg = &data[cuts_ref[idx + k]..cuts_ref[idx + k + 1]];
                 let _ = sub.execute_stream_serial(seg, resources);
+                if !sub.text_ko_items.is_empty() {
+                    sub.flush_text_knockout(resources);
+                }
                 sub.flush_pending_clip_fill();
                 *active_layers[k].lock().unwrap() = sub.surface.pixels;
             });
@@ -4096,6 +4119,9 @@ impl<'a> Interpreter<'a> {
                 if let Some(ref mut sp) = self.spec {
                     sp.bt_depth += 1;
                 }
+                if !self.text_ko_items.is_empty() {
+                    self.flush_text_knockout(resources);
+                }
                 self.state.text.text_matrix = Matrix::IDENTITY;
                 self.state.text.line_matrix = Matrix::IDENTITY;
                 if !self.text_clip_path.is_empty() {
@@ -4110,6 +4136,9 @@ impl<'a> Interpreter<'a> {
                         sp.aborted = true;
                         return true;
                     }
+                }
+                if !self.text_ko_items.is_empty() {
+                    self.flush_text_knockout(resources);
                 }
                 if !self.text_clip_path.is_empty() {
                     self.ensure_clip_materialized();
@@ -4710,11 +4739,17 @@ impl<'a> Interpreter<'a> {
             }
             // Text object & state operators (ISO 32000 §9.3–§9.4)
             b"BT" => {
+                if !self.text_ko_items.is_empty() {
+                    self.flush_text_knockout(resources);
+                }
                 self.state.text.text_matrix = Matrix::IDENTITY;
                 self.state.text.line_matrix = Matrix::IDENTITY;
                 self.text_clip_path.clear();
             }
             b"ET" => {
+                if !self.text_ko_items.is_empty() {
+                    self.flush_text_knockout(resources);
+                }
                 if !self.text_clip_path.is_empty() {
                     self.ensure_clip_materialized();
                     let subs = flatten_path(&self.text_clip_path, Matrix::IDENTITY, 0.15);
@@ -4951,6 +4986,301 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    fn paint_text_subpaths_immediate(
+        &mut self,
+        subs: &[Subpath],
+        bbox: [usize; 4],
+        do_fill: bool,
+        do_stroke: bool,
+        rgb: [f32; 3],
+        resources: &PdfObj,
+    ) {
+        if !self.fill_batch.is_empty() {
+            self.flush_fill_batch();
+        }
+        self.ensure_clip_materialized();
+        if do_fill {
+            if let Some(mask) = rasterize_subpaths(
+                subs,
+                self.surface.width,
+                self.surface.height,
+                bbox,
+                FillRule::NonZero,
+            ) {
+                if let Some(pat_name) = self.state.fill_pattern.clone() {
+                    let alpha = self.state.fill_alpha;
+                    let _ = crate::render::pattern::paint_pattern(
+                        self, &pat_name, resources, &mask, alpha, false,
+                    );
+                } else {
+                    fill_surface_solid(
+                        &mut self.surface,
+                        &mask,
+                        rgb,
+                        self.state.fill_alpha,
+                        self.state.blend_mode,
+                        self.state.clip.as_deref(),
+                        self.state.soft_mask.as_deref(),
+                    );
+                }
+            }
+        }
+        if do_stroke {
+            let scale = self.state.ctm.avg_scale();
+            let lw_px = if self.state.line_width == 0.0 {
+                self.hairline_scale
+            } else {
+                (self.state.line_width * scale).max(1e-6)
+            };
+            let (dashed, duty) = dash_subpaths(
+                subs,
+                &self.state.dash_array,
+                self.state.dash_phase,
+                scale,
+                self.state.line_cap,
+                lw_px,
+                None,
+            );
+            if duty > 0.0 && !dashed.is_empty() {
+                let polys = stroke_to_polygons(
+                    &dashed,
+                    lw_px,
+                    self.state.line_cap,
+                    self.state.line_join,
+                    self.state.miter_limit,
+                );
+                if let Some(mut mask) = rasterize_subpaths(
+                    &polys,
+                    self.surface.width,
+                    self.surface.height,
+                    bbox,
+                    FillRule::NonZero,
+                ) {
+                    let alpha = if self.surface.knockout && duty < 0.9999 {
+                        for v in &mut mask.cov {
+                            *v *= duty;
+                        }
+                        self.state.stroke_alpha
+                    } else {
+                        self.state.stroke_alpha * duty
+                    };
+                    if let Some(pat_name) = self.state.stroke_pattern.clone() {
+                        let _ = crate::render::pattern::paint_pattern(
+                            self, &pat_name, resources, &mask, alpha, true,
+                        );
+                    } else {
+                        let srgb = self.state.stroke_rgb();
+                        fill_surface_solid(
+                            &mut self.surface,
+                            &mask,
+                            srgb,
+                            alpha,
+                            self.state.blend_mode,
+                            self.state.clip.as_deref(),
+                            self.state.soft_mask.as_deref(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_text_ko_group(
+        &mut self,
+        is_stroke: bool,
+        rgb: [f32; 3],
+        pattern: Option<crate::render::state::BoundPattern>,
+        alpha: f32,
+        clip_bbox: [usize; 4],
+        subs: Vec<Subpath>,
+    ) {
+        self.ensure_clip_materialized();
+        let clip = self.state.clip.clone();
+        let soft_mask = self.state.soft_mask.clone();
+        let blend_mode = self.state.blend_mode;
+        let same_as_last = self.text_ko_items.last().map_or(false, |last| {
+            let same_pat = match (&last.pattern, &pattern) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.obj_num != 0 && a.obj_num == b.obj_num && a.anchor_base_ctm.0 == b.anchor_base_ctm.0
+                }
+                _ => false,
+            };
+            let same_clip = match (&last.clip, &clip) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            let same_smask = match (&last.soft_mask, &soft_mask) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            last.is_stroke == is_stroke
+                && (last.rgb[0] - rgb[0]).abs() < 1e-5
+                && (last.rgb[1] - rgb[1]).abs() < 1e-5
+                && (last.rgb[2] - rgb[2]).abs() < 1e-5
+                && same_pat
+                && (last.alpha - alpha).abs() < 1e-5
+                && last.blend_mode == blend_mode
+                && same_clip
+                && same_smask
+        });
+        if same_as_last {
+            if let Some(last) = self.text_ko_items.last_mut() {
+                last.groups.push(subs);
+            }
+        } else {
+            self.text_ko_items.push(TextKoItem {
+                is_stroke,
+                rgb,
+                pattern,
+                alpha,
+                blend_mode,
+                clip,
+                soft_mask,
+                clip_bbox,
+                groups: vec![subs],
+            });
+        }
+    }
+
+    fn flush_text_knockout(&mut self, resources: &PdfObj) {
+        if self.text_ko_items.is_empty() {
+            return;
+        }
+        let items = std::mem::take(&mut self.text_ko_items);
+        if !self.fill_batch.is_empty() {
+            self.flush_fill_batch();
+        }
+        self.surface.ensure_bg();
+        let sw = self.surface.width;
+        let sh = self.surface.height;
+        let mut prepared = Vec::with_capacity(items.len());
+        for item in items {
+            if let Some(mask) = rasterize_glyph_union(&item.groups, sw, sh, item.clip_bbox) {
+                prepared.push((item, mask));
+            }
+        }
+        if prepared.is_empty() {
+            return;
+        }
+        if prepared.len() == 1 {
+            let (item, mask) = prepared.pop().unwrap();
+            if let Some(pat) = item.pattern {
+                let saved_bm = self.state.blend_mode;
+                let saved_clip = self.state.clip.clone();
+                let saved_sm = self.state.soft_mask.clone();
+                self.state.blend_mode = item.blend_mode;
+                self.state.clip = item.clip;
+                self.state.soft_mask = item.soft_mask;
+                let _ = crate::render::pattern::paint_pattern(
+                    self,
+                    &pat,
+                    resources,
+                    &mask,
+                    item.alpha,
+                    item.is_stroke,
+                );
+                self.state.blend_mode = saved_bm;
+                self.state.clip = saved_clip;
+                self.state.soft_mask = saved_sm;
+            } else {
+                fill_surface_solid(
+                    &mut self.surface,
+                    &mask,
+                    item.rgb,
+                    item.alpha,
+                    item.blend_mode,
+                    item.clip.as_deref(),
+                    item.soft_mask.as_deref(),
+                );
+            }
+            return;
+        }
+
+        // Multiple distinct translucent paint styles inside a single `/TK true` `BT ... ET` object:
+        // execute inside a temporary non-isolated knockout group (ISO 32000-1 §9.3.8 & §11.4.6).
+        let can_crop = prepared
+            .iter()
+            .all(|(it, _)| it.pattern.is_none() && it.soft_mask.is_none());
+        if can_crop {
+            let mut ox = sw;
+            let mut oy = sh;
+            let mut x1 = 0usize;
+            let mut y1 = 0usize;
+            for (_, m) in &prepared {
+                ox = ox.min(m.x0);
+                oy = oy.min(m.y0);
+                x1 = x1.max(m.x1);
+                y1 = y1.max(m.y1);
+            }
+            if ox < x1 && oy < y1 {
+                let gw = x1 - ox;
+                let gh = y1 - oy;
+                let mut ko_surf = Surface::new_group_cropped(&self.surface, false, true, ox, oy, gw, gh);
+                for (item, mut mask) in prepared {
+                    mask.x0 -= ox;
+                    mask.y0 -= oy;
+                    mask.x1 -= ox;
+                    mask.y1 -= oy;
+                    let cropped_clip = item
+                        .clip
+                        .as_ref()
+                        .and_then(|cl| cl.translated_crop(ox, oy, gw, gh));
+                    fill_surface_solid(
+                        &mut ko_surf,
+                        &mask,
+                        item.rgb,
+                        item.alpha,
+                        item.blend_mode,
+                        cropped_clip.as_ref(),
+                        None,
+                    );
+                }
+                self.surface
+                    .composite_group_cropped(&ko_surf, ox, oy, 1.0, BlendMode::Normal, None);
+            }
+        } else {
+            let ko_surf = Surface::new_group(&self.surface, false, true);
+            let parent_surf = std::mem::replace(&mut self.surface, ko_surf);
+            let saved_bm = self.state.blend_mode;
+            let saved_clip = self.state.clip.clone();
+            let saved_sm = self.state.soft_mask.clone();
+            for (item, mask) in prepared {
+                if let Some(pat) = item.pattern {
+                    self.state.blend_mode = item.blend_mode;
+                    self.state.clip = item.clip;
+                    self.state.soft_mask = item.soft_mask;
+                    let _ = crate::render::pattern::paint_pattern(
+                        self,
+                        &pat,
+                        resources,
+                        &mask,
+                        item.alpha,
+                        item.is_stroke,
+                    );
+                } else {
+                    fill_surface_solid(
+                        &mut self.surface,
+                        &mask,
+                        item.rgb,
+                        item.alpha,
+                        item.blend_mode,
+                        item.clip.as_deref(),
+                        item.soft_mask.as_deref(),
+                    );
+                }
+            }
+            self.state.blend_mode = saved_bm;
+            self.state.clip = saved_clip;
+            self.state.soft_mask = saved_sm;
+            let finished = std::mem::replace(&mut self.surface, parent_surf);
+            self.surface
+                .composite_group(&finished, 1.0, BlendMode::Normal, None);
+        }
+    }
+
     fn show_text_bytes(&mut self, bytes: &[u8], resources: &PdfObj) {
         if let Some(font) = self.resolve_current_font(resources) {
             self.render_glyph_run(&font, bytes, resources);
@@ -4994,7 +5324,9 @@ impl<'a> Interpreter<'a> {
                 && self.state.soft_mask.is_none()
                 && self.surface.isolated
                 && !self.surface.knockout
-                && self.surface.group_shape.is_none();
+                && self.surface.group_shape.is_none()
+                && self.text_ko_items.is_empty()
+                && (self.state.fill_alpha >= 0.999 || !self.state.text_knockout);
             // Cache faux-bold `2 Tr` (Fill+Stroke with matching opaque solid color & normal blend, e.g. `6152984`)!
             let fast_solid_fill_stroke = self.hidden_depth == 0
                 && do_fill
@@ -5009,6 +5341,7 @@ impl<'a> Interpreter<'a> {
                 && self.surface.isolated
                 && !self.surface.knockout
                 && self.surface.group_shape.is_none()
+                && self.text_ko_items.is_empty()
                 && self.state.fill_alpha >= 0.999
                 && self.state.stroke_alpha >= 0.999;
             let fast_solid_fill = fast_solid_fill_only;
@@ -5035,6 +5368,18 @@ impl<'a> Interpreter<'a> {
             let stroke_cap = self.state.line_cap;
             let stroke_join = self.state.line_join;
             let stroke_miter = self.state.miter_limit;
+            let ko_active = self.state.text_knockout
+                && self.hidden_depth == 0
+                && ((do_fill && self.state.fill_alpha > 1e-6 && self.state.fill_alpha < 0.999)
+                    || (do_stroke && self.state.stroke_alpha > 1e-6 && self.state.stroke_alpha < 0.999)
+                    || self.state.blend_mode != BlendMode::Normal
+                    || !self.text_ko_items.is_empty());
+            let per_glyph_non_ko = !self.state.text_knockout
+                && self.hidden_depth == 0
+                && ((do_fill && self.state.fill_alpha < 0.999)
+                    || (do_stroke && self.state.stroke_alpha < 0.999)
+                    || self.state.blend_mode != BlendMode::Normal
+                    || (do_fill && do_stroke && !same_fill_stroke));
             let mut combined_dev_path = Path::new();
 
             // Hoist invariant linear transform, scale_px, and area_scale ONCE per glyph run!
@@ -5621,7 +5966,56 @@ impl<'a> Interpreter<'a> {
                             interp.text_clip_path.extend_transformed(&cg.path, gmat);
                         }
                         if interp.hidden_depth == 0 && (do_fill || do_stroke) {
-                            combined_dev_path.extend_transformed(&cg.path, gmat);
+                            if ko_active {
+                                let subs_g = flatten_path(&cg.path, gmat, 0.15);
+                                if !subs_g.is_empty() {
+                                    if do_fill && (interp.state.fill_alpha > 1e-6 || interp.state.blend_mode != BlendMode::Normal) {
+                                        let fill_subs = if do_stroke { subs_g.clone() } else { subs_g };
+                                        let pat = interp.state.fill_pattern.clone();
+                                        let alpha = interp.state.fill_alpha;
+                                        interp.push_text_ko_group(false, rgb, pat, alpha, bbox, fill_subs);
+                                    }
+                                    if do_stroke && (interp.state.stroke_alpha > 1e-6 || interp.state.blend_mode != BlendMode::Normal) {
+                                        let subs_s = flatten_path(&cg.path, gmat, 0.15);
+                                        let scale = interp.state.ctm.avg_scale();
+                                        let lw_px = if interp.state.line_width == 0.0 {
+                                            interp.hairline_scale
+                                        } else {
+                                            (interp.state.line_width * scale).max(1e-6)
+                                        };
+                                        let (dashed, duty) = dash_subpaths(
+                                            &subs_s,
+                                            &interp.state.dash_array,
+                                            interp.state.dash_phase,
+                                            scale,
+                                            interp.state.line_cap,
+                                            lw_px,
+                                            None,
+                                        );
+                                        if duty > 0.0 && !dashed.is_empty() {
+                                            let polys = stroke_to_polygons(
+                                                &dashed,
+                                                lw_px,
+                                                interp.state.line_cap,
+                                                interp.state.line_join,
+                                                interp.state.miter_limit,
+                                            );
+                                            if !polys.is_empty() {
+                                                let pat = interp.state.stroke_pattern.clone();
+                                                let alpha = interp.state.stroke_alpha * duty;
+                                                interp.push_text_ko_group(true, stroke_rgb, pat, alpha, bbox, polys);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if per_glyph_non_ko {
+                                let subs_g = flatten_path(&cg.path, gmat, 0.15);
+                                if !subs_g.is_empty() {
+                                    interp.paint_text_subpaths_immediate(&subs_g, bbox, do_fill, do_stroke, rgb, resources);
+                                }
+                            } else {
+                                combined_dev_path.extend_transformed(&cg.path, gmat);
+                            }
                         }
                     }
                 }
@@ -5671,95 +6065,8 @@ impl<'a> Interpreter<'a> {
             }
 
             if self.hidden_depth == 0 && !combined_dev_path.is_empty() && bbox[0] < bbox[2] && bbox[1] < bbox[3] {
-                if !self.fill_batch.is_empty() {
-                    self.flush_fill_batch();
-                }
-                self.ensure_clip_materialized();
                 let subs = flatten_path(&combined_dev_path, Matrix::IDENTITY, 0.15);
-                if do_fill {
-                    if let Some(mask) = rasterize_subpaths(
-                        &subs,
-                        self.surface.width,
-                        self.surface.height,
-                        bbox,
-                        FillRule::NonZero,
-                    ) {
-                        if let Some(pat_name) = self.state.fill_pattern.clone() {
-                            let alpha = self.state.fill_alpha;
-                            let _ = crate::render::pattern::paint_pattern(
-                                self, &pat_name, resources, &mask, alpha, false,
-                            );
-                        } else {
-                            fill_surface_solid(
-                                &mut self.surface,
-                                &mask,
-                                rgb,
-                                self.state.fill_alpha,
-                                self.state.blend_mode,
-                                self.state.clip.as_deref(),
-                                self.state.soft_mask.as_deref(),
-                            );
-                        }
-                    }
-                }
-                if do_stroke {
-                    let scale = self.state.ctm.avg_scale();
-                    let lw_px = if self.state.line_width == 0.0 {
-                        self.hairline_scale
-                    } else {
-                        (self.state.line_width * scale).max(1e-6)
-                    };
-                    let (dashed, duty) = dash_subpaths(
-                        &subs,
-                        &self.state.dash_array,
-                        self.state.dash_phase,
-                        scale,
-                        self.state.line_cap,
-                        lw_px,
-                        None,
-                    );
-                    if duty > 0.0 && !dashed.is_empty() {
-                        let polys = stroke_to_polygons(
-                            &dashed,
-                            lw_px,
-                            self.state.line_cap,
-                            self.state.line_join,
-                            self.state.miter_limit,
-                        );
-                        if let Some(mut mask) = rasterize_subpaths(
-                            &polys,
-                            self.surface.width,
-                            self.surface.height,
-                            bbox,
-                            FillRule::NonZero,
-                        ) {
-                            let alpha = if self.surface.knockout && duty < 0.9999 {
-                                for v in &mut mask.cov {
-                                    *v *= duty;
-                                }
-                                self.state.stroke_alpha
-                            } else {
-                                self.state.stroke_alpha * duty
-                            };
-                            if let Some(pat_name) = self.state.stroke_pattern.clone() {
-                                let _ = crate::render::pattern::paint_pattern(
-                                    self, &pat_name, resources, &mask, alpha, true,
-                                );
-                            } else {
-                                let srgb = self.state.stroke_rgb();
-                                fill_surface_solid(
-                                    &mut self.surface,
-                                    &mask,
-                                    srgb,
-                                    alpha,
-                                    self.state.blend_mode,
-                                    self.state.clip.as_deref(),
-                                    self.state.soft_mask.as_deref(),
-                                );
-                            }
-                        }
-                    }
-                }
+                self.paint_text_subpaths_immediate(&subs, bbox, do_fill, do_stroke, rgb, resources);
             }
             return;
         }
@@ -7417,6 +7724,13 @@ impl<'a> Interpreter<'a> {
         }
         if let Some(ml) = gs.dict_get(b"ML").and_then(|o| self.doc.resolve_f64(o)) {
             self.state.miter_limit = ml.max(1.0);
+        }
+        if let Some(tk) = gs
+            .dict_get(b"TK")
+            .and_then(|o| self.doc.resolve(o).ok())
+            .and_then(|o| o.as_bool())
+        {
+            self.state.text_knockout = tk;
         }
         if let Some(d_raw) = gs.dict_get(b"D") {
             if let Ok(PdfObj::Array(arr)) = self.doc.resolve(d_raw) {
@@ -19337,6 +19651,7 @@ impl<'a> Interpreter<'a> {
                 && self.state.lazy_clips.is_none()
                 && self.surface.isolated
                 && !self.surface.knockout
+                && (self.state.fill_alpha >= 0.999 || !self.state.text_knockout)
                 && self.hidden_depth == 0;
             let mut handled_sub = false;
             if can_fast_sub {
@@ -19579,7 +19894,7 @@ impl<'a> Interpreter<'a> {
             }
             self.active_font = Some(cached);
         }
-        if !self.text_clip_path.is_empty() {
+        if !self.text_clip_path.is_empty() || !self.text_ko_items.is_empty() {
             self.dispatch_fast_numeric(b"ET", &[], resources);
         }
         Some(p_end)

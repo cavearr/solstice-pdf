@@ -35,6 +35,9 @@ pub struct CffFont {
     /// GID -> FD index for CID-keyed CFF fonts.
     pub fd_select: Vec<u8>,
     pub is_cid: bool,
+    /// True when CFF Top DICT `ROS` (`12 30`) declares `Ordering == "Japan1"` (e.g. macOS Hiragino,
+    /// whose CFF CIDs are native Adobe-Japan1 CIDs, unlike pan-CJK `Adobe-Identity` Noto CJK).
+    pub is_adobe_japan1: bool,
     /// Glyph name -> GID (for name-keyed CFF).
     pub name_to_gid: HashMap<String, usize>,
     /// Custom built-in CFF Encoding (Top DICT op 16): 1-byte char code -> GID (Adobe CFF #5176 §12).
@@ -86,6 +89,11 @@ impl CffFont {
         let top = parse_dict(top_bytes);
 
         let is_cid = top.get_floats(0x0c1e).is_some();
+        let is_adobe_japan1 = top
+            .get_floats(0x0c1e)
+            .and_then(|v| v.get(1).copied())
+            .and_then(|sid| cff_string(sid.max(0.0) as usize, &strings))
+            .map_or(false, |ord| ord.eq_ignore_ascii_case("Japan1"));
         let cs_off = top.get_int(17).unwrap_or(0) as usize;
         let charset_off = top.get_int(15).unwrap_or(0) as usize;
         let enc_off = top.get_int(16).unwrap_or(0) as usize;
@@ -452,6 +460,7 @@ impl CffFont {
             fd_privates,
             fd_select,
             is_cid,
+            is_adobe_japan1,
             name_to_gid,
             encoding,
             cid_to_gid,

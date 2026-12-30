@@ -992,6 +992,8 @@ pub struct GraphicsState {
     pub overprint_mode: i32,
     /// ISO 32000-1 §10.4 ExtGState transfer function (`/TR2` / `/TR`), pre-sampled to 256-entry RGB LUT.
     pub transfer: Option<Arc<[[f32; 256]; 3]>>,
+    /// ISO 32000-1 §9.3.8 Text knockout flag (`/TK` in `/ExtGState`, default `true`).
+    pub text_knockout: bool,
     pub text: TextState,
 }
 
@@ -1021,6 +1023,7 @@ impl GraphicsState {
             overprint_fill: false,
             overprint_mode: 0,
             transfer: None,
+            text_knockout: true,
             text: TextState::default(),
         }
     }
