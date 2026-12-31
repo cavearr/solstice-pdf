@@ -219,20 +219,60 @@ pub fn rasterize_glyph_union(
     const WEIGHT: f32 = 1.0 / (SUB_Y as f32);
     let fx0 = ix0 as f64;
     let fx1 = ix1 as f64;
+    let iy0_f = iy0 as f64;
+    let iy1_f = iy1 as f64;
 
-    for row in 0..mh {
-        let py = iy0 + row;
-        let row_y0 = py as f64;
-        let row_y1 = row_y0 + 1.0;
-        let dst_row = &mut cov[row * mw..(row + 1) * mw];
-        // Quick skip if no glyph overlaps this row
-        if !g_list.iter().any(|g| g.y_min < row_y1 && g.y_max > row_y0) {
+    // CSR row-bucketing of active glyphs: reduces O(mh * N_glyphs) to O(N_glyphs * avg_glyph_rows)
+    // so 3,000..50,000 translucent `/TK` glyphs in a single `BT..ET` rasterize in milliseconds!
+    let mut row_counts = vec![0u32; mh];
+    let mut total_refs = 0usize;
+    for g in &g_list {
+        if g.y_max <= iy0_f || g.y_min >= iy1_f {
             continue;
         }
+        let r0 = ((g.y_min - iy0_f).floor().max(0.0) as usize).min(mh);
+        let r1 = ((g.y_max - iy0_f).ceil().max(0.0) as usize).min(mh);
+        for cnt in &mut row_counts[r0..r1] {
+            *cnt += 1;
+        }
+        total_refs += r1.saturating_sub(r0);
+    }
+    if total_refs == 0 {
+        return None;
+    }
+    let mut row_offs = vec![0usize; mh + 1];
+    for r in 0..mh {
+        row_offs[r + 1] = row_offs[r] + row_counts[r] as usize;
+    }
+    let mut row_cur = row_offs[..mh].to_vec();
+    let mut row_gids = vec![0u32; total_refs];
+    for (gi, g) in g_list.iter().enumerate() {
+        if g.y_max <= iy0_f || g.y_min >= iy1_f {
+            continue;
+        }
+        let r0 = ((g.y_min - iy0_f).floor().max(0.0) as usize).min(mh);
+        let r1 = ((g.y_max - iy0_f).ceil().max(0.0) as usize).min(mh);
+        for r in r0..r1 {
+            row_gids[row_cur[r]] = gi as u32;
+            row_cur[r] += 1;
+        }
+    }
+
+    for row in 0..mh {
+        let g_lo = row_offs[row];
+        let g_hi = row_offs[row + 1];
+        if g_lo == g_hi {
+            continue;
+        }
+        let active_gids = &row_gids[g_lo..g_hi];
+        let py = iy0 + row;
+        let row_y0 = py as f64;
+        let dst_row = &mut cov[row * mw..(row + 1) * mw];
         for s in 0..SUB_Y {
             let sy = row_y0 + (s as f64 + 0.5) * (1.0 / SUB_Y as f64);
             intervals.clear();
-            for g in &g_list {
+            for &gi in active_gids {
+                let g = &g_list[gi as usize];
                 if sy < g.y_min || sy >= g.y_max {
                     continue;
                 }
@@ -933,6 +973,7 @@ fn rasterize_exact_union_pass(
         let mut full_dx: Vec<f64> = Vec::with_capacity(edge_cap);
         let mut full_dir: Vec<u16> = Vec::with_capacity(edge_cap);
         let mut part_edges: Vec<ExactEdge> = Vec::with_capacity(edge_cap.min(512));
+        let mut part_by_s: [Vec<u32>; 16] = std::array::from_fn(|_| Vec::new());
 
         let mut col_counts: Vec<u32> = vec![0; bw];
         let mut col_offs: Vec<usize> = vec![0; bw + 1];
@@ -961,14 +1002,26 @@ fn rasterize_exact_union_pass(
             full_dx.clear();
             full_dir.clear();
             part_edges.clear();
+            for v in &mut part_by_s[..sub] {
+                v.clear();
+            }
             let ys0 = py_f + 0.5 * inv_sub_f64;
+            let sub_f = sub as f64;
             for &e in &active {
                 if e.y0 <= py_f && e.y1 >= py1_f {
                     full_x.push(e.x0 + (ys0 - e.y0) * e.dx_dy);
                     full_dx.push(e.dx_dy * inv_sub_f64);
                     full_dir.push((e.dir > 0) as u16);
                 } else {
-                    part_edges.push(e);
+                    let s0 = (((e.y0 - py_f) * sub_f - 0.5).ceil().max(0.0) as usize).min(sub);
+                    let s1 = (((e.y1 - py_f) * sub_f - 0.5).ceil().max(0.0) as usize).min(sub);
+                    if s0 < s1 {
+                        let idx = part_edges.len() as u32;
+                        part_edges.push(e);
+                        for slot in &mut part_by_s[s0..s1] {
+                            slot.push(idx);
+                        }
+                    }
                 }
             }
 
@@ -1000,8 +1053,9 @@ fn rasterize_exact_union_pass(
                     }
                 }
 
-                // Partial edges starting or ending within this row
-                for e in &part_edges {
+                // Partial edges starting or ending within this row (pre-bucketed by sub-scanline `s`!)
+                for &pi in &part_by_s[s] {
+                    let e = &part_edges[pi as usize];
                     if ys >= e.y0 && ys < e.y1 {
                         let x = e.x0 + (ys - e.y0) * e.dx_dy;
                         if x <= bx0_f {
@@ -6148,6 +6202,9 @@ pub struct DeferredDashLayer {
     /// Exact 8×8 (`u64`) subpixel bitmask union per pixel (for overlapping opaque round-cap disks,
     /// eliminating `(1 - a)^N` edge bloat across dense disk fields like `helipuerto`!).
     pub disk_bits: Vec<u64>,
+    /// True when every bit in `disk_bits` was already clipped against its active rectangular `ClipMask`
+    /// at stamp time (so clip changes do not need to flush `disk_bits` and `flush` must not re-multiply `alpha_at`).
+    pub preclipped_rect: bool,
 }
 
 impl DeferredDashLayer {
@@ -6160,7 +6217,13 @@ impl DeferredDashLayer {
             bbox: [usize::MAX, usize::MAX, 0, 0],
             acc: Vec::new(),
             disk_bits: Vec::new(),
+            preclipped_rect: false,
         }
+    }
+
+    #[inline(always)]
+    pub fn needs_live_clip_flush(&self) -> bool {
+        self.active && !self.preclipped_rect
     }
 
     /// Accumulate a disk `(cx, cy, r)` of opaque color `rgb` into the exact 8×8 (`u64`)
@@ -6178,15 +6241,30 @@ impl DeferredDashLayer {
     ) {
         let w = surface.width;
         let h = surface.height;
-        let x0 = ((cx - r).floor().max(0.0) as usize).max(bbox[0]).min(bbox[2]);
-        let x1 = ((cx + r).ceil().max(0.0) as usize).min(bbox[2]);
-        let y0 = ((cy - r).floor().max(0.0) as usize).max(bbox[1]).min(bbox[3]);
-        let y1 = ((cy + r).ceil().max(0.0) as usize).min(bbox[3]);
+        let clip_rect = match clip {
+            None => Some([0.0, 0.0, w as f64, h as f64]),
+            Some(cl) if cl.is_rect() => cl.rect,
+            _ => None,
+        };
+        let is_preclipped = clip_rect.is_some();
+        let (rx_lo, ry_lo, rx_hi, ry_hi) = if let Some([cx0, cy0, cx1, cy1]) = clip_rect {
+            if cx1 <= cx0 || cy1 <= cy0 || cx + r <= cx0 || cx - r >= cx1 || cy + r <= cy0 || cy - r >= cy1 {
+                return;
+            }
+            (cx0, cy0, cx1, cy1)
+        } else {
+            (0.0, 0.0, w as f64, h as f64)
+        };
+        let x0 = ((cx - r).max(rx_lo).floor().max(0.0) as usize).max(bbox[0]).min(bbox[2]);
+        let x1 = ((cx + r).min(rx_hi).ceil().max(0.0) as usize).min(bbox[2]);
+        let y0 = ((cy - r).max(ry_lo).floor().max(0.0) as usize).max(bbox[1]).min(bbox[3]);
+        let y1 = ((cy + r).min(ry_hi).ceil().max(0.0) as usize).min(bbox[3]);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
         let same_color = self.active
             && self.is_disk_mask
+            && self.preclipped_rect == is_preclipped
             && (self.rgb[0] - rgb[0]).abs() < 1e-5
             && (self.rgb[1] - rgb[1]).abs() < 1e-5
             && (self.rgb[2] - rgb[2]).abs() < 1e-5;
@@ -6200,6 +6278,7 @@ impl DeferredDashLayer {
             }
             self.active = true;
             self.is_disk_mask = true;
+            self.preclipped_rect = is_preclipped;
             self.rgb = rgb;
             self.bbox = [usize::MAX, usize::MAX, 0, 0];
         }
@@ -6215,32 +6294,40 @@ impl DeferredDashLayer {
 
         for py in y0..y1 {
             let row = py * w;
-            let dy_c = (py as f64 + 0.5) - cy;
+            let fy = py as f64;
+            let py_inside_clip = !is_preclipped || (fy >= ry_lo && fy + 1.0 <= ry_hi);
+            let dy_c = (fy + 0.5) - cy;
             let dy_c2 = dy_c * dy_c;
             for px in x0..x1 {
                 let idx = row + px;
                 if bits_buf[idx] == u64::MAX {
                     continue;
                 }
-                let dx_c = (px as f64 + 0.5) - cx;
+                let fx = px as f64;
+                let dx_c = (fx + 0.5) - cx;
                 let d2 = dx_c * dx_c + dy_c2;
-                if d2 <= r_in2 {
+                if d2 <= r_in2 && py_inside_clip && (!is_preclipped || (fx >= rx_lo && fx + 1.0 <= rx_hi)) {
                     bits_buf[idx] = u64::MAX;
                     continue;
                 }
                 if d2 >= r_out2 {
                     continue;
                 }
-                let fx = px as f64;
-                let fy = py as f64;
-                let mut dx2 = [0.0f64; 8];
+                let mut dx2 = [f64::INFINITY; 8];
                 for sx in 0..8 {
-                    let dx = (fx + (sx as f64 + 0.5) * 0.125) - cx;
-                    dx2[sx] = dx * dx;
+                    let xc = fx + (sx as f64 + 0.5) * 0.125;
+                    if !is_preclipped || (xc >= rx_lo && xc <= rx_hi) {
+                        let dx = xc - cx;
+                        dx2[sx] = dx * dx;
+                    }
                 }
                 let mut m = 0u64;
                 for sy in 0..8 {
-                    let dy = (fy + (sy as f64 + 0.5) * 0.125) - cy;
+                    let yc = fy + (sy as f64 + 0.5) * 0.125;
+                    if is_preclipped && (yc < ry_lo || yc > ry_hi) {
+                        continue;
+                    }
+                    let dy = yc - cy;
                     let rem = r2 - dy * dy;
                     if rem >= 0.0 {
                         let mut rb = 0u64;
@@ -6275,6 +6362,24 @@ impl DeferredDashLayer {
     ) {
         let w = surface.width;
         let h = surface.height;
+        let clip_rect = match clip {
+            None => Some([0.0, 0.0, w as f64, h as f64]),
+            Some(cl) if cl.is_rect() => cl.rect,
+            _ => None,
+        };
+        let is_preclipped = clip_rect.is_some();
+        let (rx0, ry0, rx1, ry1) = if let Some([cx0, cy0, cx1, cy1]) = clip_rect {
+            let ex0 = rx0.max(cx0);
+            let ey0 = ry0.max(cy0);
+            let ex1 = rx1.min(cx1);
+            let ey1 = ry1.min(cy1);
+            if ex0 >= ex1 || ey0 >= ey1 {
+                return;
+            }
+            (ex0, ey0, ex1, ey1)
+        } else {
+            (rx0, ry0, rx1, ry1)
+        };
         let x0 = (rx0.floor().max(0.0) as usize).max(bbox[0]).min(bbox[2]);
         let x1 = (rx1.ceil().max(0.0) as usize).min(bbox[2]);
         let y0 = (ry0.floor().max(0.0) as usize).max(bbox[1]).min(bbox[3]);
@@ -6284,6 +6389,7 @@ impl DeferredDashLayer {
         }
         let same_color = self.active
             && self.is_disk_mask
+            && self.preclipped_rect == is_preclipped
             && (self.rgb[0] - rgb[0]).abs() < 1e-5
             && (self.rgb[1] - rgb[1]).abs() < 1e-5
             && (self.rgb[2] - rgb[2]).abs() < 1e-5;
@@ -6297,6 +6403,7 @@ impl DeferredDashLayer {
             }
             self.active = true;
             self.is_disk_mask = true;
+            self.preclipped_rect = is_preclipped;
             self.rgb = rgb;
             self.bbox = [usize::MAX, usize::MAX, 0, 0];
         }
@@ -6346,7 +6453,10 @@ impl DeferredDashLayer {
         }
         self.active = false;
         let is_disk = self.is_disk_mask;
+        let was_preclipped = self.preclipped_rect;
         self.is_disk_mask = false;
+        self.preclipped_rect = false;
+        let clip = if is_disk && was_preclipped { None } else { clip };
         let [x0, y0, x1, y1] = self.bbox;
         self.bbox = [usize::MAX, usize::MAX, 0, 0];
         if x0 >= x1 || y0 >= y1 {

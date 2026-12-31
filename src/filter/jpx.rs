@@ -12,7 +12,7 @@
 use crate::error::{PdfError, Result};
 
 const MAX_JPX_PIXELS: u64 = 64_000_000;
-const MAX_COMPS: usize = 16;
+const MAX_COMPS: usize = 32;
 const MAX_DECOMP_LEVELS: usize = 32;
 
 /// Decoded JPEG 2000 image with metadata for PDF `/JPXDecode` integration.

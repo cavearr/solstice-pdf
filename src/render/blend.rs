@@ -209,6 +209,11 @@ pub struct SoftMask {
     pub crop_w: usize,
     pub crop_h: usize,
     pub outside_val: f32,
+    /// When `Some(v)`, every pixel inside `[origin_x..origin_x+crop_w, origin_y..origin_y+crop_h)`
+    /// has constant mask value `v` (`alpha` is empty — zero full-page raster/alloc for uniform masks!).
+    pub uniform_inside: Option<f32>,
+    /// Non-zero when `/G` rendering was deferred until the first painted object's bounding box is known.
+    pub lazy_id: u32,
     pub alpha: Vec<f32>,
 }
 
@@ -220,7 +225,11 @@ impl SoftMask {
             && py >= self.origin_y
             && py < self.origin_y + self.crop_h
         {
-            self.alpha[(py - self.origin_y) * self.crop_w + (px - self.origin_x)]
+            if let Some(v) = self.uniform_inside {
+                v
+            } else {
+                self.alpha[(py - self.origin_y) * self.crop_w + (px - self.origin_x)]
+            }
         } else {
             self.outside_val
         }
@@ -233,7 +242,11 @@ impl SoftMask {
             && self.crop_w == self.width
             && self.crop_h == self.height
         {
-            self.alpha[idx]
+            if let Some(v) = self.uniform_inside {
+                v
+            } else {
+                self.alpha[idx]
+            }
         } else if self.width == 0 {
             self.outside_val
         } else {
@@ -731,7 +744,7 @@ impl Surface {
         } else {
             None
         };
-        let group_shape = if parent.knockout {
+        let group_shape = if parent.knockout || parent.group_shape.is_some() {
             Some(vec![0.0f32; n])
         } else {
             None
@@ -1131,6 +1144,7 @@ impl Surface {
             let child_px = child.pixels.as_slice();
             let child_iso = child.isolated;
             let b0_opt = child.initial_backdrop.as_deref();
+            let cgs_opt = child.group_shape.as_deref();
             let cga_opt = child.group_alpha.as_deref();
             let nt = crate::pool::available_threads().min(ch);
             let rpb = (ch + nt - 1) / nt;
@@ -1146,74 +1160,98 @@ impl Surface {
                         let cidx = crow + dx;
                         let pidx = prow + dx;
                         let d = unsafe { &mut *(dst_ptr as *mut [f32; 4]).add(pidx) };
-                        let (src_rgb, f_s) = if child_iso {
+                        let (src_rgb, f_s, q_child) = if child_iso {
                             let cp = child_px[cidx];
-                            if cp[3] <= 0.0 {
-                                continue;
+                            let a_c = cp[3].clamp(0.0, 1.0);
+                            if let Some(cgs) = cgs_opt {
+                                let f_g = cgs[cidx].max(a_c).clamp(0.0, 1.0);
+                                if f_g <= 1e-6 {
+                                    continue;
+                                }
+                                ([cp[0], cp[1], cp[2]], f_g, (a_c / f_g).clamp(0.0, 1.0))
+                            } else {
+                                if a_c <= 0.0 {
+                                    continue;
+                                }
+                                ([cp[0], cp[1], cp[2]], a_c, 1.0)
                             }
-                            ([cp[0], cp[1], cp[2]], cp[3].clamp(0.0, 1.0))
                         } else {
                             let Some(cga_buf) = cga_opt else { continue; };
                             let a_g = cga_buf[cidx];
-                            if a_g <= 1e-6 {
+                            let f_g = match cgs_opt {
+                                Some(cgs) => cgs[cidx].max(a_g).clamp(0.0, 1.0),
+                                None => a_g.clamp(0.0, 1.0),
+                            };
+                            if f_g <= 1e-6 {
                                 continue;
                             }
-                            let cn = child_px[cidx];
-                            let b0 = match b0_opt {
-                                Some(b0_buf) => b0_buf[cidx],
-                                None => *d,
+                            let cg = if a_g > 1e-6 {
+                                let cn = child_px[cidx];
+                                let b0 = match b0_opt {
+                                    Some(b0_buf) => b0_buf[cidx],
+                                    None => *d,
+                                };
+                                let a_0 = b0[3];
+                                let factor = (a_0 / a_g) - a_0;
+                                [
+                                    (cn[0] + (cn[0] - b0[0]) * factor).clamp(0.0, 1.0),
+                                    (cn[1] + (cn[1] - b0[1]) * factor).clamp(0.0, 1.0),
+                                    (cn[2] + (cn[2] - b0[2]) * factor).clamp(0.0, 1.0),
+                                ]
+                            } else {
+                                [0.0, 0.0, 0.0]
                             };
-                            let a_0 = b0[3];
-                            let factor = (a_0 / a_g) - a_0;
-                            let cg = [
-                                (cn[0] + (cn[0] - b0[0]) * factor).clamp(0.0, 1.0),
-                                (cn[1] + (cn[1] - b0[1]) * factor).clamp(0.0, 1.0),
-                                (cn[2] + (cn[2] - b0[2]) * factor).clamp(0.0, 1.0),
-                            ];
-                            (cg, a_g.clamp(0.0, 1.0))
+                            let qc = if cgs_opt.is_some() {
+                                (a_g / f_g).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            (cg, f_g, qc)
                         };
-                        let mut q_s = q_g;
+                        let mut q_s = q_child * q_g;
                         if let Some(sm) = smask {
                             q_s *= sm.sample_idx(pidx);
                         }
                         let a_s = f_s * q_s;
-                        if a_s <= 0.0 {
+                        if a_s <= 0.0 && gs_ptr == 0 {
                             continue;
                         }
-                        if premul && mode == BlendMode::Normal {
-                            blend_f32_pixel(d, src_rgb, a_s, true);
-                        } else {
-                            let dst = *d;
-                            let a_b = dst[3];
-                            let a_r = a_b + a_s - a_b * a_s;
-                            if a_r > 1e-7 {
-                                let blended = if mode == BlendMode::Normal || a_b <= 1e-7 {
-                                    src_rgb
-                                } else {
-                                    blend_rgb(mode, [dst[0], dst[1], dst[2]], src_rgb)
-                                };
-                                let inv_ar = 1.0 / a_r;
-                                let k_b = (1.0 - a_s) * a_b;
-                                let k_s_plain = (1.0 - a_b) * a_s;
-                                let k_s_blend = a_b * a_s;
-                                *d = [
-                                    ((k_b * dst[0] + k_s_plain * src_rgb[0] + k_s_blend * blended[0]) * inv_ar)
-                                        .clamp(0.0, 1.0),
-                                    ((k_b * dst[1] + k_s_plain * src_rgb[1] + k_s_blend * blended[1]) * inv_ar)
-                                        .clamp(0.0, 1.0),
-                                    ((k_b * dst[2] + k_s_plain * src_rgb[2] + k_s_blend * blended[2]) * inv_ar)
-                                        .clamp(0.0, 1.0),
-                                    a_r.clamp(0.0, 1.0),
-                                ];
+                        if a_s > 0.0 {
+                            if premul && mode == BlendMode::Normal {
+                                blend_f32_pixel(d, src_rgb, a_s, true);
+                            } else {
+                                let dst = *d;
+                                let a_b = dst[3];
+                                let a_r = a_b + a_s - a_b * a_s;
+                                if a_r > 1e-7 {
+                                    let blended = if mode == BlendMode::Normal || a_b <= 1e-7 {
+                                        src_rgb
+                                    } else {
+                                        blend_rgb(mode, [dst[0], dst[1], dst[2]], src_rgb)
+                                    };
+                                    let inv_ar = 1.0 / a_r;
+                                    let k_b = (1.0 - a_s) * a_b;
+                                    let k_s_plain = (1.0 - a_b) * a_s;
+                                    let k_s_blend = a_b * a_s;
+                                    *d = [
+                                        ((k_b * dst[0] + k_s_plain * src_rgb[0] + k_s_blend * blended[0]) * inv_ar)
+                                            .clamp(0.0, 1.0),
+                                        ((k_b * dst[1] + k_s_plain * src_rgb[1] + k_s_blend * blended[1]) * inv_ar)
+                                            .clamp(0.0, 1.0),
+                                        ((k_b * dst[2] + k_s_plain * src_rgb[2] + k_s_blend * blended[2]) * inv_ar)
+                                            .clamp(0.0, 1.0),
+                                        a_r.clamp(0.0, 1.0),
+                                    ];
+                                }
                             }
-                            if gs_ptr != 0 {
-                                let gs = unsafe { &mut *(gs_ptr as *mut f32).add(pidx) };
-                                *gs = *gs + f_s - *gs * f_s;
-                            }
-                            if ga_ptr != 0 {
-                                let ga = unsafe { &mut *(ga_ptr as *mut f32).add(pidx) };
-                                *ga = *ga + a_s - *ga * a_s;
-                            }
+                        }
+                        if gs_ptr != 0 {
+                            let gs = unsafe { &mut *(gs_ptr as *mut f32).add(pidx) };
+                            *gs = *gs + f_s - *gs * f_s;
+                        }
+                        if ga_ptr != 0 && a_s > 0.0 {
+                            let ga = unsafe { &mut *(ga_ptr as *mut f32).add(pidx) };
+                            *ga = *ga + a_s - *ga * a_s;
                         }
                     }
                 }
@@ -1229,7 +1267,7 @@ impl Surface {
                 for dx in 0..cw {
                     let cidx = crow + dx;
                     let cp = child.pixels[cidx];
-                    if self.knockout {
+                    if self.knockout || self.group_shape.is_some() {
                         if let Some(cgs) = cgs_opt {
                             let f_g = cgs[cidx].max(cp[3]).clamp(0.0, 1.0);
                             if f_g <= 1e-6 {
@@ -1275,7 +1313,7 @@ impl Surface {
                     let cidx = crow + dx;
                     let a_g = ga_buf[cidx];
                     let pidx = prow + dx;
-                    if self.knockout {
+                    if self.knockout || self.group_shape.is_some() {
                         if let Some(cgs) = cgs_opt {
                             let f_g = cgs[cidx].max(a_g).clamp(0.0, 1.0);
                             if f_g <= 1e-6 {

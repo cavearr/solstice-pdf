@@ -606,14 +606,24 @@ pub fn decode_ccitt(input: &[u8], params: CcittParams, max_out: usize) -> Result
                     br.bit_pos = saved;
                 }
                 true
-            } else if consumed_eol {
+            } else {
+                // ITU-T T.4 §4.2.1.2 (Group 3 mixed 1-D/2-D, `K > 0`): the 1-bit row tag
+                // (`1` = 1-D, `0` = 2-D) is ALWAYS present at the start of every row, whether or
+                // not optional EOL markers are included (`ccitt_mixto` & `ccitt_mixto_bytes`).
                 match br.read_bit() {
-                    Some(1) => true,
+                    Some(1) => {
+                        if params.end_of_block && consumed_eol && br.peek_bits(12) == Some(0x001) {
+                            let saved = br.bit_pos;
+                            if try_consume_eol(&mut br) && br.read_bit() == Some(1) {
+                                break;
+                            }
+                            br.bit_pos = saved;
+                        }
+                        true
+                    }
                     Some(0) => false,
                     _ => break,
                 }
-            } else {
-                row_idx % (params.k as usize) == 0
             };
 
             cur_changes.clear();

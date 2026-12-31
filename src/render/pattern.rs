@@ -30,6 +30,7 @@ pub fn paint_pattern(
     is_stroke: bool,
 ) -> Result<()> {
     interp.ensure_clip_materialized();
+    interp.materialize_soft_mask_window([mask.x0, mask.y0, mask.x1, mask.y1]);
     let (pat_obj_num, pat_obj_owned);
     let pat_obj: &PdfObj = if let Some(ref arc) = bound.obj {
         pat_obj_num = bound.obj_num;
@@ -186,9 +187,10 @@ pub fn paint_pattern(
                 None => true,
             };
 
-            // General Pyramid/Mipmap Tiling Pattern Engine for recursive or massive vector-only tiling patterns
-            // (`A3-CRIT-08`: skip pyramid on overlapping cells `BBox > XStep/YStep`, handled by periodic super-cell!).
-            if (has_sub_patterns || tile_count_huge)
+            // General Pyramid/Mipmap Tiling Pattern Engine strictly for recursive vector-only tiling patterns
+            // (`babel` 42-level DAG; non-recursive leaf patterns use `render_single_tile_and_repeat` below so
+            // anisotropic 1D-micro patterns like `XStep=0.02, YStep=200` preserve full long-axis detail!).
+            if has_sub_patterns
                 && !overlapping_cell
                 && paint_type == 1
                 && pat_obj_num != 0
@@ -197,6 +199,7 @@ pub fn paint_pattern(
                     return Ok(());
                 }
             }
+            let _ = tile_count_huge;
 
             // Fast exact Tile-Once-Blit-Parallel engine for PatternType 1/2 cells — including
             // overlapping patterns (`BBox > XStep/YStep`) via periodic `XStep × YStep` super-cell!
@@ -213,13 +216,15 @@ pub fn paint_pattern(
             };
             // Allow tile-once-blit-parallel EVEN when `has_sub_patterns` is true if `render_pattern_pyramid`
             // above declined (e.g. a Tiling Pattern whose body paints a PatternType 2 Shading, `3949713`!).
-            // Use unclamped `raw_ox * raw_oy <= 4096.0` so huge astronomical BBoxes (`mosaico_lejisimos` 10^30)
-            // never enter the periodic super-tile loop!
+            // Single-cell modulo folding handles up to 1,000,000 overlapping cells (`BBox 100x100, step 1`)
+            // in O(cell_pixels), while astronomical BBoxes (`mosaico_lejisimos` 10^30) skip immediately.
             if bb_w > 1e-9
                 && bb_h > 1e-9
                 && raw_ox.is_finite()
                 && raw_oy.is_finite()
-                && raw_ox * raw_oy <= 4096.0
+                && raw_ox <= 16_384.0
+                && raw_oy <= 16_384.0
+                && raw_ox * raw_oy <= 1_000_000.0
             {
                 if render_single_tile_and_repeat(
                     interp,
@@ -819,7 +824,7 @@ fn eval_pattern_point_rec(
     }
     let min_cell_px = scale * node.min_step;
     let mut fine = min_cell_px < 4.0;
-    if min_cell_px <= 0.25 {
+    if min_cell_px <= 0.16 {
         return (node.prefiltered_rgba, true);
     }
 
@@ -1176,8 +1181,6 @@ fn render_pattern_pyramid(
     crate::pool::parallel_chunks_mut(&mut colors, rows_per * bw, |tid, chunk| {
         let row_start = tid * rows_per;
         let row_cnt = chunk.len() / bw;
-        const SS_COARSE: usize = 4;
-        const INV_SS_COARSE2: f32 = 1.0 / (SS_COARSE * SS_COARSE) as f32;
         const SS_FINE: usize = 16;
         const INV_SS_FINE2: f32 = 1.0 / (SS_FINE * SS_FINE) as f32;
         const EPS: f32 = 1e-4;
@@ -1224,11 +1227,7 @@ fn render_pattern_pyramid(
                 {
                     chunk[dr * bw + dc] = cm;
                 } else {
-                    let (ss, inv_ss2) = if any_fine {
-                        (SS_FINE, INV_SS_FINE2)
-                    } else {
-                        (SS_COARSE, INV_SS_COARSE2)
-                    };
+                    let (ss, inv_ss2) = (SS_FINE, INV_SS_FINE2);
                     let step = 1.0 / ss as f64;
                     let du_x = ia * step;
                     let dv_x = ib * step;
@@ -1373,7 +1372,7 @@ fn collect_pattern_dag(
     let Ok(body) = doc.decode_stream(st, 2 * 1024 * 1024) else {
         return false;
     };
-    let cell_tol = (xstep.min(ystep) / 256.0).clamp(1e-4, 0.25);
+    let cell_tol = (xstep.min(ystep) / 16384.0).clamp(1e-6, 0.01);
     let Some((layers, children)) = parse_pattern_cell(doc, &pat_res, &body, &sub_pats, cell_tol) else {
         return false;
     };
@@ -2013,7 +2012,7 @@ fn render_single_tile_and_repeat(
     let overlapping = raw_bb_w > xstep + 1e-4 || raw_bb_h > ystep + 1e-4;
     // When `BBox > XStep/YStep`, composite overlapping translations into a periodic `XStep × YStep`
     // super-cell anchored at `(bb[0], bb[1])`!
-    let (bb_w, bb_h, cell_top_y) = if overlapping {
+    let (mut bb_w, mut bb_h, cell_top_y) = if overlapping {
         (xstep.max(1e-9), ystep.max(1e-9), bb[1] + ystep)
     } else {
         (raw_bb_w, raw_bb_h, bb[3])
@@ -2028,24 +2027,41 @@ fn render_single_tile_and_repeat(
 
     // `A3-CRIT-08`: subpixel / 1-px periodic tiling: when the PERIODIC STEP `(xstep, ystep)` is <= 1.05 px,
     // each output pixel integrates >= 1 full periodic cell -> exact area-averaged cell color!
-    // `A3-ALTO-16`: when `BBox` itself is subpixel `< 1.5 px` but `step` is wide (`pat_micro_dots`),
-    // render the tile at 16×16 and supersample 8×8 taps per hit pixel inside `render_single_tile_and_repeat`
-    // (avoids independent alpha-mask double-clipping `0.49*0.49=0.24` in the direct tile loop!).
+    // Anisotropic 1D micro-tiling (`b8`: `step_x_px <= 1.05` with `step_y_px > 1.05`, or `b8y` swapped)
+    // integrates analytically along the subpixel axis into a `1 × th` or `tw × 1` strip while keeping
+    // full up-to-2048px resolution along the macroscopic axis!
     let is_micro = step_x_px <= 1.05 && step_y_px <= 1.05;
-    let is_subpixel_cell = !is_micro && (tx_px < 1.5 || ty_px < 1.5) && !overlapping;
+    let is_micro_x = !is_micro && !overlapping && step_x_px <= 1.05;
+    let is_micro_y = !is_micro && !overlapping && step_y_px <= 1.05;
+    let is_subpixel_cell = !is_micro
+        && !is_micro_x
+        && !is_micro_y
+        && (tx_px < 1.5 || ty_px < 1.5)
+        && !overlapping;
     // Choose crisp tile resolution per axis so anisotropic tiles (e.g. `100×1`) preserve full
     // resolution on the long axis while oversampling only the subpixel axis!
-    let (tw, th) = if is_micro {
+    let ox_cnt = if overlapping {
+        (raw_bb_w / xstep).ceil().max(1.0) as usize
+    } else {
+        1usize
+    };
+    let oy_cnt = if overlapping {
+        (raw_bb_h / ystep).ceil().max(1.0) as usize
+    } else {
+        1usize
+    };
+    let use_fold = overlapping && ox_cnt.saturating_mul(oy_cnt) > 64;
+    let (mut tw, mut th) = if is_micro {
         (16usize, 16usize)
     } else {
-        let sx = if tx_px < 1.5 && is_subpixel_cell {
+        let sx = if is_micro_x || (tx_px < 1.5 && is_subpixel_cell) {
             16.0
         } else if tx_px < 16.0 {
             (tx_px * 2.0).ceil()
         } else {
             tx_px.ceil()
         };
-        let sy = if ty_px < 1.5 && is_subpixel_cell {
+        let sy = if is_micro_y || (ty_px < 1.5 && is_subpixel_cell) {
             16.0
         } else if ty_px < 16.0 {
             (ty_px * 2.0).ceil()
@@ -2054,6 +2070,15 @@ fn render_single_tile_and_repeat(
         };
         (sx.clamp(4.0, 2048.0) as usize, sy.clamp(4.0, 2048.0) as usize)
     };
+    if use_fold {
+        // Bound single full-cell raster `(ox_cnt * tw) × (oy_cnt * th)` within `<= 2048 × 2048` (~64 MB max)
+        tw = tw.min((2048 / ox_cnt.max(1)).max(1));
+        th = th.min((2048 / oy_cnt.max(1)).max(1));
+    }
+    let raw_tw = tw;
+    let raw_th = th;
+    let eff_tw = if is_micro_x { 1usize } else { raw_tw };
+    let eff_th = if is_micro_y { 1usize } else { raw_th };
     if tw.saturating_mul(th) > 4_194_304 {
         return Ok(false);
     }
@@ -2072,8 +2097,8 @@ fn render_single_tile_and_repeat(
     } else {
         [0, 0, 0]
     };
-    let tile_cache_key = if pat_obj_num != 0 && tw.saturating_mul(th) <= 1_048_576 {
-        Some((pat_obj_num, tw, th, paint_type, tint_q))
+    let tile_cache_key = if pat_obj_num != 0 && eff_tw.saturating_mul(eff_th) <= 1_048_576 {
+        Some((pat_obj_num, eff_tw, eff_th, paint_type, tint_q))
     } else {
         None
     };
@@ -2118,7 +2143,85 @@ fn render_single_tile_and_repeat(
         if pat_obj_num != 0 {
             interp.active_patterns.push(pat_obj_num);
         }
-        if overlapping {
+        if use_fold {
+            // Render the full `BBox` cell ONCE at `(ox_cnt * tw) × (oy_cnt * th)` and fold modulo
+            // `(tw, th)` (`(XStep, YStep)`) in exact painter's order (`O(cw * ch)` total work!).
+            let cw = ox_cnt * tw;
+            let ch = oy_cnt * th;
+            let cell_top = bb[1] + (oy_cnt as f64) * ystep;
+            let sx_cell = tw as f64 / xstep;
+            let sy_cell = th as f64 / ystep;
+            let full_cell_ctm = Matrix([
+                sx_cell,
+                0.0,
+                0.0,
+                -sy_cell,
+                -bb[0] * sx_cell,
+                cell_top * sy_cell,
+            ]);
+            let full_surf = Surface {
+                width: cw,
+                height: ch,
+                pixels: vec![[0.0, 0.0, 0.0, 0.0]; cw * ch],
+                rgb8: None,
+                initial_backdrop: None,
+                group_shape: None,
+                group_alpha: None,
+                isolated: true,
+                knockout: false,
+                pending_bg: None,
+                premul: false,
+                dirty_y0: 0,
+                dirty_y1: ch,
+            };
+            let super_surf = std::mem::replace(&mut interp.surface, full_surf);
+            let (cx0, cy0) = full_cell_ctm.transform(bb[0], bb[1]);
+            let (cx1, cy1) = full_cell_ctm.transform(bb[2], bb[3]);
+            let clip_r = [cx0.min(cx1), cy0.min(cy1), cx0.max(cx1), cy0.max(cy1)];
+            let mut st_tile = GraphicsState::new(full_cell_ctm);
+            st_tile.clip = Some(std::sync::Arc::new(
+                crate::render::state::ClipMask::from_rect(cw, ch, clip_r),
+            ));
+            if paint_type == 2 {
+                st_tile.fill_cs = ColorSpace::DeviceRGB;
+                st_tile.stroke_cs = ColorSpace::DeviceRGB;
+                st_tile.fill_color =
+                    vec![base_rgb[0] as f64, base_rgb[1] as f64, base_rgb[2] as f64];
+                st_tile.stroke_color = st_tile.fill_color.clone();
+            }
+            interp.state = st_tile;
+            interp.base_ctm = full_cell_ctm;
+            interp.path.clear();
+            let _ = interp.execute_stream(&body, pat_res);
+            let rendered_cell = std::mem::replace(&mut interp.surface, super_surf);
+
+            // Fold `(ox_cnt × oy_cnt)` blocks into `interp.surface` (`tw × th`) in exact painter's order:
+            // `dy` from `-(oy_cnt - 1)` to `0` (`iy` from `oy_cnt - 1` down to `0`),
+            // `dx` from `-(ox_cnt - 1)` to `0` (`ix` from `ox_cnt - 1` down to `0`).
+            for iy in (0..oy_cnt).rev() {
+                let by0 = (oy_cnt - 1 - iy) * th;
+                for ix in (0..ox_cnt).rev() {
+                    let bx0 = ix * tw;
+                    for ty_s in 0..th {
+                        let c_row = (by0 + ty_s) * cw + bx0;
+                        let s_row = ty_s * tw;
+                        for tx_s in 0..tw {
+                            let sp = rendered_cell.pixels[c_row + tx_s];
+                            let a_s = sp[3];
+                            if a_s <= 1e-6 {
+                                continue;
+                            }
+                            crate::render::blend::blend_f32_pixel(
+                                &mut interp.surface.pixels[s_row + tx_s],
+                                [sp[0], sp[1], sp[2]],
+                                a_s,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+        } else if overlapping {
             let ox_f = (raw_bb_w / xstep).ceil().max(1.0);
             let oy_f = (raw_bb_h / ystep).ceil().max(1.0);
             let ox = ox_f.min(4096.0) as i64;
@@ -2183,7 +2286,64 @@ fn render_single_tile_and_repeat(
         interp.pending_clip = saved_clip;
         interp.base_ctm = saved_base;
 
-        let px = tile_done.pixels;
+        let raw_px = tile_done.pixels;
+        let px = if is_micro_x {
+            let fill_frac_x = (bb_w / xstep).clamp(0.0, 1.0);
+            let inv_w = 1.0 / (raw_tw as f64);
+            let mut col_px = Vec::with_capacity(raw_th);
+            for y in 0..raw_th {
+                let row = &raw_px[y * raw_tw..(y + 1) * raw_tw];
+                let (mut sr, mut sg, mut sb, mut sa) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                for p in row {
+                    let a = p[3] as f64;
+                    sr += p[0] as f64 * a;
+                    sg += p[1] as f64 * a;
+                    sb += p[2] as f64 * a;
+                    sa += a;
+                }
+                let avg_a = ((sa * inv_w) * fill_frac_x).clamp(0.0, 1.0) as f32;
+                if avg_a > 1e-6 && sa > 1e-9 {
+                    col_px.push([
+                        (sr / sa).clamp(0.0, 1.0) as f32,
+                        (sg / sa).clamp(0.0, 1.0) as f32,
+                        (sb / sa).clamp(0.0, 1.0) as f32,
+                        avg_a,
+                    ]);
+                } else {
+                    col_px.push([0.0, 0.0, 0.0, 0.0]);
+                }
+            }
+            col_px
+        } else if is_micro_y {
+            let fill_frac_y = (bb_h / ystep).clamp(0.0, 1.0);
+            let inv_h = 1.0 / (raw_th as f64);
+            let mut row_px = Vec::with_capacity(raw_tw);
+            for x in 0..raw_tw {
+                let (mut sr, mut sg, mut sb, mut sa) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                for y in 0..raw_th {
+                    let p = raw_px[y * raw_tw + x];
+                    let a = p[3] as f64;
+                    sr += p[0] as f64 * a;
+                    sg += p[1] as f64 * a;
+                    sb += p[2] as f64 * a;
+                    sa += a;
+                }
+                let avg_a = ((sa * inv_h) * fill_frac_y).clamp(0.0, 1.0) as f32;
+                if avg_a > 1e-6 && sa > 1e-9 {
+                    row_px.push([
+                        (sr / sa).clamp(0.0, 1.0) as f32,
+                        (sg / sa).clamp(0.0, 1.0) as f32,
+                        (sb / sa).clamp(0.0, 1.0) as f32,
+                        avg_a,
+                    ]);
+                } else {
+                    row_px.push([0.0, 0.0, 0.0, 0.0]);
+                }
+            }
+            row_px
+        } else {
+            raw_px
+        };
         let uniform = if !px.is_empty() {
             let p0 = px[0];
             if px.iter().all(|p| {
@@ -2224,6 +2384,13 @@ fn render_single_tile_and_repeat(
         }
         arc
     };
+    if is_micro_x {
+        tw = 1;
+        bb_w = xstep.max(1e-9);
+    } else if is_micro_y {
+        th = 1;
+        bb_h = ystep.max(1e-9);
+    }
     let tile_pixels_arc = &tile_arc.px;
 
     let mode = interp.state.blend_mode;
@@ -2292,9 +2459,11 @@ fn render_single_tile_and_repeat(
         }
         let max_du = (inv_pat.0[0].abs() + inv_pat.0[2].abs()) * 0.55;
         let max_dv = (inv_pat.0[1].abs() + inv_pat.0[3].abs()) * 0.55;
-        const N_SUB: usize = 8;
-        const INV_N: f64 = 1.0 / (N_SUB as f64);
-        const INV_TAPS: f32 = 1.0 / ((N_SUB * N_SUB) as f32);
+        let nx_sub: usize = if tx_px < 1.5 { 8 } else { 1 };
+        let ny_sub: usize = if ty_px < 1.5 { 8 } else { 1 };
+        let inv_nx = 1.0 / (nx_sub as f64);
+        let inv_ny = 1.0 / (ny_sub as f64);
+        let inv_taps = 1.0 / ((nx_sub * ny_sub) as f32);
 
         for py in mask.y0..mask.y1 {
             let mrow = (py - mask.y0) * mw;
@@ -2324,10 +2493,10 @@ fn render_single_tile_and_repeat(
                 let mut sg = 0.0f32;
                 let mut sb = 0.0f32;
                 let mut sa = 0.0f32;
-                for sy in 0..N_SUB {
-                    let fy = py as f64 + (sy as f64 + 0.5) * INV_N;
-                    for sx in 0..N_SUB {
-                        let fx = px as f64 + (sx as f64 + 0.5) * INV_N;
+                for sy in 0..ny_sub {
+                    let fy = py as f64 + (sy as f64 + 0.5) * inv_ny;
+                    for sx in 0..nx_sub {
+                        let fx = px as f64 + (sx as f64 + 0.5) * inv_nx;
                         let (pu, pv) = inv_pat.transform(fx, fy);
                         let mu = fmod_sub(pu - bb[0], xstep, inv_xstep);
                         if mu >= bb_w {
@@ -2349,7 +2518,7 @@ fn render_single_tile_and_repeat(
                         }
                     }
                 }
-                let avg_a = (sa * INV_TAPS).clamp(0.0, 1.0);
+                let avg_a = (sa * inv_taps).clamp(0.0, 1.0);
                 if avg_a > 1e-6 && sa > 1e-9 {
                     let rgb = [
                         (sr / sa).clamp(0.0, 1.0),

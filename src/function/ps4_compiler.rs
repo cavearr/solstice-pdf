@@ -2788,16 +2788,44 @@ fn eval_flat_ops_n(ops: &[FlatOp], regs: &mut [[f64; FLAT_W]], n: usize) {
 
 #[inline(always)]
 fn commit_writes_masked(writes: &[(u8, u8)], regs: &mut [[f64; FLAT_W]], mask: u64) {
-    if mask == u64::MAX {
-        for &(dst, src) in writes {
+    if writes.len() <= 1 {
+        if let Some(&(dst, src)) = writes.first() {
             if dst != src {
-                regs[dst as usize] = regs[src as usize];
+                if mask == u64::MAX {
+                    regs[dst as usize] = regs[src as usize];
+                } else {
+                    let vs = regs[src as usize];
+                    let vd = &mut regs[dst as usize];
+                    let mut m = mask;
+                    while m != 0 {
+                        let l = m.trailing_zeros() as usize;
+                        vd[l] = vs[l];
+                        m &= m - 1;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    // Stage all source register vectors before writing any destination register so simultaneous
+    // parallel swaps (e.g. `[(0, 1), (1, 0)]` from `{ exch } if`) never clobber an input slot!
+    let mut staged = [[0.0f64; FLAT_W]; 64];
+    let n_w = writes.len().min(64);
+    for i in 0..n_w {
+        staged[i] = regs[writes[i].1 as usize];
+    }
+    if mask == u64::MAX {
+        for i in 0..n_w {
+            let (dst, src) = writes[i];
+            if dst != src {
+                regs[dst as usize] = staged[i];
             }
         }
     } else {
-        for &(dst, src) in writes {
+        for i in 0..n_w {
+            let (dst, src) = writes[i];
             if dst != src {
-                let vs = regs[src as usize];
+                let vs = staged[i];
                 let vd = &mut regs[dst as usize];
                 let mut m = mask;
                 while m != 0 {
@@ -2814,9 +2842,34 @@ fn commit_writes_masked(writes: &[(u8, u8)], regs: &mut [[f64; FLAT_W]], mask: u
 #[inline(always)]
 fn commit_writes_changed(writes: &[(u8, u8)], regs: &mut [[f64; FLAT_W]], mask: u64) -> u64 {
     let mut changed = 0u64;
-    for &(dst, src) in writes {
+    if writes.len() <= 1 {
+        if let Some(&(dst, src)) = writes.first() {
+            if dst != src {
+                let vs = regs[src as usize];
+                let vd = &mut regs[dst as usize];
+                let mut m = mask;
+                while m != 0 {
+                    let l = m.trailing_zeros() as usize;
+                    let nv = vs[l];
+                    if vd[l].to_bits() != nv.to_bits() {
+                        vd[l] = nv;
+                        changed |= 1u64 << l;
+                    }
+                    m &= m - 1;
+                }
+            }
+        }
+        return changed;
+    }
+    let mut staged = [[0.0f64; FLAT_W]; 64];
+    let n_w = writes.len().min(64);
+    for i in 0..n_w {
+        staged[i] = regs[writes[i].1 as usize];
+    }
+    for i in 0..n_w {
+        let (dst, src) = writes[i];
         if dst != src {
-            let vs = regs[src as usize];
+            let vs = staged[i];
             let vd = &mut regs[dst as usize];
             let mut m = mask;
             while m != 0 {

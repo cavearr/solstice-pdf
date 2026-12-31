@@ -3096,3 +3096,628 @@ fn regression_cmap_beginnotdefrange_and_rare_table118_cmaps() {
         "/UniJIS-UCS2-HW-H must map <0041> to Japan1 halfwidth CID 264: shifted_hw={shifted_hw}"
     );
 }
+
+/// Pure-Rust stored-block (`BTYPE=00`) RFC 1950 zlib wrapper for arbitrary binary test payloads.
+fn zlib_store_raw(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+    out.push(0x78);
+    out.push(0x01);
+    let chunks: Vec<&[u8]> = if raw.is_empty() {
+        vec![&[]]
+    } else {
+        raw.chunks(65535).collect()
+    };
+    for (idx, ck) in chunks.iter().enumerate() {
+        let bfinal = if idx + 1 == chunks.len() { 1u8 } else { 0u8 };
+        out.push(bfinal); // BFINAL + BTYPE=00
+        let len = ck.len() as u16;
+        let nlen = !len;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(ck);
+    }
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in raw {
+        adler32_step(&mut a, &mut b, byte);
+    }
+    let adler = (b << 16) | a;
+    out.extend_from_slice(&adler.to_be_bytes());
+    out
+}
+
+#[test]
+fn regression_png_predictor_over_16_bpp_and_32_channel_devicen() {
+    // Ronda 3 (`s1a`, `s1b`, `o13`, `o13b`):
+    // 1) PNG predictors (`10..=15`) with `bpp > 16` (e.g. 17×8-bit = 17 B/px, up to 64 B/px) must not panic.
+    // 2) `DeviceN` images with up to 32 colorants (ISO 32000-1 Annex C limit) must pass all 32 channels
+    //    into the tint transform without 8-channel truncation.
+    for (n_inks, use_png_paeth) in [(17usize, true), (32usize, false)] {
+        let names: String = (1..=n_inks).map(|i| format!("/Ink{i} ")).collect();
+        let dom: String = (0..n_inks).map(|_| "0 1 ").collect();
+        let pops: String = (0..(n_inks - 2)).map(|_| "pop ").collect();
+        let tint_ps = format!(
+            "{{ 0.5 mul {} 1 roll {pops}exch 0.5 mul add 1 exch sub }}",
+            n_inks - 1
+        );
+        let size = 8usize;
+        let mut rows: Vec<Vec<u8>> = Vec::with_capacity(size);
+        for y in 0..size {
+            let mut row = Vec::with_capacity(size * n_inks);
+            for x in 0..size {
+                for ch in 0..n_inks {
+                    let v = if ch == 0 {
+                        if x < size / 2 { 255 } else { 0 }
+                    } else if ch + 1 == n_inks {
+                        if y < size / 2 { 255 } else { 0 }
+                    } else {
+                        ((x * 37 + y * 19 + ch * 13) & 0xFF) as u8
+                    };
+                    row.push(v);
+                }
+            }
+            rows.push(row);
+        }
+        let (payload, dp) = if use_png_paeth {
+            let bpp = n_inks;
+            let mut pred = Vec::with_capacity(size * (size * n_inks + 1));
+            let mut prev = vec![0u8; size * n_inks];
+            for (ri, row) in rows.iter().enumerate() {
+                let ft = (ri % 5) as u8;
+                pred.push(ft);
+                for i in 0..row.len() {
+                    let a = if i >= bpp { row[i - bpp] as i32 } else { 0 };
+                    let b = prev[i] as i32;
+                    let c = if i >= bpp { prev[i - bpp] as i32 } else { 0 };
+                    let p = match ft {
+                        0 => 0,
+                        1 => a,
+                        2 => b,
+                        3 => (a + b) >> 1,
+                        _ => {
+                            let pa = (b - c).abs();
+                            let pb = (a - c).abs();
+                            let pc = (a + b - 2 * c).abs();
+                            if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+                        }
+                    };
+                    pred.push((row[i] as i32 - p) as u8);
+                }
+                prev.copy_from_slice(row);
+            }
+            (
+                zlib_store_raw(&pred),
+                format!(
+                    "/DecodeParms << /Predictor 15 /Colors {n_inks} /BitsPerComponent 8 /Columns {size} >>"
+                ),
+            )
+        } else {
+            let raw: Vec<u8> = rows.into_iter().flatten().collect();
+            (zlib_store_raw(&raw), String::new())
+        };
+        let fn_dict = format!("/FunctionType 4 /Domain [{dom}] /Range [0 1]");
+        let img_dict = format!(
+            "/Type /XObject /Subtype /Image /Width {size} /Height {size} /ColorSpace [/DeviceN [{names}] /DeviceGray 4 0 R] /BitsPerComponent 8 /Filter /FlateDecode {dp}"
+        );
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im 5 0 R >> >> /Contents 6 0 R >>".to_vec(),
+            stream_obj(&fn_dict, tint_ps.as_bytes()),
+            stream_obj(&img_dict, &payload),
+            stream_obj("", b"1 1 1 rg 0 0 100 100 re f q 80 0 0 80 10 10 cm /Im Do Q"),
+        ]);
+        let pix = render_mem_pdf(pdf, 100);
+        let tl = px_rgb(&pix, 25, 25)[0];
+        let tr = px_rgb(&pix, 75, 25)[0];
+        let bl = px_rgb(&pix, 25, 75)[0];
+        let br = px_rgb(&pix, 75, 75)[0];
+        assert!(
+            tl <= 10 && (tr as i32 - 128).abs() <= 12 && (bl as i32 - 128).abs() <= 12 && br >= 245,
+            "DeviceN({n_inks}, png={use_png_paeth}) quadrants mismatch: tl={tl}, tr={tr}, bl={bl}, br={br}"
+        );
+    }
+}
+
+#[test]
+fn regression_subpixel_photo_strips_preserve_spatial_detail() {
+    // Ronda 3 (`s2`, `s3`): an image sliced into `< 0.5 px` horizontal strips must preserve full
+    // horizontal spatial detail (red on the left, green on the right) with zero seam bleed.
+    let mut row_rgb = Vec::with_capacity(80 * 3);
+    for x in 0..80 {
+        let r = ((x * 255) / 79) as u8;
+        row_rgb.push(r);
+        row_rgb.push(255 - r);
+        row_rgb.push(64);
+    }
+    let mut content = String::from("1 1 1 rg 0 0 100 100 re f\n");
+    for i in 0..80 {
+        content.push_str(&format!("q 80 0 0 0.25 10 {:.2} cm /Im Do Q\n", 40.0 + 0.25 * i as f64));
+    }
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        stream_obj(
+            "/Type /XObject /Subtype /Image /Width 80 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+            &row_rgb,
+        ),
+        stream_obj("", content.as_bytes()),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    let left = px_rgb(&pix, 14, 50);
+    let right = px_rgb(&pix, 86, 50);
+    assert!(
+        left[0] < 35 && left[1] > 215 && (left[2] as i32 - 64).abs() <= 8,
+        "left side of subpixel photo strips should be green, got {left:?}"
+    );
+    assert!(
+        right[0] > 215 && right[1] < 35 && (right[2] as i32 - 64).abs() <= 8,
+        "right side of subpixel photo strips should be red, got {right:?}"
+    );
+}
+
+#[test]
+fn regression_single_stroke_group_uses_outer_ca_and_nested_knockout_shape() {
+    // ISO 32000-1 §11.6.4.4 (`s4a`, `s4b`): a Form `/Group` painting a single stroke must composite
+    // the group with outer `/ca` (nonstroking), NOT outer `/CA` (stroking).
+    for (ca_fill, ca_stroke, exp_rg) in [(1.0f64, 0.25f64, 0i32), (0.25f64, 1.0f64, 191i32)] {
+        let gs = format!("<< /Type /ExtGState /ca {ca_fill} /CA {ca_stroke} >>");
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /F 4 0 R >> /ExtGState << /G 5 0 R >> >> /Contents 6 0 R >>".to_vec(),
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >>",
+                b"0 0 1 RG 20 w 10 50 m 90 50 l S",
+            ),
+            gs.into_bytes(),
+            stream_obj("", b"1 1 1 rg 0 0 100 100 re f /G gs /F Do"),
+        ]);
+        let pix = render_mem_pdf(pdf, 100);
+        let c = px_rgb(&pix, 50, 50);
+        assert!(
+            (c[0] as i32 - exp_rg).abs() <= 6 && (c[1] as i32 - exp_rg).abs() <= 6 && c[2] >= 248,
+            "single-stroke group (/ca={ca_fill}, /CA={ca_stroke}) expected ({exp_rg},{exp_rg},255), got {c:?}"
+        );
+    }
+}
+
+#[test]
+fn regression_shading_high_flag_bits_and_folded_coons_vu_order() {
+    // 1) ISO 32000-1 §8.7.4.5.5 (`bf`): BitsPerFlag 8 must mask to low 2 bits (`flag & 3`).
+    let build_type4 = |flags: [u8; 4]| -> Pixmap {
+        let verts = [
+            (flags[0], 10u16, 10u16, [255u8, 0, 0]),
+            (flags[1], 90u16, 10u16, [0, 255, 0]),
+            (flags[2], 10u16, 90u16, [0, 0, 255]),
+            (flags[3], 90u16, 90u16, [255, 255, 0]),
+        ];
+        let mut raw = Vec::new();
+        for (f, x, y, rgb) in verts {
+            raw.push(f);
+            raw.extend_from_slice(&((x as u32 * 65535 / 100) as u16).to_be_bytes());
+            raw.extend_from_slice(&((y as u32 * 65535 / 100) as u16).to_be_bytes());
+            raw.extend_from_slice(&rgb);
+        }
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Shading << /Sh 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            stream_obj(
+                "/ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 16 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 100 0 100 0 1 0 1 0 1]",
+                &raw,
+            ),
+            stream_obj("", b"1 1 1 rg 0 0 100 100 re f /Sh sh"),
+        ]);
+        render_mem_pdf(pdf, 100)
+    };
+    let clean = build_type4([0, 0, 0, 1]);
+    let dirty = build_type4([0xFC, 0xFC, 0xFC, 0xFD]);
+    assert_eq!(clean.rgb, dirty.rgb, "Type 4 high flag bits must be ignored");
+
+    // 2) ISO 32000-1 §8.7.4.5.7 (`pl`): folded Coons patch paints along `v` over `u` (`v=1` blue over `v=0` red).
+    let pts: [(u16, u16); 12] = [
+        (10, 20), (10, 100), (10, 100), (10, 50),
+        (36, 50), (63, 50), (90, 50),
+        (90, 100), (90, 100), (90, 20),
+        (63, 20), (36, 20),
+    ];
+    let mut coons = vec![0xFCu8]; // also tests Type 6 flag masking (`0xFC & 3 == 0`)!
+    for (x, y) in pts {
+        coons.extend_from_slice(&((x as u32 * 65535 / 100) as u16).to_be_bytes());
+        coons.extend_from_slice(&((y as u32 * 65535 / 100) as u16).to_be_bytes());
+    }
+    for rgb in [[255u8, 0, 0], [0, 0, 255], [0, 0, 255], [255, 0, 0]] {
+        coons.extend_from_slice(&rgb);
+    }
+    let pdf_pl = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Shading << /Sh 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        stream_obj(
+            "/ShadingType 6 /ColorSpace /DeviceRGB /BitsPerCoordinate 16 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 100 0 100 0 1 0 1 0 1]",
+            &coons,
+        ),
+        stream_obj("", b"1 1 1 rg 0 0 100 100 re f /Sh sh"),
+    ]);
+    let pix_pl = render_mem_pdf(pdf_pl, 100);
+    // At y_pdf = 55 (device y = 45), the folded `v -> 1` sheet (blue) folds back over the upward sheet (red/purple).
+    let folded_px = px_rgb(&pix_pl, 50, 45);
+    assert!(
+        folded_px[2] > folded_px[0] + 60,
+        "folded Coons patch must paint larger v (blue) over smaller v (red), got {folded_px:?}"
+    );
+}
+
+#[test]
+fn regression_anisotropic_micro_tiling_b8_and_overlapping_pattern_ms() {
+    // 1) `b8`: XStep=0.02, YStep=100 with red bottom half and blue top half must preserve vertical split!
+    let pdf_b8 = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Pattern << /P 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        stream_obj(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 0.02 100] /XStep 0.02 /YStep 100 /Resources << >>",
+            b"1 0 0 rg 0 0 0.01 50 re f 0 0 1 rg 0 50 0.01 50 re f",
+        ),
+        stream_obj("", b"1 1 1 rg 0 0 100 100 re f /Pattern cs /P scn 0 0 100 100 re f"),
+    ]);
+    let pix_b8 = render_mem_pdf(pdf_b8, 100);
+    let top = px_rgb(&pix_b8, 50, 25);
+    let bot = px_rgb(&pix_b8, 50, 75);
+    assert!(
+        top[2] >= 245 && (top[0] as i32 - 128).abs() <= 10 && bot[0] >= 245 && (bot[2] as i32 - 128).abs() <= 10,
+        "anisotropic b8 pattern must preserve vertical detail and 50% horizontal duty cycle: top={top:?}, bot={bot:?}"
+    );
+
+    // 2) `ms`: BBox [0 0 100 100] with XStep=1, YStep=1 (10,000 overlapping cells/px) with two disjoint
+    //    0.5×0.5 quadrants ([0..0.5]^2 and [99.5..100]^2) -> exact 50% black coverage (~128 gray) in O(cw*ch)!
+    let t0 = Instant::now();
+    let pdf_ms = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Pattern << /P 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        stream_obj(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 100] /XStep 1 /YStep 1 /Resources << >>",
+            b"0 0 0 rg 0 0 0.5 0.5 re f 99.5 99.5 0.5 0.5 re f",
+        ),
+        stream_obj("", b"1 1 1 rg 0 0 100 100 re f /Pattern cs /P scn 0 0 100 100 re f"),
+    ]);
+    let pix_ms = render_mem_pdf(pdf_ms, 100);
+    let c_ms = px_rgb(&pix_ms, 50, 50);
+    assert!(
+        (c_ms[0] as i32 - 128).abs() <= 8 && t0.elapsed().as_millis() < 1500,
+        "100x100 step-1 folded pattern expected ~128 gray fast, got {c_ms:?} in {:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
+fn regression_600_soft_masks_200_nested_k_groups_and_3000_nested_forms() {
+    // 1) `t3`: 600 full-page luminosity soft masks must complete in milliseconds via O(1) uniform mask detection!
+    let t0 = Instant::now();
+    let mut objs_t3 = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        Vec::new(), // placeholder for Page (obj 3)
+        Vec::new(), // placeholder for Contents (obj 4)
+    ];
+    let mut gs_entries = String::new();
+    let mut body_t3 = String::from("1 1 1 rg 0 0 200 200 re f\n");
+    for i in 0..600usize {
+        let g_num = objs_t3.len() + 1;
+        let gray = 0.5f64;
+        objs_t3.push(stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency /CS /DeviceGray >>",
+            format!("{gray} g 0 0 200 200 re f").as_bytes(),
+        ));
+        let gs_num = objs_t3.len() + 1;
+        objs_t3.push(
+            format!("<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G {g_num} 0 R >> >>")
+                .into_bytes(),
+        );
+        gs_entries.push_str(&format!("/S{i} {gs_num} 0 R "));
+        let x = (i % 30) * 6 + 10;
+        let y = (i / 30) * 9 + 10;
+        body_t3.push_str(&format!("q /S{i} gs 0 0 0 rg {x} {y} 5 8 re f Q\n"));
+    }
+    objs_t3[2] = format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /ExtGState << {gs_entries} >> >> /Contents 4 0 R >>"
+    )
+    .into_bytes();
+    objs_t3[3] = stream_obj("", body_t3.as_bytes());
+    let pix_t3 = render_mem_pdf(build_pdf(&objs_t3), 200);
+    let sample_t3 = px_rgb(&pix_t3, 12, 186);
+    assert!(
+        (sample_t3[0] as i32 - 128).abs() <= 10 && t0.elapsed().as_millis() < 1500,
+        "600 luminosity soft masks failed: px={sample_t3:?}, dt={:?}",
+        t0.elapsed()
+    );
+
+    // 2) `kk`: 200 nested `/K true` opaque groups elided in O(1) RAM!
+    let mut objs_kk = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /N 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", b"1 1 1 rg 0 0 200 200 re f /N Do"),
+    ];
+    for i in 0..200usize {
+        let next_id = 5 + i + 1;
+        let res = if i + 1 < 200 {
+            format!("<< /XObject << /N {next_id} 0 R >> >>")
+        } else {
+            "<< >>".to_string()
+        };
+        let x = (i % 20) * 9 + 10;
+        let y = (i / 20) * 18 + 10;
+        let body = if i + 1 < 200 {
+            format!("0 0 0 rg {x} {y} 7 7 re f /N Do")
+        } else {
+            format!("0 0 0 rg {x} {y} 7 7 re f")
+        };
+        objs_kk.push(stream_obj(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency /K true >> /Resources {res}"),
+            body.as_bytes(),
+        ));
+    }
+    let pix_kk = render_mem_pdf(build_pdf(&objs_kk), 200);
+    // Verify the 200th nested group (`i = 199`: `x = 181..188, y_pdf = 172..179 -> y_dev = 21..28`) painted black!
+    assert!(
+        px_rgb(&pix_kk, 184, 24)[0] <= 10,
+        "200th nested /K group square must paint black, got {:?}",
+        px_rgb(&pix_kk, 184, 24)
+    );
+
+    // 3) `zn`: 3,000 nested single-`Do` wrapper Forms unrolled iteratively in O(1) stack!
+    let n_zn = 3000usize;
+    let mut objs_zn = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /N 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", b"1 1 1 rg 0 0 100 100 re f /N Do"),
+    ];
+    for i in 0..(n_zn - 1) {
+        let next_id = 5 + i + 1;
+        objs_zn.push(stream_obj(
+            &format!("/Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /N {next_id} 0 R >> >>"),
+            b"/N Do",
+        ));
+    }
+    objs_zn.push(stream_obj(
+        "/Subtype /Form /BBox [0 0 100 100]",
+        b"0 0 1 rg 20 20 60 60 re f",
+    ));
+    let pix_zn = render_mem_pdf(build_pdf(&objs_zn), 100);
+    assert_eq!(
+        px_rgb(&pix_zn, 50, 50),
+        [0, 0, 255],
+        "3,000th nested Form must paint solid blue"
+    );
+}
+
+#[test]
+fn regression_giant_flate_lab_default_decode_range() {
+    // Corrientes p322 (`8208 × 8190` > 64 MP `/Lab` `/FlateDecode` image without explicit `/Decode`):
+    // `draw_giant_flate_image` must apply `cs.default_decode()` (`[0, 100, amin, amax, bmin, bmax]`)
+    // instead of `[0, 1, 0, 1, 0, 1]`, so bright neutral `/Lab` `[200, 128, 128]` (`L*≈78.4, a*≈0, b*≈0`)
+    // renders as light gray (`~195`) rather than near-black (`< 5`).
+    let payload = zlib_png_sub_solid_rgb(8200, 8200, [200, 128, 128]);
+    let img_dict = "/Type /XObject /Subtype /Image /Width 8200 /Height 8200 \
+        /ColorSpace [/Lab << /WhitePoint [0.9505 1.0 1.0890] /Range [-128 127 -128 127] >>] \
+        /BitsPerComponent 8 /Filter /FlateDecode \
+        /DecodeParms << /Predictor 11 /Colors 3 /BitsPerComponent 8 /Columns 8200 >>";
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        stream_obj(img_dict, &payload),
+        stream_obj("", b"100 0 0 100 0 0 cm /Im Do"),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    let c = px_rgb(&pix, 50, 50);
+    assert!(
+        c[0] >= 175 && c[1] >= 175 && c[2] >= 175 && (c[0] as i32 - c[2] as i32).abs() <= 8,
+        "giant /Lab Flate image without /Decode must use Lab default_decode (~195 neutral gray), got {c:?}"
+    );
+}
+
+#[test]
+fn regression_deferred_soft_mask_same_form_q_stack_cm_gray_and_group() {
+    // 1) `mascara_misma`: `/SMask /G` (obj 6) draws the exact same non-group Form `/F` (obj 5) that is
+    //    subsequently drawn under `/G gs /F Do` — not a cycle!
+    // 2) `q / Q` + `cm` + transparency group under deferred `/SMask`: after `/G gs`, a `q <small rect> Q`
+    //    followed by a second `q <distant group> Q` must promote the soft mask without losing `outside_val`
+    //    or blanking the group (`perf_transparency_soft_masks`, `issue7891_bc1`, `issue21346`).
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /F 5 0 R /Grp 7 0 R >> /ExtGState << /G 4 0 R >> >> /Contents 8 0 R >>".to_vec(),
+        b"<< /Type /ExtGState /SMask << /Type /Mask /S /Alpha /G 6 0 R >> >>".to_vec(),
+        stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << >>",
+            b"0 0 1 rg 10 10 80 180 re f",
+        ),
+        stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency >> /Resources << /XObject << /F 5 0 R >> /ExtGState << /A << /ca 0.5 >> >> >>",
+            b"q /A gs /F Do Q 1 0 0 rg 110 10 80 180 re f",
+        ),
+        stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [110 10 190 190] /Group << /S /Transparency /I true >> /Resources << >>",
+            b"0 1 0 rg 110 10 80 180 re f",
+        ),
+        stream_obj(
+            "",
+            b"1 1 1 rg 0 0 200 200 re f /G gs q /F Do Q q 0 0 0 rg 15 15 10 10 re f Q q /Grp Do Q",
+        ),
+    ]);
+    let pix = render_mem_pdf(pdf, 200);
+    // Left half (`x=50, y=100`): `/F` (blue) masked by `/G` (50% alpha from `/F`) -> 50% blue `(128, 128, 255)`
+    let left = px_rgb(&pix, 50, 100);
+    assert!(
+        (left[0] as i32 - 128).abs() <= 8 && (left[1] as i32 - 128).abs() <= 8 && left[2] >= 248,
+        "mascara_misma left half expected ~(128,128,255), got {left:?}"
+    );
+    // Right half (`x=150, y=100`): `/Grp` (isolated green group) masked by `/G` (100% alpha after `Q` promotion!) -> `(0, 255, 0)`
+    let right = px_rgb(&pix, 150, 100);
+    assert!(
+        right[0] <= 8 && right[1] >= 248 && right[2] <= 8,
+        "transparency group after Q under deferred soft mask expected (0,255,0), got {right:?}"
+    );
+}
+
+#[test]
+fn regression_type3_invisible_render_mode_3_tr_advances_without_painting() {
+    // ISO 32000-1 §9.3.6 (`type3_modo`, `issue5421`, `type3_advance`):
+    // "Only a value of 3 for text rendering mode shall have any effect on text displayed in a Type 3 font."
+    // Under `3 Tr`, `(AA) Tj` must NOT paint any pixels on `x = 10..50`, while still advancing `Tm` by
+    // `2 * 20 = 40` units so a subsequent `0 Tr (A) Tj` paints at `x = 50..70`!
+    let g_a = b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f";
+    let content = b"1 1 1 rg 0 0 100 100 re f 1 0 0 rg BT /F3 20 Tf 10 40 Td 3 Tr (AA) Tj 0 Tr (A) Tj ET";
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Font << /F3 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", content),
+        b"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /A 6 0 R >> /Encoding << /Type /Encoding /Differences [65 /A] >> /FirstChar 65 /LastChar 65 /Widths [1000] >>".to_vec(),
+        stream_obj("", g_a),
+    ]);
+    let pix = render_mem_pdf(pdf, 100);
+    assert_eq!(
+        px_rgb(&pix, 20, 50),
+        [255, 255, 255],
+        "first Type 3 glyph under `3 Tr` must remain invisible"
+    );
+    assert_eq!(
+        px_rgb(&pix, 40, 50),
+        [255, 255, 255],
+        "second Type 3 glyph under `3 Tr` must remain invisible"
+    );
+    assert_eq!(
+        px_rgb(&pix, 60, 50),
+        [255, 0, 0],
+        "third Type 3 glyph after `0 Tr` must paint at advanced position x=50..70"
+    );
+}
+
+#[test]
+fn regression_upstream_353_conformance_seven_iso_rules() {
+    // 1) `defecto_en_paleta` (ISO 32000-1 §8.6.5.6): `/DefaultRGB` remaps `/DeviceRGB` inside
+    //    `[/Indexed /DeviceRGB ...]` base and `[/Separation ... /DeviceRGB ...]` alternate.
+    let giro_fn = stream_obj(
+        "/FunctionType 4 /Domain [0 1 0 1 0 1] /Range [0 1 0 1 0 1]",
+        b"{ 3 1 roll }",
+    );
+    let pdf_def = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im 6 0 R >> /ColorSpace << /DefaultRGB [/DeviceN [/A /B /C] /DeviceRGB 5 0 R] /X [/Indexed /DeviceRGB 0 <32C864>] /T [/Separation /T /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [0.196 0.784 0.392] /N 1 >>] >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", b"/X cs 0 sc 0 0 100 34 re f /T cs 1 scn 0 34 100 33 re f q 100 0 0 33 0 67 cm /Im Do Q"),
+        giro_fn,
+        stream_obj(
+            "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB",
+            &[50u8, 200, 100],
+        ),
+    ]);
+    let pix_def = render_mem_pdf(pdf_def, 100);
+    // `<32 C8 64>` = `(50, 200, 100)` rotated ONCE by `{ 3 1 roll }` (`[r,g,b] -> [b,r,g]`) = `(100, 50, 200)`!
+    for y in [15usize, 50, 85] {
+        let c = px_rgb(&pix_def, 50, y);
+        assert!(
+            (c[0] as i32 - 100).abs() <= 4 && (c[1] as i32 - 50).abs() <= 4 && (c[2] as i32 - 200).abs() <= 4,
+            "DefaultRGB inside Indexed/Separation/DeviceRGB-Image failed at y={y}: got {c:?}"
+        );
+    }
+
+    // 2) `texto_se_tapa` (ISO 32000-1 §9.3.8): inside a single `/TK true` `BT ... ET` block, a later
+    //    translucent glyph (`/ca 0.5`) after mid-object `gs` knocks out an earlier opaque glyph in the same `BT..ET`.
+    let pdf_tk = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /ExtGState << /A << /ca 0.5 >> >> /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj(
+            "",
+            b"1 1 1 rg 0 0 200 200 re f BT /F1 160 Tf 0 1 0 rg 1 0 0 1 77.76 50 Tm (I) Tj /A gs 1 0 0 rg 1 0 0 1 77.76 50 Tm (I) Tj ET",
+        ),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>".to_vec(),
+    ]);
+    let pix_tk = render_mem_pdf(pdf_tk, 200);
+    // Inside the stem of 'I' (`x=100, y=100`): 50% red `(255,0,0)` over white `(255,255,255)` = `(255, 128, 128)`, NOT over green `(128, 128, 0)`!
+    let c_tk = px_rgb(&pix_tk, 100, 100);
+    assert!(
+        c_tk[0] >= 245 && (c_tk[1] as i32 - 128).abs() <= 8 && (c_tk[2] as i32 - 128).abs() <= 8,
+        "mid-BT `gs` under /TK true must knock out prior opaque glyph against backdrop: got {c_tk:?}"
+    );
+
+    // 3) `guion_mil` + `funcion_da_la_vuelta` (`ps4_compiler` `{ exch } if` swap):
+    //    - 1,202-entry dash array where index 1200 is `200` ON.
+    //    - Type 1 shading at 1000 px (`> 450k` pixels -> `compile_flat_f64`) with `{ 2 copy lt { exch } if sub .05 gt ... }`.
+    let mut dash_s = String::from("[");
+    for _ in 0..600 {
+        dash_s.push_str(".05 .05 ");
+    }
+    dash_s.push_str("200 .05] 0 d");
+    let content_d = format!("1 1 1 rg 0 0 200 200 re f /S sh 0 0.8 0 RG 40 w {dash_s} -20 180 m 200 180 l S");
+    let ps_fn = stream_obj(
+        "/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]",
+        b"{ 2 copy lt { exch } if sub .05 gt { 0.2 0.1 0.8 } { 0.9 0.9 0.1 } ifelse }",
+    );
+    let pdf_ps = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Shading << /S << /ShadingType 1 /ColorSpace /DeviceRGB /Matrix [200 0 0 200 0 0] /Function 5 0 R >> >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", content_d.as_bytes()),
+        ps_fn,
+    ]);
+    let pix_ps = render_mem_pdf(pdf_ps, 1000);
+    // Upper-left (`px=100, py=100` -> `x=0.1 < y=0.9`, `{ exch } if` taken -> `0.9 - 0.1 = 0.8 > 0.05` -> blue `(51, 26, 204)`!)
+    let ul = px_rgb(&pix_ps, 150, 500);
+    assert!(
+        (ul[0] as i32 - 51).abs() <= 4 && (ul[1] as i32 - 26).abs() <= 4 && (ul[2] as i32 - 204).abs() <= 4,
+        "ps4_compiler `{{ exch }} if` swap clobbered register when x < y: got {ul:?}"
+    );
+    // Solid 200-pt dash at `x=120, PDF y=180` (`px=600, py=100`) -> solid green `(0, 204, 0)`!
+    let d_px = px_rgb(&pix_ps, 600, 100);
+    assert!(
+        d_px[0] <= 5 && (d_px[1] as i32 - 204).abs() <= 4 && d_px[2] <= 5,
+        ">1024-entry dash array truncated 200-pt ON dash: got {d_px:?}"
+    );
+
+    // 4) `malla_en_lab` (ISO 32000-1 §8.7.4.4): Type 4 mesh in `/Lab` interpolates `(L*, a*, b*)` in Lab space!
+    let mut v_lab = Vec::new();
+    let l_u16 = (65535.0f64 * 0.72) as u16;
+    for &(x, y, a_u16) in &[
+        (0u16, 0u16, 65535u16),
+        (65535, 0, 0),
+        (65535, 65535, 0),
+        (0, 0, 65535),
+        (65535, 65535, 0),
+        (0, 65535, 65535),
+    ] {
+        v_lab.push(0u8);
+        v_lab.extend_from_slice(&x.to_be_bytes());
+        v_lab.extend_from_slice(&y.to_be_bytes());
+        v_lab.extend_from_slice(&l_u16.to_be_bytes());
+        v_lab.extend_from_slice(&a_u16.to_be_bytes());
+        v_lab.extend_from_slice(&32768u16.to_be_bytes());
+    }
+    let pdf_lab = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Shading << /S 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", b"/S sh"),
+        stream_obj(
+            "/ShadingType 4 /ColorSpace [/Lab << /WhitePoint [.9505 1 1.089] /Range [-100 100 -100 100] >>] /BitsPerCoordinate 16 /BitsPerComponent 16 /BitsPerFlag 8 /Decode [0 200 0 200 0 100 -90 90 -100 100]",
+            &v_lab,
+        ),
+    ]);
+    let pix_lab = render_mem_pdf(pdf_lab, 200);
+    // Diagonal midpoint `(100, 100)` has `L=72, a=0, b=0` -> neutral gray `~(177, 177, 177)` (R == G == B within 2)!
+    let mid_lab = px_rgb(&pix_lab, 100, 100);
+    assert!(
+        (mid_lab[0] as i32 - 177).abs() <= 4
+            && (mid_lab[0] as i32 - mid_lab[1] as i32).abs() <= 3
+            && (mid_lab[1] as i32 - mid_lab[2] as i32).abs() <= 3,
+        "Type 4 /Lab mesh interpolated in sRGB instead of /Lab: got {mid_lab:?}"
+    );
+}

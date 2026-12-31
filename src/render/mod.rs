@@ -247,8 +247,8 @@ pub struct RenderCache {
     pub page_forms: HashMap<(u32, usize, usize, [i64; 6], u64), Arc<CompactStamp>>,
     /// Subpixel-quantized glyph alpha mask cache `(font_uid, key, sx_q, sy_q, sub_x, sub_y)` — immune to pointer ABA!
     pub glyph_masks: FxHashMap<(u64, u32, i32, i32, u8, u8), Arc<CachedGlyphMask>>,
-    /// Cached SoftMasks `(g_obj_num, is_luma, surf_w, surf_h, ctm_q, bc_q, tr_hash)`.
-    pub soft_masks: HashMap<(u32, bool, usize, usize, [i64; 6], [u16; 3], u64), Arc<blend::SoftMask>>,
+    /// Cached SoftMasks `(g_obj_num, is_luma, ox, oy, cw, ch, ctm_q, bc_q, tr_hash)`.
+    pub soft_masks: HashMap<(u32, bool, usize, usize, usize, usize, [i64; 6], [u16; 3], u64), Arc<blend::SoftMask>>,
     /// Cached parsed ColorSpaces keyed by indirect object number (avoids re-decoding 4 MB ICC streams in `icc_repetido`!).
     pub color_spaces: HashMap<u32, crate::color::ColorSpace>,
     /// Cached parsed inline ColorSpaces (Separation, DeviceN, Indexed, CalRGB, Lab) keyed by structural hash!

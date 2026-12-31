@@ -4278,8 +4278,8 @@ fn unpredict_png_strip(
     src: &[u8],
     dst: &mut [u8],
     prev: Option<&[u8]>,
-    left_a: &[u8; 16],
-    up_left_c: &[u8; 16],
+    left_a: &[u8],
+    up_left_c: &[u8],
     bpp: usize,
 ) {
     let avail = dst.len();
@@ -4291,7 +4291,7 @@ fn unpredict_png_strip(
         1 => {
             let head = bpp.min(avail);
             for k in 0..head {
-                dst[k] = src[k].wrapping_add(left_a[k]);
+                dst[k] = src[k].wrapping_add(left_a.get(k).copied().unwrap_or(0));
             }
             if bpp == 3 && avail > 3 {
                 let (mut a0, mut a1, mut a2) = (dst[0], dst[1], dst[2]);
@@ -4351,7 +4351,8 @@ fn unpredict_png_strip(
             if let Some(p) = prev {
                 for k in 0..head {
                     let b = p.get(k).copied().unwrap_or(0) as u16;
-                    dst[k] = src[k].wrapping_add(((left_a[k] as u16 + b) >> 1) as u8);
+                    let a = left_a.get(k).copied().unwrap_or(0) as u16;
+                    dst[k] = src[k].wrapping_add(((a + b) >> 1) as u8);
                 }
                 if bpp == 3 && p.len() >= avail && avail > 3 {
                     let (mut a0, mut a1, mut a2) = (dst[0] as u16, dst[1] as u16, dst[2] as u16);
@@ -4389,7 +4390,7 @@ fn unpredict_png_strip(
                 }
             } else {
                 for k in 0..head {
-                    dst[k] = src[k].wrapping_add(left_a[k] >> 1);
+                    dst[k] = src[k].wrapping_add(left_a.get(k).copied().unwrap_or(0) >> 1);
                 }
                 for i in head..avail {
                     dst[i] = src[i].wrapping_add(dst[i - bpp] >> 1);
@@ -4402,9 +4403,9 @@ fn unpredict_png_strip(
                 for k in 0..head {
                     let b = p.get(k).copied().unwrap_or(0) as i32;
                     dst[k] = src[k].wrapping_add(png_paeth_byte(
-                        left_a[k] as i32,
+                        left_a.get(k).copied().unwrap_or(0) as i32,
                         b,
-                        up_left_c[k] as i32,
+                        up_left_c.get(k).copied().unwrap_or(0) as i32,
                     ));
                 }
                 if bpp == 3 && p.len() >= avail && avail > 3 {
@@ -4454,7 +4455,7 @@ fn unpredict_png_strip(
             } else {
                 // On row 0 (`b == 0, c == 0`), `paeth(a, 0, 0) == a` (identical to Sub).
                 for k in 0..head {
-                    dst[k] = src[k].wrapping_add(left_a[k]);
+                    dst[k] = src[k].wrapping_add(left_a.get(k).copied().unwrap_or(0));
                 }
                 for i in head..avail {
                     dst[i] = src[i].wrapping_add(dst[i - bpp]);
@@ -4509,7 +4510,7 @@ fn png_unpredict_all(data: &[u8], bpp: usize, row_bytes: usize) -> Vec<u8> {
     unsafe {
         out.set_len(out_len);
     }
-    let zero16 = [0u8; 16];
+    let zero64 = [0u8; 64];
     let n_threads = crate::pool::available_threads();
     let want_parallel = data.len() >= 64 * 1024 && n_threads >= 2 && rows.len() >= 8;
 
@@ -4525,7 +4526,7 @@ fn png_unpredict_all(data: &[u8], bpp: usize, row_bytes: usize) -> Vec<u8> {
                 unsafe { std::slice::from_raw_parts((data_ptr as *const u8).add(payload_off), avail) };
             let dst =
                 unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut u8).add(out_off), avail) };
-            unpredict_png_strip(filter, src, dst, None, &zero16, &zero16, bpp);
+            unpredict_png_strip(filter, src, dst, None, &zero64, &zero64, bpp);
         });
         return out;
     }
@@ -4561,7 +4562,7 @@ fn png_unpredict_all(data: &[u8], bpp: usize, row_bytes: usize) -> Vec<u8> {
                 } else {
                     None
                 };
-                unpredict_png_strip(filter, src, dst, prev, &zero16, &zero16, bpp);
+                unpredict_png_strip(filter, src, dst, prev, &zero64, &zero64, bpp);
             }
         });
         for ri in full_rows..rows.len() {
@@ -4579,8 +4580,8 @@ fn png_unpredict_all(data: &[u8], bpp: usize, row_bytes: usize) -> Vec<u8> {
                 &data[payload_off..payload_off + avail],
                 &mut rest[..avail],
                 prev,
-                &zero16,
-                &zero16,
+                &zero64,
+                &zero64,
                 bpp,
             );
         }
@@ -4593,7 +4594,7 @@ fn png_unpredict_all(data: &[u8], bpp: usize, row_bytes: usize) -> Vec<u8> {
     let bpp_unit = bpp.max(1);
     let min_strip_bytes = (bpp_unit * 32).max(256);
     if want_parallel
-        && bpp <= 16
+        && bpp <= 64
         && full_rows >= 24
         && row_bytes >= min_strip_bytes * 2
     {
@@ -4635,8 +4636,8 @@ fn png_unpredict_all(data: &[u8], bpp: usize, row_bytes: usize) -> Vec<u8> {
                     let c0 = bounds_ref[si];
                     let c1 = bounds_ref[si + 1];
                     let sw = c1 - c0;
-                    let mut left_a = [0u8; 16];
-                    let mut up_left_c = [0u8; 16];
+                    let mut left_a = [0u8; 64];
+                    let mut up_left_c = [0u8; 64];
                     let mut r_base = 0usize;
                     while r_base < full_rows {
                         let r_end = (r_base + BATCH_ROWS).min(full_rows);
@@ -4719,8 +4720,8 @@ fn png_unpredict_all(data: &[u8], bpp: usize, row_bytes: usize) -> Vec<u8> {
                         &data[payload_off..payload_off + avail],
                         &mut rest[..avail],
                         prev,
-                        &zero16,
-                        &zero16,
+                        &zero64,
+                        &zero64,
                         bpp,
                     );
                 }
@@ -4729,7 +4730,7 @@ fn png_unpredict_all(data: &[u8], bpp: usize, row_bytes: usize) -> Vec<u8> {
         }
     }
 
-    // Serial fallback (small streams or bpp > 16), still zero-zero-fill!
+    // Serial fallback (small streams or bpp > 64), still zero-zero-fill!
     for (ri, &(payload_off, out_off, avail)) in rows.iter().enumerate() {
         let filter = data[payload_off - 1];
         let (before, rest) = out.split_at_mut(out_off);
@@ -4744,8 +4745,8 @@ fn png_unpredict_all(data: &[u8], bpp: usize, row_bytes: usize) -> Vec<u8> {
             &data[payload_off..payload_off + avail],
             &mut rest[..avail],
             prev,
-            &zero16,
-            &zero16,
+            &zero64,
+            &zero64,
             bpp,
         );
     }

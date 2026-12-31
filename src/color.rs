@@ -148,7 +148,67 @@ impl ColorSpace {
 
     pub fn from_obj(doc: &Document, obj: &PdfObj, resources: Option<&PdfObj>) -> Result<Self> {
         let mut visiting = Vec::new();
-        Self::from_obj_depth(doc, obj, resources, 0, &mut visiting)
+        Self::from_obj_depth(doc, obj, resources, 0, &mut visiting, true)
+    }
+
+    pub fn from_obj_no_default(
+        doc: &Document,
+        obj: &PdfObj,
+        resources: Option<&PdfObj>,
+    ) -> Result<Self> {
+        let mut visiting = Vec::new();
+        Self::from_obj_depth(doc, obj, resources, 0, &mut visiting, false)
+    }
+
+    fn resolve_default_from_res(
+        doc: &Document,
+        default_key: &[u8],
+        fallback: ColorSpace,
+        expected_n: usize,
+        resources: Option<&PdfObj>,
+        depth: usize,
+        visiting: &mut Vec<u32>,
+        allow_default: bool,
+    ) -> ColorSpace {
+        if !allow_default {
+            return fallback;
+        }
+        if let Some(res) = resources {
+            if let Some(cs_dict_raw) = res.dict_get(b"ColorSpace") {
+                if let Ok(cs_dict) = doc.resolve(cs_dict_raw) {
+                    if let Some(entry) = cs_dict.dict_get(default_key) {
+                        if let Ok(entry_res) = doc.resolve(entry) {
+                            if !matches!(
+                                entry_res.as_name(),
+                                Some(
+                                    b"DeviceGray"
+                                        | b"DeviceRGB"
+                                        | b"DeviceCMYK"
+                                        | b"G"
+                                        | b"RGB"
+                                        | b"CMYK"
+                                        | b"Pattern"
+                                )
+                            ) {
+                                if let Ok(cs) = Self::from_obj_depth(
+                                    doc,
+                                    entry,
+                                    resources,
+                                    depth + 1,
+                                    visiting,
+                                    false,
+                                ) {
+                                    if cs.num_components() == expected_n {
+                                        return cs;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fallback
     }
 
     fn from_obj_depth(
@@ -157,6 +217,7 @@ impl ColorSpace {
         resources: Option<&PdfObj>,
         depth: usize,
         visiting: &mut Vec<u32>,
+        allow_default: bool,
     ) -> Result<Self> {
         if depth > 16 {
             return Err(PdfError::Limit("ColorSpace nesting too deep".into()));
@@ -171,7 +232,7 @@ impl ColorSpace {
             }
             visiting.push(n);
         }
-        let res = Self::from_obj_inner(doc, obj, resources, depth, visiting);
+        let res = Self::from_obj_inner(doc, obj, resources, depth, visiting, allow_default);
         if ref_num.is_some() {
             visiting.pop();
         }
@@ -184,13 +245,41 @@ impl ColorSpace {
         resources: Option<&PdfObj>,
         depth: usize,
         visiting: &mut Vec<u32>,
+        allow_default: bool,
     ) -> Result<Self> {
         let resolved = doc.resolve(obj)?;
         match &resolved {
             PdfObj::Name(name) => match name.as_slice() {
-                b"DeviceGray" => Ok(ColorSpace::DeviceGray),
-                b"DeviceRGB" => Ok(ColorSpace::DeviceRGB),
-                b"DeviceCMYK" => Ok(ColorSpace::DeviceCMYK),
+                b"DeviceGray" => Ok(Self::resolve_default_from_res(
+                    doc,
+                    b"DefaultGray",
+                    ColorSpace::DeviceGray,
+                    1,
+                    resources,
+                    depth,
+                    visiting,
+                    allow_default,
+                )),
+                b"DeviceRGB" => Ok(Self::resolve_default_from_res(
+                    doc,
+                    b"DefaultRGB",
+                    ColorSpace::DeviceRGB,
+                    3,
+                    resources,
+                    depth,
+                    visiting,
+                    allow_default,
+                )),
+                b"DeviceCMYK" => Ok(Self::resolve_default_from_res(
+                    doc,
+                    b"DefaultCMYK",
+                    ColorSpace::DeviceCMYK,
+                    4,
+                    resources,
+                    depth,
+                    visiting,
+                    allow_default,
+                )),
                 b"Pattern" => Ok(ColorSpace::Pattern(None)),
                 other => {
                     // ISO 32000-1 §8.9.7: `/G`, `/RGB`, `/CMYK` are ONLY abbreviations inside
@@ -200,15 +289,49 @@ impl ColorSpace {
                         if let Some(cs_dict_raw) = res.dict_get(b"ColorSpace") {
                             if let Ok(cs_dict) = doc.resolve(cs_dict_raw) {
                                 if let Some(entry) = cs_dict.dict_get(other) {
-                                    return Self::from_obj_depth(doc, entry, resources, depth + 1, visiting);
+                                    return Self::from_obj_depth(
+                                        doc,
+                                        entry,
+                                        resources,
+                                        depth + 1,
+                                        visiting,
+                                        allow_default,
+                                    );
                                 }
                             }
                         }
                     }
                     match other {
-                        b"G" => Ok(ColorSpace::DeviceGray),
-                        b"RGB" => Ok(ColorSpace::DeviceRGB),
-                        b"CMYK" => Ok(ColorSpace::DeviceCMYK),
+                        b"G" => Ok(Self::resolve_default_from_res(
+                            doc,
+                            b"DefaultGray",
+                            ColorSpace::DeviceGray,
+                            1,
+                            resources,
+                            depth,
+                            visiting,
+                            allow_default,
+                        )),
+                        b"RGB" => Ok(Self::resolve_default_from_res(
+                            doc,
+                            b"DefaultRGB",
+                            ColorSpace::DeviceRGB,
+                            3,
+                            resources,
+                            depth,
+                            visiting,
+                            allow_default,
+                        )),
+                        b"CMYK" => Ok(Self::resolve_default_from_res(
+                            doc,
+                            b"DefaultCMYK",
+                            ColorSpace::DeviceCMYK,
+                            4,
+                            resources,
+                            depth,
+                            visiting,
+                            allow_default,
+                        )),
                         _ => Ok(ColorSpace::DeviceRGB),
                     }
                 }
@@ -217,9 +340,36 @@ impl ColorSpace {
                 let first = doc.resolve(&arr[0])?;
                 let cs_name = first.as_name().unwrap_or(b"DeviceRGB");
                 match cs_name {
-                    b"DeviceGray" | b"G" => Ok(ColorSpace::DeviceGray),
-                    b"DeviceRGB" | b"RGB" => Ok(ColorSpace::DeviceRGB),
-                    b"DeviceCMYK" | b"CMYK" => Ok(ColorSpace::DeviceCMYK),
+                    b"DeviceGray" | b"G" => Ok(Self::resolve_default_from_res(
+                        doc,
+                        b"DefaultGray",
+                        ColorSpace::DeviceGray,
+                        1,
+                        resources,
+                        depth,
+                        visiting,
+                        allow_default,
+                    )),
+                    b"DeviceRGB" | b"RGB" => Ok(Self::resolve_default_from_res(
+                        doc,
+                        b"DefaultRGB",
+                        ColorSpace::DeviceRGB,
+                        3,
+                        resources,
+                        depth,
+                        visiting,
+                        allow_default,
+                    )),
+                    b"DeviceCMYK" | b"CMYK" => Ok(Self::resolve_default_from_res(
+                        doc,
+                        b"DefaultCMYK",
+                        ColorSpace::DeviceCMYK,
+                        4,
+                        resources,
+                        depth,
+                        visiting,
+                        allow_default,
+                    )),
                     b"Pattern" => {
                         let base = if arr.len() >= 2 {
                             Some(Arc::new(Self::from_obj_depth(
@@ -228,6 +378,7 @@ impl ColorSpace {
                                 resources,
                                 depth + 1,
                                 visiting,
+                                allow_default,
                             )?))
                         } else {
                             None
@@ -291,8 +442,9 @@ impl ColorSpace {
                                         }
                                     }
                                 }
+                                // ISO 32000-1 §8.6.5.6: Default* shall NOT substitute an ICCBased alternate space.
                                 if let Some(alt) = st_obj.dict_get(b"Alternate") {
-                                    if let Ok(cs) = Self::from_obj_depth(doc, alt, resources, depth + 1, visiting) {
+                                    if let Ok(cs) = Self::from_obj_depth(doc, alt, resources, depth + 1, visiting, false) {
                                         return Ok(cs);
                                     }
                                 }
@@ -309,7 +461,7 @@ impl ColorSpace {
                         if arr.len() < 4 {
                             return Err(PdfError::Syntax("Indexed CS needs 4 elements".into()));
                         }
-                        let base = Self::from_obj_depth(doc, &arr[1], resources, depth + 1, visiting)?;
+                        let base = Self::from_obj_depth(doc, &arr[1], resources, depth + 1, visiting, allow_default)?;
                         let hival = doc
                             .resolve(&arr[2])?
                             .as_i64()
@@ -337,7 +489,7 @@ impl ColorSpace {
                             Some(b"All") => SeparationKind::All,
                             _ => SeparationKind::Spot,
                         };
-                        let alternate = Self::from_obj_depth(doc, &arr[2], resources, depth + 1, visiting)?;
+                        let alternate = Self::from_obj_depth(doc, &arr[2], resources, depth + 1, visiting, allow_default)?;
                         let tint = PdfFunction::from_obj(doc, &arr[3])?;
                         Ok(ColorSpace::Separation {
                             kind,
@@ -363,7 +515,7 @@ impl ColorSpace {
                         } else {
                             (1, false)
                         };
-                        let alternate = Self::from_obj_depth(doc, &arr[2], resources, depth + 1, visiting)?;
+                        let alternate = Self::from_obj_depth(doc, &arr[2], resources, depth + 1, visiting, allow_default)?;
                         let tint = PdfFunction::from_obj(doc, &arr[3])?;
                         Ok(ColorSpace::DeviceN {
                             n,

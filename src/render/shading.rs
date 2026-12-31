@@ -1638,7 +1638,7 @@ impl<'a> MeshBits<'a> {
 struct MeshVertex {
     x: f64,
     y: f64,
-    rgb: [f32; 3],
+    c: [f32; 4],
 }
 
 fn read_mesh_coord(br: &mut MeshBits<'_>, bpc: usize, xmin: f64, xmax: f64, ymin: f64, ymax: f64) -> Option<(f64, f64)> {
@@ -1718,18 +1718,19 @@ fn read_mesh_color(
     decode: &[f64],
     cs: &ColorSpace,
     has_func: bool,
-) -> Option<[f32; 3]> {
+    keep_raw_comps: bool,
+) -> Option<[f32; 4]> {
     let denom = if bpcomp >= 32 {
         u32::MAX as f64
     } else {
         ((1u64 << bpcomp) - 1) as f64
     };
     if has_func {
-        // Store normalized parameter `u in [0, 1]` in `rgb[0]` so per-pixel barycentric
+        // Store normalized parameter `u in [0, 1]` in `c[0]` so per-pixel barycentric
         // interpolation evaluates `/Function(t)` accurately via the 1024-entry LUT!
         let raw = br.read_bits(bpcomp)? as f64;
         let u = (raw / denom).clamp(0.0, 1.0) as f32;
-        return Some([u, 0.0, 0.0]);
+        return Some([u, 0.0, 0.0, 0.0]);
     }
     let mut vals = [0.0f64; 32];
     let cnt = ncomp.min(32);
@@ -1739,7 +1740,16 @@ fn read_mesh_color(
         let cmax = decode.get(4 + i * 2 + 1).copied().unwrap_or(1.0);
         vals[i] = cmin + (raw / denom) * (cmax - cmin);
     }
-    Some(cs.to_rgb(&vals[..cnt]))
+    if keep_raw_comps && cnt <= 4 {
+        return Some([
+            vals[0] as f32,
+            vals[1] as f32,
+            vals[2] as f32,
+            vals[3] as f32,
+        ]);
+    }
+    let rgb = cs.to_rgb(&vals[..cnt]);
+    Some([rgb[0], rgb[1], rgb[2], 0.0])
 }
 
 /// Compute exact horizontal scanline interval `[x_min, x_max]` where `y = fy` intersects triangle `(p0, p1, p2)`.
@@ -1786,6 +1796,7 @@ fn rasterize_gouraud_triangle(
     v1: MeshVertex,
     v2: MeshVertex,
     func_lut: Option<&[[f32; 3]]>,
+    interp_cs: Option<(&ColorSpace, usize)>,
     sh_bbox_clip: Option<([f64; 4], Matrix)>,
     bbox: [usize; 4],
     surface: &mut Surface,
@@ -1847,13 +1858,21 @@ fn rasterize_gouraud_triangle(
                     let f1 = w1.clamp(0.0, 1.0) as f32;
                     let f2 = w2.clamp(0.0, 1.0) as f32;
                     let rgb = if let Some(lut) = func_lut {
-                        let u = f0 * v0.rgb[0] + f1 * v1.rgb[0] + f2 * v2.rgb[0];
+                        let u = f0 * v0.c[0] + f1 * v1.c[0] + f2 * v2.c[0];
                         sample_mesh_lut(lut, u)
+                    } else if let Some((cs_ref, nc)) = interp_cs {
+                        let iv = [
+                            (f0 * v0.c[0] + f1 * v1.c[0] + f2 * v2.c[0]) as f64,
+                            (f0 * v0.c[1] + f1 * v1.c[1] + f2 * v2.c[1]) as f64,
+                            (f0 * v0.c[2] + f1 * v1.c[2] + f2 * v2.c[2]) as f64,
+                            (f0 * v0.c[3] + f1 * v1.c[3] + f2 * v2.c[3]) as f64,
+                        ];
+                        cs_ref.to_rgb(&iv[..nc])
                     } else {
                         [
-                            (f0 * v0.rgb[0] + f1 * v1.rgb[0] + f2 * v2.rgb[0]).clamp(0.0, 1.0),
-                            (f0 * v0.rgb[1] + f1 * v1.rgb[1] + f2 * v2.rgb[1]).clamp(0.0, 1.0),
-                            (f0 * v0.rgb[2] + f1 * v1.rgb[2] + f2 * v2.rgb[2]).clamp(0.0, 1.0),
+                            (f0 * v0.c[0] + f1 * v1.c[0] + f2 * v2.c[0]).clamp(0.0, 1.0),
+                            (f0 * v0.c[1] + f1 * v1.c[1] + f2 * v2.c[1]).clamp(0.0, 1.0),
+                            (f0 * v0.c[2] + f1 * v1.c[2] + f2 * v2.c[2]).clamp(0.0, 1.0),
                         ]
                     };
                     mbuf[mrow + (px - bbox[0])] = [rgb[0], rgb[1], rgb[2], 1.0];
@@ -1896,13 +1915,21 @@ fn rasterize_gouraud_triangle(
                 let f1 = w1.clamp(0.0, 1.0) as f32;
                 let f2 = w2.clamp(0.0, 1.0) as f32;
                 let rgb = if let Some(lut) = func_lut {
-                    let u = f0 * v0.rgb[0] + f1 * v1.rgb[0] + f2 * v2.rgb[0];
+                    let u = f0 * v0.c[0] + f1 * v1.c[0] + f2 * v2.c[0];
                     sample_mesh_lut(lut, u)
+                } else if let Some((cs_ref, nc)) = interp_cs {
+                    let iv = [
+                        (f0 * v0.c[0] + f1 * v1.c[0] + f2 * v2.c[0]) as f64,
+                        (f0 * v0.c[1] + f1 * v1.c[1] + f2 * v2.c[1]) as f64,
+                        (f0 * v0.c[2] + f1 * v1.c[2] + f2 * v2.c[2]) as f64,
+                        (f0 * v0.c[3] + f1 * v1.c[3] + f2 * v2.c[3]) as f64,
+                    ];
+                    cs_ref.to_rgb(&iv[..nc])
                 } else {
                     [
-                        (f0 * v0.rgb[0] + f1 * v1.rgb[0] + f2 * v2.rgb[0]).clamp(0.0, 1.0),
-                        (f0 * v0.rgb[1] + f1 * v1.rgb[1] + f2 * v2.rgb[1]).clamp(0.0, 1.0),
-                        (f0 * v0.rgb[2] + f1 * v1.rgb[2] + f2 * v2.rgb[2]).clamp(0.0, 1.0),
+                        (f0 * v0.c[0] + f1 * v1.c[0] + f2 * v2.c[0]).clamp(0.0, 1.0),
+                        (f0 * v0.c[1] + f1 * v1.c[1] + f2 * v2.c[1]).clamp(0.0, 1.0),
+                        (f0 * v0.c[2] + f1 * v1.c[2] + f2 * v2.c[2]).clamp(0.0, 1.0),
                     ]
                 };
                 surface.composite_pixel(srow + px, rgb, cov, opacity, mode, smask);
@@ -1965,14 +1992,18 @@ fn paint_type4(
     let mut vc: Option<MeshVertex> = None;
 
     let has_func = func_lut.is_some();
+    let keep_raw = !has_func
+        && !matches!(cs, ColorSpace::DeviceRGB | ColorSpace::DeviceGray)
+        && (2..=4).contains(&ncomp);
+    let interp_cs = if keep_raw { Some((cs, ncomp)) } else { None };
     // ISO 32000-1 §8.7.4.5.5: each vertex in a Type 4 shading stream begins on a byte boundary
     // (padded with 0 bits after the last color component if flag+coords+colors isn't a multiple of 8).
     let read_v = |br: &mut MeshBits<'_>| -> Option<MeshVertex> {
         let (x, y) = read_mesh_coord(br, bpc, decode[0], decode[1], decode[2], decode[3])?;
-        let rgb = read_mesh_color(br, bpcomp, ncomp, &decode, cs, has_func)?;
+        let c = read_mesh_color(br, bpcomp, ncomp, &decode, cs, has_func, keep_raw)?;
         br.align_byte();
         let (dx, dy) = ctm.transform(x, y);
-        Some(MeshVertex { x: dx, y: dy, rgb })
+        Some(MeshVertex { x: dx, y: dy, c })
     };
 
     // Tightly crop mesh working bbox using mandatory `/Decode` coordinate bounds `[xmin, xmax, ymin, ymax]`
@@ -2017,9 +2048,10 @@ fn paint_type4(
     };
 
     // ISO 32000-1 §8.7.4.5.5: Type 4 vertex stream is bit-packed continuously without byte padding
-    // between vertices (padding occurs only at the end of the entire stream).
+    // between vertices (padding occurs only at the end of the entire stream); high-order flag bits are ignored.
     let mut tri_count = 0usize;
-    while let Some(flag) = br.read_bits(bpf) {
+    while let Some(raw_flag) = br.read_bits(bpf) {
+        let flag = raw_flag & 3;
         if tri_count >= MAX_TYPE4_TRIANGLES {
             break;
         }
@@ -2037,6 +2069,7 @@ fn paint_type4(
                     v1,
                     v2,
                     func_lut.as_deref(),
+                    interp_cs,
                     sh_bbox_clip,
                     bbox,
                     surface,
@@ -2059,6 +2092,7 @@ fn paint_type4(
                         c,
                         v,
                         func_lut.as_deref(),
+                        interp_cs,
                         sh_bbox_clip,
                         bbox,
                         surface,
@@ -2082,6 +2116,7 @@ fn paint_type4(
                         c,
                         v,
                         func_lut.as_deref(),
+                        interp_cs,
                         sh_bbox_clip,
                         bbox,
                         surface,
@@ -2182,7 +2217,12 @@ fn paint_type5(
         && bpcomp == 8
         && ncomp == 3;
 
-    let mut verts: Vec<[f32; 5]> = Vec::new(); // [x, y, r, g, b]
+    let has_func = func_lut.is_some();
+    let keep_raw = !has_func
+        && !matches!(cs, ColorSpace::DeviceRGB | ColorSpace::DeviceGray)
+        && (2..=4).contains(&ncomp);
+    let interp_cs = if keep_raw { Some((cs, ncomp)) } else { None };
+    let mut verts: Vec<[f32; 6]> = Vec::new(); // [x, y, c0, c1, c2, c3]
     let nrows: usize;
 
     if is_fast_rgb {
@@ -2234,13 +2274,12 @@ fn paint_type5(
             let r = (r0 + raw[cp] as f32 * rs).clamp(0.0, 1.0);
             let g = (g0 + raw[cp + 1] as f32 * gs).clamp(0.0, 1.0);
             let b = (b0 + raw[cp + 2] as f32 * bs).clamp(0.0, 1.0);
-            verts.push([dx, dy, r, g, b]);
+            verts.push([dx, dy, r, g, b, 0.0]);
             p += v_stride;
         }
     } else {
         // ISO 32000-1 §8.7.4.5.6: Type 5 vertices are bit-packed continuously without inter-vertex padding.
         // Strictly cap total vertices at `MAX_MESH_VERTS` to stop multi-GB 1-bit mesh bombs!
-        let has_func = func_lut.is_some();
         let mut br = MeshBits::new(&raw);
         let mut nr = 0usize;
         let max_rows = MAX_MESH_VERTS / vpr;
@@ -2252,12 +2291,12 @@ fn paint_type5(
                 else {
                     break;
                 };
-                let Some(rgb) = read_mesh_color(&mut br, bpcomp, ncomp, &decode, cs, has_func)
+                let Some(vc) = read_mesh_color(&mut br, bpcomp, ncomp, &decode, cs, has_func, keep_raw)
                 else {
                     break;
                 };
                 let (dx, dy) = ctm.transform(x, y);
-                verts.push([dx as f32, dy as f32, rgb[0], rgb[1], rgb[2]]);
+                verts.push([dx as f32, dy as f32, vc[0], vc[1], vc[2], vc[3]]);
             }
             if verts.len() - start_len < vpr {
                 verts.truncate(start_len);
@@ -2355,8 +2394,8 @@ fn paint_type5(
                         if q_xmax < bx0_f || q_xmin >= bx1_f {
                             continue;
                         }
-                        raster_tri_band(a, b, c, func_lut_ref, bx0, bw, band_y0, band_y1, chunk);
-                        raster_tri_band(b, d, c, func_lut_ref, bx0, bw, band_y0, band_y1, chunk);
+                        raster_tri_band(a, b, c, func_lut_ref, interp_cs, bx0, bw, band_y0, band_y1, chunk);
+                        raster_tri_band(b, d, c, func_lut_ref, interp_cs, bx0, bw, band_y0, band_y1, chunk);
                     }
                 }
         }
@@ -2394,10 +2433,11 @@ fn paint_type5(
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn raster_tri_band(
-    v0: [f32; 5],
-    v1: [f32; 5],
-    v2: [f32; 5],
+    v0: [f32; 6],
+    v1: [f32; 6],
+    v2: [f32; 6],
     func_lut: Option<&[[f32; 3]]>,
+    interp_cs: Option<(&ColorSpace, usize)>,
     bx0: usize,
     bw: usize,
     band_y0: usize,
@@ -2464,6 +2504,14 @@ fn raster_tri_band(
                 let rgb = if let Some(lut) = func_lut {
                     let u = f0 * v0[2] + f1 * v1[2] + f2 * v2[2];
                     sample_mesh_lut(lut, u)
+                } else if let Some((cs_ref, nc)) = interp_cs {
+                    let iv = [
+                        (f0 * v0[2] + f1 * v1[2] + f2 * v2[2]) as f64,
+                        (f0 * v0[3] + f1 * v1[3] + f2 * v2[3]) as f64,
+                        (f0 * v0[4] + f1 * v1[4] + f2 * v2[4]) as f64,
+                        (f0 * v0[5] + f1 * v1[5] + f2 * v2[5]) as f64,
+                    ];
+                    cs_ref.to_rgb(&iv[..nc])
                 } else {
                     [
                         (f0 * v0[2] + f1 * v1[2] + f2 * v2[2]).clamp(0.0, 1.0),
@@ -2526,6 +2574,10 @@ fn paint_type6_or_7(
     };
     let has_func = func_lut.is_some();
     let ncomp = if func.is_some() { 1 } else { cs.num_components().max(1) };
+    let keep_raw = !has_func
+        && !matches!(cs, ColorSpace::DeviceRGB | ColorSpace::DeviceGray)
+        && (2..=4).contains(&ncomp);
+    let interp_cs = if keep_raw { Some((cs, ncomp)) } else { None };
 
     let raw = doc.decode_stream(st, 256 * 1024 * 1024)?;
     let mut br = MeshBits::new(&raw);
@@ -2572,19 +2624,21 @@ fn paint_type6_or_7(
 
     // 4×4 tensor grid `p[u_idx][v_idx]` in device space + 4 corner colors [c00, c03, c33, c30]
     let mut prev_grid = [[(0.0f64, 0.0f64); 4]; 4];
-    let mut prev_colors = [[0.0f32; 3]; 4];
+    let mut prev_colors = [[0.0f32; 4]; 4];
     let mut has_prev = false;
     let mut patch_count = 0usize;
     let mut grid: Vec<MeshVertex> = Vec::new();
 
-    // ISO 32000-1 §8.7.4.5.7/8: Type 6/7 patches are bit-packed continuously without inter-patch padding.
-    while let Some(flag) = br.read_bits(bpf) {
+    // ISO 32000-1 §8.7.4.5.7/8: Type 6/7 patches are bit-packed continuously without inter-patch padding;
+    // high-order bits of each flag field beyond the low 2 bits shall be ignored.
+    while let Some(raw_flag) = br.read_bits(bpf) {
+        let flag = raw_flag & 3;
         if patch_count >= MAX_TYPE67_PATCHES {
             break;
         }
         patch_count += 1;
         let mut p = [[(0.0f64, 0.0f64); 4]; 4];
-        let mut c = [[0.0f32; 3]; 4];
+        let mut c = [[0.0f32; 4]; 4];
 
         let npts = match (flag, is_tensor) {
             (0, false) => 12,
@@ -2610,8 +2664,8 @@ fn paint_type6_or_7(
         }
         let mut cols = Vec::with_capacity(ncolors);
         for _ in 0..ncolors {
-            if let Some(rgb) = read_mesh_color(&mut br, bpcomp, ncomp, &decode, cs, has_func) {
-                cols.push(rgb);
+            if let Some(vc) = read_mesh_color(&mut br, bpcomp, ncomp, &decode, cs, has_func, keep_raw) {
+                cols.push(vc);
             } else {
                 ok = false;
                 break;
@@ -2718,7 +2772,7 @@ fn paint_type6_or_7(
             MeshVertex {
                 x: 0.0,
                 y: 0.0,
-                rgb: [0.0; 3],
+                c: [0.0; 4],
             },
         );
         for iu in 0..=steps {
@@ -2739,7 +2793,7 @@ fn paint_type6_or_7(
                 // Bilinear color interpolation across corners c00(u=0,v=0), c03(u=0,v=1), c33(u=1,v=1), c30(u=1,v=0)
                 let uf = u as f32;
                 let vf = v as f32;
-                let rgb = [
+                let vc = [
                     (1.0 - uf) * (1.0 - vf) * c[0][0]
                         + (1.0 - uf) * vf * c[1][0]
                         + uf * vf * c[2][0]
@@ -2752,17 +2806,24 @@ fn paint_type6_or_7(
                         + (1.0 - uf) * vf * c[1][2]
                         + uf * vf * c[2][2]
                         + uf * (1.0 - vf) * c[3][2],
+                    (1.0 - uf) * (1.0 - vf) * c[0][3]
+                        + (1.0 - uf) * vf * c[1][3]
+                        + uf * vf * c[2][3]
+                        + uf * (1.0 - vf) * c[3][3],
                 ];
-                grid[iu * stride + iv] = MeshVertex { x: sx, y: sy, rgb };
+                grid[iu * stride + iv] = MeshVertex { x: sx, y: sy, c: vc };
             }
         }
-        for iu in 0..steps {
-            for iv in 0..steps {
+        // ISO 32000-1 §8.7.4.5.7: on a self-overlapping/folded patch, points with larger `v`
+        // paint over points with smaller `v`, and for equal `v` larger `u` paints over smaller `u`.
+        for iv in 0..steps {
+            for iu in 0..steps {
                 rasterize_gouraud_triangle(
                     grid[iu * stride + iv],
                     grid[(iu + 1) * stride + iv],
                     grid[iu * stride + iv + 1],
                     func_lut.as_deref(),
+                    interp_cs,
                     sh_bbox_clip,
                     bbox,
                     surface,
@@ -2778,6 +2839,7 @@ fn paint_type6_or_7(
                     grid[(iu + 1) * stride + iv + 1],
                     grid[iu * stride + iv + 1],
                     func_lut.as_deref(),
+                    interp_cs,
                     sh_bbox_clip,
                     bbox,
                     surface,
