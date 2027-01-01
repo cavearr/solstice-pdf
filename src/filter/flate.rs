@@ -3696,7 +3696,7 @@ where
     }
 
     let total_bits = payload.len() * 8;
-    // Scale wave width to stream size: `n_threads` for 1-8 MB streams (`obj 13` in `abismo`),
+    // Scale wave width to stream size: `n_threads` for 1–8 MB streams,
     // `2 * n_threads` for giant streams (`obj 15`) so peak RSS stays lean (~120 MB) with LPT balance!
     let wave_n = if payload.len() < 8 * 1024 * 1024 {
         n_threads.clamp(4, 12)

@@ -62,6 +62,10 @@ pub enum ColorSpace {
     IccRgb(Arc<IccRgbProfile>),
     IccRgbLut(Arc<IccRgbLut>),
     IccCmyk(Arc<IccCmykLut>),
+    IccWrapped {
+        inner: Arc<ColorSpace>,
+        range: Arc<[[f64; 2]]>,
+    },
     Lab {
         wp: [f64; 3],
         range: [f64; 4],
@@ -96,6 +100,7 @@ impl ColorSpace {
                 ..
             } => true,
             ColorSpace::DeviceN { all_none: true, .. } => true,
+            ColorSpace::IccWrapped { inner, .. } => inner.is_none_colorant(),
             _ => false,
         }
     }
@@ -113,6 +118,7 @@ impl ColorSpace {
             | ColorSpace::Lab { .. } => 3,
             ColorSpace::DeviceCMYK | ColorSpace::IccCmyk(_) => 4,
             ColorSpace::DeviceN { n, .. } => *n,
+            ColorSpace::IccWrapped { inner, .. } => inner.num_components(),
             ColorSpace::Pattern(Some(base)) => base.num_components(),
             ColorSpace::Pattern(None) => 0,
         }
@@ -138,7 +144,14 @@ impl ColorSpace {
                 crate::function::clamp_unordered(0.0, range[0], range[1]),
                 crate::function::clamp_unordered(0.0, range[2], range[3]),
             ],
-            ColorSpace::DeviceCMYK | ColorSpace::IccCmyk(_) => vec![0.0, 0.0, 0.0, 1.0],
+            ColorSpace::DeviceCMYK => vec![0.0, 0.0, 0.0, 1.0],
+            // ISO 32000-1 §8.6.5.5: initial color in an ICCBased color space is 0.0 for ALL
+            // components (clamped to `/Range`), even for 4-component CMYK ICCBased profiles!
+            ColorSpace::IccCmyk(_) => vec![0.0, 0.0, 0.0, 0.0],
+            ColorSpace::IccWrapped { range, .. } => range
+                .iter()
+                .map(|&[lo, hi]| crate::function::clamp_unordered(0.0, lo, hi))
+                .collect(),
             ColorSpace::Separation { .. } => vec![1.0],
             ColorSpace::DeviceN { n, .. } => vec![1.0; *n],
             ColorSpace::Pattern(Some(base)) => base.initial_color(),
@@ -430,14 +443,53 @@ impl ColorSpace {
                             if let Ok(st_obj) = doc.resolve(&arr[1]) {
                                 let n = st_obj
                                     .dict_get(b"N")
-                                    .and_then(|o| o.as_i64())
-                                    .unwrap_or(3);
+                                    .and_then(|o| doc.resolve_i64(o))
+                                    .unwrap_or(3)
+                                    .clamp(1, 32) as usize;
+                                let mut icc_range: Vec<[f64; 2]> = vec![[0.0, 1.0]; n];
+                                let mut custom_range = false;
+                                if let Some(r_raw) = st_obj.dict_get(b"Range") {
+                                    if let Ok(r_obj) = doc.resolve(r_raw) {
+                                        if let Some(ra) = r_obj.as_array() {
+                                            for i in 0..n {
+                                                if let (Some(lo_o), Some(hi_o)) =
+                                                    (ra.get(2 * i), ra.get(2 * i + 1))
+                                                {
+                                                    let lo = doc.resolve_f64(lo_o).unwrap_or(0.0);
+                                                    let hi = doc.resolve_f64(hi_o).unwrap_or(1.0);
+                                                    icc_range[i] = [lo, hi];
+                                                    if (lo - 0.0).abs() > 1e-9
+                                                        || (hi - 1.0).abs() > 1e-9
+                                                    {
+                                                        custom_range = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let wrap_icc = |inner_cs: ColorSpace,
+                                                rng: Vec<[f64; 2]>,
+                                                has_custom: bool|
+                                 -> ColorSpace {
+                                    let needs_wrap = has_custom
+                                        || inner_cs.initial_color().len() != rng.len()
+                                        || inner_cs.initial_color().iter().any(|&v| v != 0.0);
+                                    if needs_wrap {
+                                        ColorSpace::IccWrapped {
+                                            inner: Arc::new(inner_cs),
+                                            range: Arc::from(rng),
+                                        }
+                                    } else {
+                                        inner_cs
+                                    }
+                                };
                                 // Parse real embedded ICC Matrix+TRC (Gray/RGB) or CLUT A2B0 (RGB/CMYK) profile!
                                 if (n == 1 || n == 3 || n == 4) && matches!(st_obj, PdfObj::Stream(_)) {
                                     if let Some(st) = st_obj.as_stream() {
                                         if let Ok(icc_bytes) = doc.decode_stream(st, 8 * 1024 * 1024) {
-                                            if let Some(parsed) = parse_icc_profile_cached(&icc_bytes, n as usize) {
-                                                return Ok(parsed);
+                                            if let Some(parsed) = parse_icc_profile_cached(&icc_bytes, n) {
+                                                return Ok(wrap_icc(parsed, icc_range, custom_range));
                                             }
                                         }
                                     }
@@ -445,14 +497,17 @@ impl ColorSpace {
                                 // ISO 32000-1 §8.6.5.6: Default* shall NOT substitute an ICCBased alternate space.
                                 if let Some(alt) = st_obj.dict_get(b"Alternate") {
                                     if let Ok(cs) = Self::from_obj_depth(doc, alt, resources, depth + 1, visiting, false) {
-                                        return Ok(cs);
+                                        if cs.num_components() == n {
+                                            return Ok(wrap_icc(cs, icc_range, custom_range));
+                                        }
                                     }
                                 }
-                                return Ok(match n {
+                                let dev_fallback = match n {
                                     1 => ColorSpace::DeviceGray,
                                     4 => ColorSpace::DeviceCMYK,
                                     _ => ColorSpace::DeviceRGB,
-                                });
+                                };
+                                return Ok(wrap_icc(dev_fallback, icc_range, custom_range));
                             }
                         }
                         Ok(ColorSpace::DeviceRGB)
@@ -584,6 +639,13 @@ impl ColorSpace {
                     }
                 }
                 true
+            }
+            ColorSpace::IccWrapped { inner, range } => {
+                range.len() == 3
+                    && range
+                        .iter()
+                        .all(|&[lo, hi]| (lo - 0.0).abs() <= 1e-6 && (hi - 1.0).abs() <= 1e-6)
+                    && inner.is_srgb_identity()
             }
             _ => false,
         }
@@ -741,6 +803,18 @@ impl ColorSpace {
                 let m = tint.eval(&inp[..cnt], &mut out);
                 alternate.to_rgb(&out[..m])
             }
+            ColorSpace::IccWrapped { inner, range } => {
+                let mut cl = [0.0f64; 32];
+                let cnt = range.len().min(32);
+                for i in 0..cnt {
+                    cl[i] = crate::function::clamp_unordered(
+                        c.get(i).copied().unwrap_or(0.0),
+                        range[i][0],
+                        range[i][1],
+                    );
+                }
+                inner.to_rgb(&cl[..cnt])
+            }
             ColorSpace::Pattern(Some(base)) => base.to_rgb(c),
             ColorSpace::Pattern(None) => [0.0, 0.0, 0.0],
         }
@@ -766,6 +840,9 @@ impl ColorSpace {
             }
             ColorSpace::Indexed { hival, .. } => vec![(0.0, *hival as f64)],
             ColorSpace::DeviceN { n, .. } => vec![(0.0, 1.0); *n],
+            ColorSpace::IccWrapped { range, .. } => {
+                range.iter().map(|&[lo, hi]| (lo, hi)).collect()
+            }
             ColorSpace::Pattern(_) => vec![(0.0, 1.0)],
         }
     }

@@ -807,6 +807,7 @@ impl<'a> HintVm<'a> {
                             if self.ops_left == 0 {
                                 break;
                             }
+                            self.ops_left = self.ops_left.saturating_sub(1);
                             self.exec(&body);
                         }
                     }
@@ -814,8 +815,11 @@ impl<'a> HintVm<'a> {
                 0x2B => {
                     // CALL
                     let f = self.pop();
-                    if let Some(body) = self.fdefs.get(&f).cloned() {
-                        self.exec(&body);
+                    if self.ops_left > 0 {
+                        self.ops_left = self.ops_left.saturating_sub(1);
+                        if let Some(body) = self.fdefs.get(&f).cloned() {
+                            self.exec(&body);
+                        }
                     }
                 }
                 0x2C => {

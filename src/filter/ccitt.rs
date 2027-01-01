@@ -377,7 +377,7 @@ impl<'a> MsbBitReader<'a> {
 #[inline(always)]
 fn decode_run(br: &mut MsbBitReader<'_>, lut: &FastLut) -> Option<i32> {
     let mut total = 0i32;
-    for _ in 0..256 {
+    for _ in 0..8192 {
         let v = lut.decode(br)?;
         if v == TRIE_EOL {
             return Some(-2); // EOL
@@ -532,11 +532,14 @@ pub struct CcittParams {
 
 pub fn decode_ccitt(input: &[u8], params: CcittParams, max_out: usize) -> Result<Vec<u8>> {
     let cols = params.columns;
-    if cols == 0 || cols > 262_144 {
+    if cols == 0 || cols > 16_777_216 {
         return Err(PdfError::Limit(format!("ccitt: invalid /Columns {cols}")));
     }
     let row_bytes = (cols + 7) / 8;
-    let max_rows_by_mem = (max_out / row_bytes.max(1)).min(262_144);
+    if row_bytes > max_out {
+        return Err(PdfError::Limit(format!("ccitt: row_bytes {row_bytes} exceeds budget")));
+    }
+    let max_rows_by_mem = (max_out / row_bytes.max(1)).min(16_777_216);
     let target_rows = if params.rows > 0 && !params.end_of_block {
         params.rows.min(max_rows_by_mem)
     } else {

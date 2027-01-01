@@ -14,6 +14,8 @@ use crate::render::state::{ClipMask, Matrix};
 
 /// Colour texels of the source image.
 pub enum TexelSource<'a> {
+    /// Constant fill colour (used for `/ImageMask true` stencil masks).
+    Solid([f32; 3]),
     /// Packed 8-bit RGB rows.
     Rgb8 { data: &'a [u8], row_bytes: usize },
     /// One 8-bit sample per texel mapped through a 256-entry colour table (gray, indexed, tints).
@@ -22,14 +24,38 @@ pub enum TexelSource<'a> {
         row_bytes: usize,
         lut: &'a [[f32; 3]; 256],
     },
+    /// Packed 1-bit MSB-first samples mapped through a 2-entry colour table (`lut[0]`, `lut[1]`).
+    Lut1 {
+        data: &'a [u8],
+        row_bytes: usize,
+        lut: &'a [[f32; 3]; 256],
+    },
+}
+
+/// Optional per-texel alpha mask (8-bit `/SMask` or `/Mask`, or zero-copy 1-bit `/ImageMask`).
+#[derive(Clone, Copy)]
+pub enum AlphaSource<'a> {
+    Byte {
+        width: usize,
+        height: usize,
+        data: &'a [u8],
+    },
+    Bit1 {
+        width: usize,
+        height: usize,
+        data: &'a [u8],
+        row_bytes: usize,
+        bit0_alpha: u8,
+        bit1_alpha: u8,
+    },
 }
 
 pub struct SmoothImage<'a> {
     pub texels: TexelSource<'a>,
     pub width: usize,
     pub height: usize,
-    /// Optional 8-bit soft mask `(width, height, alpha)`; it may have its own resolution.
-    pub alpha: Option<(usize, usize, &'a [u8])>,
+    /// Optional soft/stencil mask (`Byte` or `Bit1`); it may have its own resolution.
+    pub alpha: Option<AlphaSource<'a>>,
     /// `/Interpolate true`: keep interpolating at any magnification.
     pub interpolate: bool,
 }
@@ -37,18 +63,21 @@ pub struct SmoothImage<'a> {
 /// Magnification from which texels are drawn as flat blocks unless the image asks for interpolation.
 const BLOCKY_FROM: f64 = 4.0;
 /// Most taps per axis when minifying (beyond this the footprint is strided).
-const MAX_TAPS: usize = 8;
+const MAX_TAPS: usize = 16;
 
 /// 8-bit texel access (colour tables are baked to bytes once per image).
 enum Texels8<'a> {
+    Solid([u32; 3]),
     Rgb { data: &'a [u8], row_bytes: usize },
     Lut { data: &'a [u8], row_bytes: usize, lut: Box<[[u8; 3]; 256]> },
+    Lut1 { data: &'a [u8], row_bytes: usize, c0: [u32; 3], c1: [u32; 3] },
 }
 
 impl Texels8<'_> {
     #[inline(always)]
     fn fetch(&self, x: usize, y: usize) -> [u32; 3] {
         match self {
+            Texels8::Solid(c) => *c,
             Texels8::Rgb { data, row_bytes } => {
                 let o = y * row_bytes + x * 3;
                 [data[o] as u32, data[o + 1] as u32, data[o + 2] as u32]
@@ -56,6 +85,10 @@ impl Texels8<'_> {
             Texels8::Lut { data, row_bytes, lut } => {
                 let c = lut[data[y * row_bytes + x] as usize];
                 [c[0] as u32, c[1] as u32, c[2] as u32]
+            }
+            Texels8::Lut1 { data, row_bytes, c0, c1 } => {
+                let bit = (data[y * row_bytes + (x >> 3)] >> (7 - (x & 7))) & 1;
+                if bit == 0 { *c0 } else { *c1 }
             }
         }
     }
@@ -89,13 +122,16 @@ struct Plan<'a> {
     texels: Texels8<'a>,
     iw: usize,
     ih: usize,
-    alpha: Option<(usize, usize, &'a [u8])>,
+    alpha: Option<AlphaSource<'a>>,
     /// Linear interpolation along the image's `s` and `t` axes, for colour and for alpha.
     lin: (bool, bool),
     alin: (bool, bool),
     /// Offsets of the footprint taps from the pixel centre, in unit-square coordinates
     /// (empty when a single tap at the centre is enough).
     tap_offsets: Vec<(f64, f64)>,
+    /// Max `|du|` and `|dv|` across `tap_offsets`, enabling branch-free interior opaque box integration.
+    max_du: f64,
+    max_dv: f64,
 }
 
 impl<'a> Plan<'a> {
@@ -118,8 +154,13 @@ impl<'a> Plan<'a> {
         let (iw, ih) = (img.width, img.height);
         let [ia, ib, ic, id, _, _] = inv.0;
         // Texels stepped per device pixel along each device axis.
-        let tx = (ia * iw as f64).hypot(ib * ih as f64);
-        let ty = (ic * iw as f64).hypot(id * ih as f64);
+        let (eff_w, eff_h) = match img.alpha {
+            Some(AlphaSource::Byte { width, height, .. })
+            | Some(AlphaSource::Bit1 { width, height, .. }) => (iw.max(width), ih.max(height)),
+            None => (iw, ih),
+        };
+        let tx = (ia * eff_w as f64).hypot(ib * eff_h as f64);
+        let ty = (ic * eff_w as f64).hypot(id * eff_h as f64);
         if !(tx.is_finite() && ty.is_finite()) {
             return None;
         }
@@ -129,22 +170,39 @@ impl<'a> Plan<'a> {
         let taps_y = (ty * 0.5 - 0.005).ceil().clamp(1.0, MAX_TAPS as f64) as usize;
         // Each texture axis decides on its own: texels at most `1 / BLOCKY_FROM` per device pixel
         // along an axis (magnified 4x or more) are flat blocks along it, others are interpolated.
-        // An image can be minified hundreds of times along one axis and magnified along the other.
+        // Under heavy minification (`>= 6` texels/px with `>= 4x4` stratified midpoint taps and
+        // `/Interpolate` not requested), direct midpoint texel box-averaging integrates the footprint
+        // with 4x fewer memory loads and zero `lerp8` overhead while keeping all `<= 16x16` taps.
+        let many_taps = !img.interpolate && taps_x >= 4 && taps_y >= 4;
         let linear_axes = |tw: usize, th: usize| -> (bool, bool) {
             let ds = tw as f64 * ia.hypot(ic);
             let dt = th as f64 * ib.hypot(id);
             (
-                img.interpolate || ds * BLOCKY_FROM > 1.0,
-                img.interpolate || dt * BLOCKY_FROM > 1.0,
+                !(many_taps && ds >= 6.0) && (img.interpolate || ds * BLOCKY_FROM > 1.0),
+                !(many_taps && dt >= 6.0) && (img.interpolate || dt * BLOCKY_FROM > 1.0),
             )
         };
         let lin = linear_axes(iw, ih);
         let alin = match img.alpha {
-            Some((sw, sh, sa)) if sw > 0 && sh > 0 && sa.len() >= sw * sh => linear_axes(sw, sh),
+            Some(AlphaSource::Byte { width: sw, height: sh, data: sa })
+                if sw > 0 && sh > 0 && sa.len() >= sw * sh =>
+            {
+                linear_axes(sw, sh)
+            }
+            Some(AlphaSource::Bit1 { width: sw, height: sh, data: sa, row_bytes: rb, .. })
+                if sw > 0 && sh > 0 && rb >= (sw + 7) / 8 && sa.len() >= (sh - 1) * rb + (sw + 7) / 8 =>
+            {
+                linear_axes(sw, sh)
+            }
             Some(_) => return None,
             None => (false, false),
         };
         let texels = match img.texels {
+            TexelSource::Solid(rgb) => Texels8::Solid([
+                (rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32,
+                (rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32,
+                (rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32,
+            ]),
             TexelSource::Rgb8 { data, row_bytes } => {
                 if row_bytes < iw * 3 || data.len() < (ih - 1) * row_bytes + iw * 3 {
                     return None;
@@ -163,14 +221,39 @@ impl<'a> Plan<'a> {
                 }
                 Texels8::Lut { data, row_bytes, lut: t }
             }
+            TexelSource::Lut1 { data, row_bytes, lut } => {
+                let min_rb = (iw + 7) / 8;
+                if row_bytes < min_rb || data.len() < (ih - 1) * row_bytes + min_rb {
+                    return None;
+                }
+                let to_u32 = |c: [f32; 3]| -> [u32; 3] {
+                    [
+                        (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32,
+                        (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32,
+                        (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32,
+                    ]
+                };
+                Texels8::Lut1 {
+                    data,
+                    row_bytes,
+                    c0: to_u32(lut[0]),
+                    c1: to_u32(lut[1]),
+                }
+            }
         };
         let mut tap_offsets = Vec::with_capacity(taps_x * taps_y);
+        let mut max_du = 0.0f64;
+        let mut max_dv = 0.0f64;
         if taps_x * taps_y > 1 {
             for j in 0..taps_y {
                 let oy = (j as f64 + 0.5) / taps_y as f64 - 0.5;
                 for i in 0..taps_x {
                     let ox = (i as f64 + 0.5) / taps_x as f64 - 0.5;
-                    tap_offsets.push((ia * ox + ic * oy, ib * ox + id * oy));
+                    let du = ia * ox + ic * oy;
+                    let dv = ib * ox + id * oy;
+                    max_du = max_du.max(du.abs());
+                    max_dv = max_dv.max(dv.abs());
+                    tap_offsets.push((du, dv));
                 }
             }
         }
@@ -184,6 +267,8 @@ impl<'a> Plan<'a> {
             lin,
             alin,
             tap_offsets,
+            max_du,
+            max_dv,
         })
     }
 
@@ -209,7 +294,7 @@ impl<'a> Plan<'a> {
             ]
         };
         let a8 = match self.alpha {
-            Some((sw, sh, sa)) => {
+            Some(AlphaSource::Byte { width: sw, height: sh, data: sa }) => {
                 let (ax0, ax1, awx) = axis_taps(uc * sw as f64, sw, self.alin.0);
                 let (ay0, ay1, awy) = axis_taps((1.0 - vc) * sh as f64, sh, self.alin.1);
                 lerp8(
@@ -220,6 +305,33 @@ impl<'a> Plan<'a> {
                     awx,
                     awy,
                 )
+            }
+            Some(AlphaSource::Bit1 {
+                width: sw,
+                height: sh,
+                data: sa,
+                row_bytes: rb,
+                bit0_alpha,
+                bit1_alpha,
+            }) => {
+                let fetch_a = |x: usize, y: usize| -> u32 {
+                    let bit = (sa[y * rb + (x >> 3)] >> (7 - (x & 7))) & 1;
+                    if bit == 0 { bit0_alpha as u32 } else { bit1_alpha as u32 }
+                };
+                let (ax0, ax1, awx) = axis_taps(uc * sw as f64, sw, self.alin.0);
+                let (ay0, ay1, awy) = axis_taps((1.0 - vc) * sh as f64, sh, self.alin.1);
+                if awx == 0 && awy == 0 {
+                    fetch_a(ax0, ay0)
+                } else {
+                    lerp8(
+                        fetch_a(ax0, ay0),
+                        fetch_a(ax1, ay0),
+                        fetch_a(ax0, ay1),
+                        fetch_a(ax1, ay1),
+                        awx,
+                        awy,
+                    )
+                }
             }
             None => 255,
         };
@@ -233,6 +345,38 @@ impl<'a> Plan<'a> {
     fn pixel(&self, u: f64, v: f64) -> ([u32; 3], u32) {
         if self.tap_offsets.is_empty() {
             return self.tap(u, v);
+        }
+        if self.alpha.is_none()
+            && u >= self.max_du
+            && u + self.max_du <= 1.0
+            && v >= self.max_dv
+            && v + self.max_dv <= 1.0
+        {
+            let mut acc = [0u32; 3];
+            if !self.lin.0 && !self.lin.1 {
+                let w_f = self.iw as f64;
+                let h_f = self.ih as f64;
+                let w_m1 = self.iw - 1;
+                let h_m1 = self.ih - 1;
+                for &(du, dv) in &self.tap_offsets {
+                    let sx = (((u + du) * w_f).max(0.0) as usize).min(w_m1);
+                    let sy = (((1.0 - (v + dv)) * h_f).max(0.0) as usize).min(h_m1);
+                    let c = self.texels.fetch(sx, sy);
+                    acc[0] += c[0];
+                    acc[1] += c[1];
+                    acc[2] += c[2];
+                }
+            } else {
+                for &(du, dv) in &self.tap_offsets {
+                    let (c, _) = self.tap(u + du, v + dv);
+                    acc[0] += c[0];
+                    acc[1] += c[1];
+                    acc[2] += c[2];
+                }
+            }
+            let n = self.tap_offsets.len() as u32;
+            let h = n / 2;
+            return ([(acc[0] + h) / n, (acc[1] + h) / n, (acc[2] + h) / n], 255);
         }
         let (mut acc, mut acc_a, mut n_in) = ([0u32; 3], 0u32, 0u32);
         for &(du, dv) in &self.tap_offsets {
@@ -264,8 +408,8 @@ impl<'a> Plan<'a> {
     fn for_bands<F: Fn(usize, usize) + Sync>(&self, cols: usize, f: F) {
         let rows = self.mask.y1 - self.mask.y0;
         let work = rows * cols * self.tap_offsets.len().max(1);
-        let n_threads = crate::pool::available_threads().min(rows).min((work / 4096).max(1));
-        if work >= 8_192 && n_threads >= 2 {
+        let n_threads = crate::pool::available_threads().min(rows).min((work / 2048).max(1));
+        if work >= 4_096 && n_threads >= 2 {
             let rows_per = (rows + n_threads - 1) / n_threads;
             let n_bands = (rows + rows_per - 1) / rows_per;
             crate::pool::parallel_for(n_bands, |bi| f(bi * rows_per, ((bi + 1) * rows_per).min(rows)));

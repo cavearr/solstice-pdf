@@ -153,8 +153,8 @@ pub struct PdfFont {
     /// Overflow cache for Type0/CID fonts with CID >= 512.
     cid_cache: RwLock<HashMap<u32, Arc<CachedGlyph>>>,
     cid_cache_bytes: AtomicUsize,
-    /// Flat 4 KB L1D-resident subpixel metrics `(area_1000, adv_x, cx_g, cy_g)` for 1-byte simple fonts!
-    subpixel_metrics: OnceLock<Box<[(f32, f32, f32, f32); 256]>>,
+    /// Flat 4 KB L1D-resident subpixel metrics `(table, max_w_1000, max_h_1000)` for 1-byte simple fonts!
+    subpixel_metrics: OnceLock<(Box<[(f32, f32, f32, f32); 256]>, f32, f32)>,
 }
 
 #[derive(Clone)]
@@ -579,28 +579,56 @@ impl PdfFont {
         matches!(self.program, FontProgram::Type3 { .. })
     }
 
-    /// Flat 4 KB L1D-resident `(area_1000, adv_x, cx_g, cy_g)` table for subpixel 1-byte text runs!
+    /// Flat 4 KB L1D-resident `(area_1000, adv_x, cx_g, cy_g)` table + `(max_w_1000, max_h_1000)` for subpixel 1-byte text runs!
     /// Eliminates per-character `OnceLock` loads and struct dereferences on 10M+ subpixel glyphs.
     #[inline]
-    pub fn simple_subpixel_metrics(&self) -> &[(f32, f32, f32, f32); 256] {
-        self.subpixel_metrics.get_or_init(|| {
+    pub fn simple_subpixel_metrics_with_max(&self) -> (&[(f32, f32, f32, f32); 256], f32, f32) {
+        let (ref arr, mw, mh) = *self.subpixel_metrics.get_or_init(|| {
             let mut arr = Box::new([(0.0f32, 0.0f32, 0.0f32, 0.0f32); 256]);
             let ptr = arr.as_mut_ptr() as usize;
+            let band_max: [std::sync::Mutex<(f32, f32)>; 8] =
+                std::array::from_fn(|_| std::sync::Mutex::new((0.0, 0.0)));
             crate::pool::parallel_for(8, |band| {
                 let start = band * 32;
                 let end = start + 32;
                 let base = ptr as *mut (f32, f32, f32, f32);
+                let mut l_mw = 0.0f32;
+                let mut l_mh = 0.0f32;
                 for code in start..end {
                     let cg = self.get_simple_cached(code as u8);
                     let cx = (0.5 * (cg.bbox[0] + cg.bbox[2]) + cg.origin_offset.0) as f32;
                     let cy = (0.5 * (cg.bbox[1] + cg.bbox[3]) + cg.origin_offset.1) as f32;
+                    if !cg.path.is_empty() {
+                        let gw = (cg.bbox[2] - cg.bbox[0]).abs() as f32;
+                        let gh = (cg.bbox[3] - cg.bbox[1]).abs() as f32;
+                        if gw > l_mw {
+                            l_mw = gw;
+                        }
+                        if gh > l_mh {
+                            l_mh = gh;
+                        }
+                    }
                     unsafe {
                         *base.add(code) = (cg.area_1000 as f32, cg.advance.0 as f32, cx, cy);
                     }
                 }
+                *band_max[band].lock().unwrap() = (l_mw, l_mh);
             });
-            arr
-        })
+            let mut mw = 0.0f32;
+            let mut mh = 0.0f32;
+            for m in &band_max {
+                let (bw, bh) = *m.lock().unwrap();
+                mw = mw.max(bw);
+                mh = mh.max(bh);
+            }
+            (arr, mw, mh)
+        });
+        (arr, mw, mh)
+    }
+
+    #[inline]
+    pub fn simple_subpixel_metrics(&self) -> &[(f32, f32, f32, f32); 256] {
+        self.simple_subpixel_metrics_with_max().0
     }
 
     /// Lock-free O(1) cached glyph lookup for simple 1-byte non-Type3 fonts!
@@ -2012,24 +2040,50 @@ fn parse_cmap_obj(
     cmap_collection: &mut CjkCollection,
     depth: usize,
 ) -> CMap {
-    if depth >= 8 {
-        return CMap::identity_h();
+    let mut visited = std::collections::HashSet::new();
+    let mut cm = parse_cmap_obj_inner(doc, enc_raw, cmap_collection, depth, &mut visited);
+    if cm.codespaces.is_empty() {
+        cm.codespaces.push(crate::font::cmap::CodeSpaceRange {
+            len: 2,
+            lo: 0,
+            hi: 0xffff,
+        });
+        cm.finalize_ranges();
+    }
+    cm
+}
+
+fn parse_cmap_obj_inner(
+    doc: &Document,
+    enc_raw: &PdfObj,
+    cmap_collection: &mut CjkCollection,
+    depth: usize,
+    visited: &mut std::collections::HashSet<u32>,
+) -> CMap {
+    if depth >= 256 {
+        return CMap::default();
+    }
+    if let Some((obj_num, _)) = enc_raw.as_ref() {
+        if !visited.insert(obj_num) {
+            return CMap::default();
+        }
     }
     let enc_obj = doc.resolve(enc_raw).unwrap_or(PdfObj::Null);
-    match enc_obj {
+    let res = match enc_obj {
         PdfObj::Name(ref n) if n == b"Identity-V" => CMap::identity_v(),
         PdfObj::Name(ref n) => {
             let s = String::from_utf8_lossy(n);
             parse_predefined_cmap_name(&s, cmap_collection)
         }
         PdfObj::Stream(ref st) => {
-            let raw = doc.decode_stream(st, 8 * 1024 * 1024).unwrap_or_default();
+            let raw = doc.decode_stream(st, 16 * 1024 * 1024).unwrap_or_default();
             let mut cm = CMap::parse(&raw);
-            if let Some(wm) = dict_get(&st.dict, b"WMode").and_then(|o| o.as_i64()) {
+            if let Some(wm) = dict_get(&st.dict, b"WMode").and_then(|o| doc.resolve_i64(o)) {
                 cm.wmode = wm.clamp(0, 1) as u8;
+                cm.has_explicit_wmode = true;
             }
             if let Some(use_obj) = dict_get(&st.dict, b"UseCMap") {
-                let base = parse_cmap_obj(doc, use_obj, cmap_collection, depth + 1);
+                let base = parse_cmap_obj_inner(doc, use_obj, cmap_collection, depth + 1, visited);
                 cm.merge_base(base);
             } else if let Some(ref base_name) = cm.use_cmap.clone() {
                 let base = parse_predefined_cmap_name(base_name, cmap_collection);
@@ -2037,12 +2091,22 @@ fn parse_cmap_obj(
             }
             cm
         }
-        _ => CMap::identity_h(),
+        _ => {
+            if depth == 0 {
+                CMap::identity_h()
+            } else {
+                CMap::default()
+            }
+        }
+    };
+    if let Some((obj_num, _)) = enc_raw.as_ref() {
+        visited.remove(&obj_num);
     }
+    res
 }
 
 fn parse_cid_widths(doc: &Document, obj: &PdfObj, out: &mut HashMap<u32, f64>) {
-    const MAX_CID_ENTRIES: usize = 131_072;
+    const MAX_CID_ENTRIES: usize = 1_048_576;
     let Some(arr) = obj.as_array() else { return };
     let mut i = 0;
     let mut budget = MAX_CID_ENTRIES;
@@ -2694,20 +2758,56 @@ fn build_cached_glyph(path: Path, advance: (f64, f64), origin_offset: (f64, f64)
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    let mut signed_area2 = 0.0f64;
+    let mut contours: Vec<(f64, [f64; 4], (f64, f64))> = Vec::with_capacity(subs.len());
     for sp in &subs {
         let n = sp.pts.len();
         if n < 2 {
             continue;
         }
+        let mut s_min_x = f64::INFINITY;
+        let mut s_min_y = f64::INFINITY;
+        let mut s_max_x = f64::NEG_INFINITY;
+        let mut s_max_y = f64::NEG_INFINITY;
+        let mut sa2 = 0.0f64;
         for i in 0..n {
             let (x0, y0) = sp.pts[i];
             let (x1, y1) = sp.pts[(i + 1) % n];
-            if x0 < min_x { min_x = x0; }
-            if x0 > max_x { max_x = x0; }
-            if y0 < min_y { min_y = y0; }
-            if y0 > max_y { max_y = y0; }
-            signed_area2 += x0 * y1 - x1 * y0;
+            if x0 < s_min_x { s_min_x = x0; }
+            if x0 > s_max_x { s_max_x = x0; }
+            if y0 < s_min_y { s_min_y = y0; }
+            if y0 > s_max_y { s_max_y = y0; }
+            sa2 += x0 * y1 - x1 * y0;
+        }
+        if s_min_x < min_x { min_x = s_min_x; }
+        if s_max_x > max_x { max_x = s_max_x; }
+        if s_min_y < min_y { min_y = s_min_y; }
+        if s_max_y > max_y { max_y = s_max_y; }
+        if sa2.abs() > 1e-6 {
+            contours.push((0.5 * sa2, [s_min_x, s_min_y, s_max_x, s_max_y], sp.pts[0]));
+        }
+    }
+    let mut total_area = 0.0f64;
+    for (idx, &(area_i, bb_i, pt_i)) in contours.iter().enumerate() {
+        let abs_i = area_i.abs();
+        // A contour subtracts as a hole iff it sits inside a strictly larger contour of opposite winding;
+        // disjoint contours of opposite winding add their positive ink areas!
+        let is_hole = contours.iter().enumerate().any(|(j, &(area_j, bb_j, _))| {
+            j != idx
+                && area_j.abs() > abs_i
+                && (area_i > 0.0) != (area_j > 0.0)
+                && pt_i.0 >= bb_j[0] - 1e-3
+                && pt_i.0 <= bb_j[2] + 1e-3
+                && pt_i.1 >= bb_j[1] - 1e-3
+                && pt_i.1 <= bb_j[3] + 1e-3
+                && bb_i[0] >= bb_j[0] - 1.0
+                && bb_i[2] <= bb_j[2] + 1.0
+                && bb_i[1] >= bb_j[1] - 1.0
+                && bb_i[3] <= bb_j[3] + 1.0
+        });
+        if is_hole {
+            total_area -= abs_i;
+        } else {
+            total_area += abs_i;
         }
     }
     let bbox = if min_x.is_finite() {
@@ -2718,7 +2818,7 @@ fn build_cached_glyph(path: Path, advance: (f64, f64), origin_offset: (f64, f64)
     CachedGlyph {
         path,
         bbox,
-        area_1000: 0.5 * signed_area2.abs(),
+        area_1000: total_area.max(0.0),
         advance,
         origin_offset,
     }

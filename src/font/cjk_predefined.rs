@@ -4565,13 +4565,10 @@ pub fn build_from_spec(spec: &'static PredefCjkSpec, vertical: bool) -> CMap {
         })
         .collect();
     let mut cid_ranges = Vec::with_capacity(spec.r1.len());
-    for &(lo, hi, cid) in spec.r1 {
-        cid_ranges.push(CidRange {
-            len: 1,
-            lo: lo as u32,
-            hi: hi as u32,
-            start_cid: cid as u32,
-        });
+    for (idx, &(lo, hi, cid)) in spec.r1.iter().enumerate() {
+        let mut r = CidRange::new(1, lo as u32, hi as u32, cid as u32);
+        r.rank = idx as u32;
+        cid_ranges.push(r);
     }
     let mut cid_chars = HashMap::new();
     if vertical {
@@ -4586,21 +4583,18 @@ pub fn build_from_spec(spec: &'static PredefCjkSpec, vertical: bool) -> CMap {
             }
         }
     }
+    let next_rank = cid_ranges.len() as u32 + 1;
     let mut cm = CMap {
         wmode: if vertical { 1 } else { 0 },
-        is_identity: false,
+        has_explicit_wmode: true,
+        has_explicit_codespace: true,
+        next_rank,
         codespaces,
-        codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
-        raw_codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
         cid_chars,
         cid_ranges,
-        notdef_chars: HashMap::new(),
-        notdef_ranges: Vec::new(),
         static_2b: spec.r2,
         static_4b: spec.r4,
-        utf32_4b: false,
-        utf8_mode: false,
-        use_cmap: None,
+        ..CMap::default()
     };
     cm.finalize_ranges();
     cm
@@ -4636,29 +4630,21 @@ pub fn build_cjk_predefined(
         codespaces.push(CodeSpaceRange { len: 2, lo, hi });
     }
     let mut cid_ranges = Vec::with_capacity(r1.len());
-    for &(lo, hi, cid) in r1 {
-        cid_ranges.push(CidRange {
-            len: 1,
-            lo: lo as u32,
-            hi: hi as u32,
-            start_cid: cid as u32,
-        });
+    for (idx, &(lo, hi, cid)) in r1.iter().enumerate() {
+        let mut r = CidRange::new(1, lo as u32, hi as u32, cid as u32);
+        r.rank = idx as u32;
+        cid_ranges.push(r);
     }
+    let next_rank = cid_ranges.len() as u32 + 1;
     let mut cm = CMap {
         wmode: if vertical { 1 } else { 0 },
-        is_identity: false,
+        has_explicit_wmode: true,
+        has_explicit_codespace: true,
+        next_rank,
         codespaces,
-        codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
-        raw_codespaces_by_len: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
-        cid_chars: HashMap::new(),
         cid_ranges,
-        notdef_chars: HashMap::new(),
-        notdef_ranges: Vec::new(),
         static_2b: r2,
-        static_4b: &[],
-        utf32_4b: false,
-        utf8_mode: false,
-        use_cmap: None,
+        ..CMap::default()
     };
     cm.finalize_ranges();
     cm

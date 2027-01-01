@@ -4,7 +4,7 @@
 use crate::error::{PdfError, Result};
 use crate::pdf::object::{PdfObj, PdfStream};
 
-pub const MAX_PARSE_DEPTH: usize = 128;
+pub const MAX_PARSE_DEPTH: usize = 2048;
 pub const MAX_NAME_LEN: usize = 65536;
 pub const MAX_STRING_LEN: usize = 64 * 1024 * 1024;
 pub const MAX_ARRAY_LEN: usize = 4 * 1024 * 1024;
@@ -271,27 +271,215 @@ impl<'a> Lexer<'a> {
         self.parse_obj_depth(0)
     }
 
-    pub fn parse_obj_depth(&mut self, depth: usize) -> Result<PdfObj> {
-        if depth > MAX_PARSE_DEPTH {
+    /// Iterative O(1)-stack PDF object parser supporting deep array/dictionary nesting
+    /// up to `MAX_PARSE_DEPTH` without consuming Rust/WASM call-stack frames.
+    pub fn parse_obj_depth(&mut self, initial_depth: usize) -> Result<PdfObj> {
+        enum Container {
+            Array(Vec<PdfObj>),
+            Dict(Vec<(Vec<u8>, PdfObj)>, Option<Vec<u8>>),
+        }
+
+        if initial_depth > MAX_PARSE_DEPTH {
             return Err(PdfError::Limit("object nesting depth exceeded".into()));
         }
-        self.skip_ws_and_comments();
+
+        let mut stack: Vec<Container> = Vec::new();
+
+        macro_rules! finish_value {
+            ($val:expr) => {{
+                let completed = $val;
+                loop {
+                    match stack.last_mut() {
+                        None => return Ok(completed),
+                        Some(Container::Array(items)) => {
+                            items.push(completed);
+                            break;
+                        }
+                        Some(Container::Dict(entries, pending_key)) => {
+                            if let Some(k) = pending_key.take() {
+                                entries.push((k, completed));
+                                break;
+                            } else {
+                                return Ok(completed);
+                            }
+                        }
+                    }
+                }
+            }};
+        }
+
+        loop {
+            let cur_stack_len = stack.len();
+            match stack.last_mut() {
+                None => {
+                    self.skip_ws_and_comments();
+                    let Some(b) = self.peek() else {
+                        return Err(PdfError::Syntax(
+                            "unexpected EOF while parsing object".into(),
+                        ));
+                    };
+                    if b == b'<' && self.pos + 1 < self.data.len() && self.data[self.pos + 1] == b'<' {
+                        if initial_depth + 1 > MAX_PARSE_DEPTH {
+                            return Err(PdfError::Limit("object nesting depth exceeded".into()));
+                        }
+                        self.pos += 2;
+                        stack.push(Container::Dict(Vec::new(), None));
+                    } else if b == b'[' {
+                        if initial_depth + 1 > MAX_PARSE_DEPTH {
+                            return Err(PdfError::Limit("object nesting depth exceeded".into()));
+                        }
+                        self.pos += 1;
+                        stack.push(Container::Array(Vec::new()));
+                    } else {
+                        return self.parse_scalar_obj();
+                    }
+                }
+                Some(Container::Array(items)) => {
+                    self.skip_ws_and_comments();
+                    match self.peek() {
+                        None => {
+                            let Some(Container::Array(done)) = stack.pop() else {
+                                unreachable!()
+                            };
+                            finish_value!(PdfObj::Array(done));
+                        }
+                        Some(b']') => {
+                            self.pos += 1;
+                            let Some(Container::Array(done)) = stack.pop() else {
+                                unreachable!()
+                            };
+                            finish_value!(PdfObj::Array(done));
+                        }
+                        Some(b'<')
+                            if self.pos + 1 < self.data.len()
+                                && self.data[self.pos + 1] == b'<' =>
+                        {
+                            if items.len() >= MAX_ARRAY_LEN {
+                                return Err(PdfError::Limit("array length limit exceeded".into()));
+                            }
+                            if initial_depth + cur_stack_len + 1 > MAX_PARSE_DEPTH {
+                                return Err(PdfError::Limit("object nesting depth exceeded".into()));
+                            }
+                            self.pos += 2;
+                            stack.push(Container::Dict(Vec::new(), None));
+                        }
+                        Some(b'[') => {
+                            if items.len() >= MAX_ARRAY_LEN {
+                                return Err(PdfError::Limit("array length limit exceeded".into()));
+                            }
+                            if initial_depth + cur_stack_len + 1 > MAX_PARSE_DEPTH {
+                                return Err(PdfError::Limit("object nesting depth exceeded".into()));
+                            }
+                            self.pos += 1;
+                            stack.push(Container::Array(Vec::new()));
+                        }
+                        Some(_) => {
+                            if items.len() >= MAX_ARRAY_LEN {
+                                return Err(PdfError::Limit("array length limit exceeded".into()));
+                            }
+                            let before = self.pos;
+                            match self.parse_scalar_obj() {
+                                Ok(obj) => items.push(obj),
+                                Err(PdfError::Syntax(_)) => {
+                                    // Tolerate stray operator keywords inside broken PDF arrays (e.g. `[(A) 0.0 Tc -250 (B)] TJ`)
+                                    if self.pos == before {
+                                        let _ = self.read_word();
+                                        if self.pos == before {
+                                            self.pos += 1;
+                                        }
+                                    }
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
+                }
+                Some(Container::Dict(entries, pending_key)) => {
+                    self.skip_ws_and_comments();
+                    if self.pos + 1 < self.data.len()
+                        && self.data[self.pos] == b'>'
+                        && self.data[self.pos + 1] == b'>'
+                    {
+                        self.pos += 2;
+                        let Some(Container::Dict(done, _)) = stack.pop() else {
+                            unreachable!()
+                        };
+                        finish_value!(PdfObj::Dict(crate::pdf::object::PdfDict::new(done)));
+                        continue;
+                    }
+                    if self.is_eof() {
+                        let Some(Container::Dict(done, _)) = stack.pop() else {
+                            unreachable!()
+                        };
+                        finish_value!(PdfObj::Dict(crate::pdf::object::PdfDict::new(done)));
+                        continue;
+                    }
+                    if self.peek() != Some(b'/') {
+                        // Skip stray token or delimiter; guarantee forward progress!
+                        let before = self.pos;
+                        let _ = self.read_word();
+                        if self.pos == before {
+                            self.pos += 1;
+                        }
+                        continue;
+                    }
+                    if entries.len() >= MAX_DICT_ENTRIES {
+                        return Err(PdfError::Limit("dict entry limit exceeded".into()));
+                    }
+                    let key = self.read_name()?;
+                    self.skip_ws_and_comments();
+                    if self.pos + 1 < self.data.len()
+                        && self.data[self.pos] == b'>'
+                        && self.data[self.pos + 1] == b'>'
+                    {
+                        entries.push((key, PdfObj::Null));
+                        self.pos += 2;
+                        let Some(Container::Dict(done, _)) = stack.pop() else {
+                            unreachable!()
+                        };
+                        finish_value!(PdfObj::Dict(crate::pdf::object::PdfDict::new(done)));
+                        continue;
+                    }
+                    let Some(vb) = self.peek() else {
+                        return Err(PdfError::Syntax(
+                            "unexpected EOF while parsing object".into(),
+                        ));
+                    };
+                    if vb == b'<'
+                        && self.pos + 1 < self.data.len()
+                        && self.data[self.pos + 1] == b'<'
+                    {
+                        if initial_depth + cur_stack_len + 1 > MAX_PARSE_DEPTH {
+                            return Err(PdfError::Limit("object nesting depth exceeded".into()));
+                        }
+                        *pending_key = Some(key);
+                        self.pos += 2;
+                        stack.push(Container::Dict(Vec::new(), None));
+                    } else if vb == b'[' {
+                        if initial_depth + cur_stack_len + 1 > MAX_PARSE_DEPTH {
+                            return Err(PdfError::Limit("object nesting depth exceeded".into()));
+                        }
+                        *pending_key = Some(key);
+                        self.pos += 1;
+                        stack.push(Container::Array(Vec::new()));
+                    } else {
+                        let val = self.parse_scalar_obj()?;
+                        entries.push((key, val));
+                    }
+                }
+            }
+        }
+    }
+
+    fn parse_scalar_obj(&mut self) -> Result<PdfObj> {
         let b = match self.peek() {
             Some(b) => b,
             None => return Err(PdfError::Syntax("unexpected EOF while parsing object".into())),
         };
-
         match b {
             b'/' => Ok(PdfObj::Name(self.read_name()?)),
             b'(' => Ok(PdfObj::Str(self.read_literal_string()?)),
-            b'<' => {
-                if self.pos + 1 < self.data.len() && self.data[self.pos + 1] == b'<' {
-                    self.parse_dict(depth + 1)
-                } else {
-                    Ok(PdfObj::Str(self.read_hex_string()?))
-                }
-            }
-            b'[' => self.parse_array(depth + 1),
+            b'<' => Ok(PdfObj::Str(self.read_hex_string()?)),
             b']' | b'>' => Err(PdfError::Syntax(format!(
                 "unexpected delimiter '{}'",
                 b as char
@@ -340,84 +528,6 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn parse_array(&mut self, depth: usize) -> Result<PdfObj> {
-        self.pos += 1; // skip '['
-        let mut items = Vec::new();
-        loop {
-            self.skip_ws_and_comments();
-            match self.peek() {
-                None => break,
-                Some(b']') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => {
-                    if items.len() >= MAX_ARRAY_LEN {
-                        return Err(PdfError::Limit("array length limit exceeded".into()));
-                    }
-                    let before = self.pos;
-                    match self.parse_obj_depth(depth) {
-                        Ok(obj) => items.push(obj),
-                        Err(PdfError::Syntax(_)) => {
-                            // Tolerate stray operator keywords inside broken PDF arrays (e.g. `[(A) 0.0 Tc -250 (B)] TJ`)
-                            if self.pos == before {
-                                let _ = self.read_word();
-                                if self.pos == before {
-                                    self.pos += 1;
-                                }
-                            }
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-        }
-        Ok(PdfObj::Array(items))
-    }
-
-    fn parse_dict(&mut self, depth: usize) -> Result<PdfObj> {
-        self.pos += 2; // skip "<<"
-        let mut entries = Vec::new();
-        loop {
-            self.skip_ws_and_comments();
-            if self.pos + 1 < self.data.len()
-                && self.data[self.pos] == b'>'
-                && self.data[self.pos + 1] == b'>'
-            {
-                self.pos += 2;
-                break;
-            }
-            if self.is_eof() {
-                break;
-            }
-            if self.peek() != Some(b'/') {
-                // Skip stray token or delimiter; guarantee forward progress!
-                let before = self.pos;
-                let _ = self.read_word();
-                if self.pos == before {
-                    self.pos += 1;
-                }
-                continue;
-            }
-            if entries.len() >= MAX_DICT_ENTRIES {
-                return Err(PdfError::Limit("dict entry limit exceeded".into()));
-            }
-            let key = self.read_name()?;
-            self.skip_ws_and_comments();
-            if self.pos + 1 < self.data.len()
-                && self.data[self.pos] == b'>'
-                && self.data[self.pos + 1] == b'>'
-            {
-                entries.push((key, PdfObj::Null));
-                self.pos += 2;
-                break;
-            }
-            let val = self.parse_obj_depth(depth)?;
-            entries.push((key, val));
-        }
-        Ok(PdfObj::Dict(crate::pdf::object::PdfDict::new(entries)))
-    }
-
     /// Parse an indirect object `N G obj <obj> [stream ... endstream] endobj`.
     /// `resolve_len` is an optional callback to resolve an indirect `/Length` reference safely.
     pub fn parse_indirect_obj<F>(&mut self, resolve_len: F) -> Result<(u32, u16, PdfObj)>
@@ -451,35 +561,28 @@ impl<'a> Lexer<'a> {
             return Ok((obj_num, gen_num, PdfObj::Null));
         }
 
-        // Try normal object parse first (`A2-MEDIO-26`: never misclassify valid `(</...)` strings as broken `<<`).
-        let saved_obj_pos = self.pos;
-        let mut obj = match self.parse_obj() {
-            Ok(o) => o,
-            Err(orig_err) => {
-                // Recover single corrupted first byte of `<<` dict opener (e.g. `E< /CF ...` in PDFBOX-4352-0)
-                if saved_obj_pos + 3 < self.data.len()
-                    && self.data[saved_obj_pos] != b'<'
-                    && self.data[saved_obj_pos + 1] == b'<'
-                {
-                    let mut k = saved_obj_pos + 2;
-                    while k < self.data.len() && is_whitespace(self.data[k]) {
-                        k += 1;
-                    }
-                    if k < self.data.len() && self.data[k] == b'/' {
-                        self.pos = saved_obj_pos + 2;
-                        let o = self.parse_dict(1)?;
-                        return Ok((obj_num, gen_num, o));
-                    }
-                }
-                return Err(orig_err);
-            }
-        };
+        let mut obj = self.parse_obj()?;
         self.skip_ws_and_comments();
 
         if let PdfObj::Dict(dict) = obj {
             let after_dict = self.pos;
             let kw = self.read_word();
             if kw == b"stream" {
+                // Resolve /Length first (before consuming EOL) so we can disambiguate corrupted
+                // 3-byte `stream\r\r\n` line endings cleanly (`4872903.pdf`).
+                let raw_declared_len: Option<usize> = match dict.get(b"Length") {
+                    Some(PdfObj::Int(n)) if *n >= 0 => Some(*n as usize),
+                    Some(PdfObj::Ref(rn, rg)) => {
+                        if *rn == obj_num {
+                            // Self-referential /Length (hostile `longitud_propia`)
+                            None
+                        } else {
+                            resolve_len(*rn, *rg).filter(|&v| v >= 0).map(|v| v as usize)
+                        }
+                    }
+                    _ => None,
+                };
+
                 // ISO 32000 §7.3.8.1: skip optional spaces/tabs before EOL (`A2-BAJO-11`), then CRLF/LF/CR
                 let mut sp = self.pos;
                 while sp < self.data.len() && (self.data[sp] == b' ' || self.data[sp] == b'\t') {
@@ -489,31 +592,37 @@ impl<'a> Lexer<'a> {
                     self.pos = sp;
                 }
                 if self.pos < self.data.len() && self.data[self.pos] == b'\r' {
-                    self.pos += 1;
-                    if self.pos < self.data.len() && self.data[self.pos] == b'\n' {
+                    if self.pos + 2 < self.data.len()
+                        && self.data[self.pos + 1] == b'\r'
+                        && self.data[self.pos + 2] == b'\n'
+                    {
+                        let prefer_3 = match raw_declared_len {
+                            Some(dl) => {
+                                let p1 = self.pos.saturating_add(1).saturating_add(dl);
+                                let p3 = self.pos.saturating_add(3).saturating_add(dl);
+                                let ok1 = p1 <= self.data.len() && check_endstream_near(self.data, p1);
+                                let ok3 = p3 <= self.data.len() && check_endstream_near(self.data, p3);
+                                ok3 || !ok1
+                            }
+                            None => true,
+                        };
+                        if prefer_3 {
+                            self.pos += 3;
+                        } else {
+                            self.pos += 1;
+                        }
+                    } else {
                         self.pos += 1;
+                        if self.pos < self.data.len() && self.data[self.pos] == b'\n' {
+                            self.pos += 1;
+                        }
                     }
                 } else if self.pos < self.data.len() && self.data[self.pos] == b'\n' {
                     self.pos += 1;
                 }
                 let data_offset = self.pos;
                 let max_avail = self.data.len().saturating_sub(data_offset);
-
-                // Resolve /Length safely (clamped to actual remaining bytes in file!)
-                let declared_len: Option<usize> = match dict.get(b"Length") {
-                    Some(PdfObj::Int(n)) if *n >= 0 => Some((*n as usize).min(max_avail)),
-                    Some(PdfObj::Ref(rn, rg)) => {
-                        if *rn == obj_num {
-                            // Self-referential /Length (hostile `longitud_propia`)
-                            None
-                        } else {
-                            resolve_len(*rn, *rg)
-                                .filter(|&v| v >= 0)
-                                .map(|v| (v as usize).min(max_avail))
-                        }
-                    }
-                    _ => None,
-                };
+                let declared_len: Option<usize> = raw_declared_len.map(|dl| dl.min(max_avail));
 
                 let data_len = match declared_len {
                     Some(dl) => {

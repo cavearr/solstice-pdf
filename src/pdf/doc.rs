@@ -15,7 +15,7 @@ use crate::pdf::lexer::{parse_i64_strict, Lexer};
 use crate::pdf::object::{dict_get, PdfDict, PdfObj, PdfStream};
 use crate::pdf::xref::{XRefEntry, XRefTable};
 
-const MAX_RESOLVE_DEPTH: usize = 64;
+const MAX_RESOLVE_DEPTH: usize = 1024;
 const MAX_PAGE_TREE_STEPS: usize = 2_500_000;
 const MAX_OBJSTM_CACHE_BYTES: usize = 512 * 1024 * 1024;
 const MAX_OBJ_CACHE_BYTES: usize = 256 * 1024 * 1024;
@@ -126,6 +126,8 @@ pub struct Document {
     /// Cached parsed `PdfFunction`s by indirect object number (`Arc`-backed O(1) clone).
     fn_cache: RwLock<HashMap<u32, crate::function::PdfFunction>>,
     fn_cache_bytes: AtomicUsize,
+    /// Lazy recovered XRef table built on-demand if a late `InUse` entry has a shifted/corrupt offset.
+    fallback_xref: RwLock<Option<XRefTable>>,
 }
 
 impl Document {
@@ -161,6 +163,7 @@ impl Document {
             oc_visible_cache: RwLock::new(HashMap::new()),
             fn_cache: RwLock::new(HashMap::new()),
             fn_cache_bytes: AtomicUsize::new(0),
+            fallback_xref: RwLock::new(None),
         };
 
         // Initialize security handler if /Encrypt is present
@@ -168,25 +171,34 @@ impl Document {
         if let Some(enc_ref_or_dict) = encrypt_entry {
             if !enc_ref_or_dict.is_null() {
                 let enc_obj_num = enc_ref_or_dict.as_ref().map(|(n, _)| n);
-                let enc_dict = doc.resolve(&enc_ref_or_dict)?;
-                let file_id_0 = match dict_get(&doc.xref.trailer, b"ID").cloned() {
-                    Some(id_obj) => {
-                        let resolved = doc.resolve(&id_obj)?;
-                        resolved
-                            .as_array()
-                            .and_then(|a| a.first())
-                            .and_then(|o| o.as_str())
-                            .map(|s| s.to_vec())
-                            .unwrap_or_default()
+                // Ignore syntactically corrupted `/Encrypt` objects (e.g. `E< /CF ...` in
+                // `PDFBOX-4352-0.pdf`) so the document still opens like PDFium/MuPDF/PDFKit/Poppler,
+                // while enforcing `SecurityHandler::from_encrypt_dict` on valid `/Encrypt` dicts!
+                if let Ok(enc_dict) = doc.resolve(&enc_ref_or_dict) {
+                    if enc_dict.as_dict().is_some() {
+                        let file_id_0 = match dict_get(&doc.xref.trailer, b"ID").cloned() {
+                            Some(id_obj) => doc
+                                .resolve(&id_obj)
+                                .ok()
+                                .and_then(|resolved| {
+                                    resolved
+                                        .as_array()
+                                        .and_then(|a| a.first())
+                                        .and_then(|o| o.as_str())
+                                        .map(|s| s.to_vec())
+                                })
+                                .unwrap_or_default(),
+                            None => Vec::new(),
+                        };
+                        let enc_dict = doc.resolve_encrypt_dict(&enc_dict);
+                        let sec =
+                            SecurityHandler::from_encrypt_dict(&enc_dict, &file_id_0, enc_obj_num)?;
+                        doc.security = Some(sec);
+                        // Clear any objects cached before decryption was initialized
+                        doc.obj_cache.write().unwrap().clear();
+                        doc.obj_cache_bytes.store(0, Ordering::Relaxed);
                     }
-                    None => Vec::new(),
-                };
-                let enc_dict = doc.resolve_encrypt_dict(&enc_dict);
-                let sec = SecurityHandler::from_encrypt_dict(&enc_dict, &file_id_0, enc_obj_num)?;
-                doc.security = Some(sec);
-                // Clear any objects cached before decryption was initialized
-                doc.obj_cache.write().unwrap().clear();
-                doc.obj_cache_bytes.store(0, Ordering::Relaxed);
+                }
             }
         }
 
@@ -306,6 +318,13 @@ impl Document {
 
     /// Evaluate whether an OCG or OCMD dictionary (or indirect reference to one) is visible.
     pub fn is_oc_visible(&self, obj: &PdfObj) -> bool {
+        let is_ocmd_dict = |d: &PdfObj| -> bool {
+            let typ_is_ocmd = d
+                .dict_get(b"Type")
+                .and_then(|o| self.resolve(o).ok())
+                .map_or(false, |ro| ro.as_name() == Some(b"OCMD"));
+            typ_is_ocmd || d.dict_get(b"VE").is_some() || d.dict_get(b"OCGs").is_some()
+        };
         if let Some((n, _)) = obj.as_ref() {
             if let Some(&cached) = self.oc_visible_cache.read().unwrap().get(&n) {
                 return cached;
@@ -313,8 +332,7 @@ impl Document {
             let Ok(resolved) = self.get_object(n) else {
                 return true;
             };
-            let typ = resolved.dict_get(b"Type").and_then(|o| o.as_name());
-            let vis = if typ == Some(b"OCMD") {
+            let vis = if is_ocmd_dict(&resolved) {
                 self.eval_ocmd(&resolved)
             } else {
                 self.is_ocg_visible(n)
@@ -325,7 +343,7 @@ impl Document {
             }
             return vis;
         }
-        if obj.dict_get(b"Type").and_then(|o| o.as_name()) == Some(b"OCMD") {
+        if is_ocmd_dict(obj) {
             return self.eval_ocmd(obj);
         }
         true
@@ -382,13 +400,16 @@ impl Document {
         // it takes precedence over `/OCGs` and `/P`.
         if let Some(ve_raw) = dict.dict_get(b"VE") {
             let mut memo: HashMap<u32, bool> = HashMap::new();
-            let mut budget: usize = 16_384;
+            let mut budget: usize = 65_536;
             if let Some(vis) = self.eval_ve(ve_raw, 0, &mut memo, &mut budget) {
                 return vis;
             }
         }
-        let policy = dict
+        let policy_obj = dict
             .dict_get(b"P")
+            .and_then(|o| self.resolve(o).ok());
+        let policy = policy_obj
+            .as_ref()
             .and_then(|o| o.as_name())
             .unwrap_or(b"AnyOn");
         let Some(ocgs_raw) = dict.dict_get(b"OCGs") else {
@@ -432,7 +453,8 @@ impl Document {
 
     /// Evaluate an ISO 32000-1 §8.11.2.2 Table 97 `/VE` (Visibility Expression) array:
     /// `[/And ...]`, `[/Or ...]`, `[/Not expr]`, with indirect OCG refs or nested `/VE` arrays.
-    /// Bounded by recursion depth, node budget, and indirect-object memoization against DAG bombs (`ve_ramas`).
+    /// Iterative `/Not` unwinding handles arbitrarily deep unary negation chains (`ocmd_not_65`/`66`+)
+    /// in O(1) stack frames while preserving node budget and indirect-object memoization (`ve_ramas`).
     fn eval_ve(
         &self,
         obj: &PdfObj,
@@ -440,32 +462,106 @@ impl Document {
         memo: &mut HashMap<u32, bool>,
         budget: &mut usize,
     ) -> Option<bool> {
-        if depth > 64 || *budget == 0 {
+        const MAX_VE_DEPTH: usize = if cfg!(target_arch = "wasm32") { 256 } else { 1024 };
+        if depth > MAX_VE_DEPTH || *budget == 0 {
             return None;
         }
-        *budget -= 1;
+        let mut invert = false;
+        let mut owned_holder: Option<Arc<PdfObj>>;
+        let mut cur: &PdfObj = obj;
+        let mut not_refs: Vec<(u32, bool)> = Vec::new();
+        let mut seen_not: HashSet<u32> = HashSet::new();
 
-        if let Some((n, _)) = obj.as_ref() {
-            if let Some(&cached) = memo.get(&n) {
-                return Some(cached);
+        loop {
+            if *budget == 0 {
+                return None;
             }
-            let Ok(resolved) = self.get_object(n) else {
-                return Some(true);
-            };
-            let res = if resolved.as_array().is_some() {
-                self.eval_ve_array(&resolved, depth, memo, budget)
-            } else {
-                Some(self.is_ocg_visible(n))
-            };
-            if let Some(v) = res {
-                memo.insert(n, v);
+            *budget -= 1;
+
+            if let Some((n, _)) = cur.as_ref() {
+                if let Some(&cached) = memo.get(&n) {
+                    let res = cached ^ invert;
+                    for (rn, inv_at_ref) in not_refs {
+                        memo.insert(rn, res ^ inv_at_ref);
+                    }
+                    return Some(res);
+                }
+                if !seen_not.insert(n) {
+                    return None;
+                }
+                let Ok(resolved) = self.get_object(n) else {
+                    let res = true ^ invert;
+                    for (rn, inv_at_ref) in not_refs {
+                        memo.insert(rn, res ^ inv_at_ref);
+                    }
+                    return Some(res);
+                };
+                if let Some(arr) = resolved.as_array() {
+                    let is_not = arr
+                        .first()
+                        .and_then(|o| self.resolve(o).ok())
+                        .map_or(false, |ro| ro.as_name() == Some(b"Not"));
+                    if is_not {
+                        not_refs.push((n, invert));
+                        invert = !invert;
+                        if arr.len() >= 2 {
+                            owned_holder = Some(resolved);
+                            cur = &owned_holder.as_ref().unwrap().as_array().unwrap()[1];
+                            continue;
+                        } else {
+                            let res = true ^ invert;
+                            for (rn, inv_at_ref) in not_refs {
+                                memo.insert(rn, res ^ inv_at_ref);
+                            }
+                            return Some(res);
+                        }
+                    }
+                    let inner = self.eval_ve_array(&resolved, depth, memo, budget)?;
+                    memo.insert(n, inner);
+                    let res = inner ^ invert;
+                    for (rn, inv_at_ref) in not_refs {
+                        memo.insert(rn, res ^ inv_at_ref);
+                    }
+                    return Some(res);
+                } else {
+                    let inner = self.is_ocg_visible(n);
+                    memo.insert(n, inner);
+                    let res = inner ^ invert;
+                    for (rn, inv_at_ref) in not_refs {
+                        memo.insert(rn, res ^ inv_at_ref);
+                    }
+                    return Some(res);
+                }
             }
-            return res;
+
+            if let Some(arr) = cur.as_array() {
+                let is_not = arr
+                    .first()
+                    .and_then(|o| self.resolve(o).ok())
+                    .map_or(false, |ro| ro.as_name() == Some(b"Not"));
+                if is_not {
+                    invert = !invert;
+                    if let Some(next_arg) = arr.get(1) {
+                        cur = next_arg;
+                        continue;
+                    } else {
+                        let res = true ^ invert;
+                        for (rn, inv_at_ref) in not_refs {
+                            memo.insert(rn, res ^ inv_at_ref);
+                        }
+                        return Some(res);
+                    }
+                }
+                let inner = self.eval_ve_array(cur, depth, memo, budget)?;
+                let res = inner ^ invert;
+                for (rn, inv_at_ref) in not_refs {
+                    memo.insert(rn, res ^ inv_at_ref);
+                }
+                return Some(res);
+            }
+
+            return None;
         }
-        if obj.as_array().is_some() {
-            return self.eval_ve_array(obj, depth, memo, budget);
-        }
-        None
     }
 
     fn eval_ve_array(
@@ -476,7 +572,8 @@ impl Document {
         budget: &mut usize,
     ) -> Option<bool> {
         let arr = arr_obj.as_array()?;
-        let op = arr.first()?.as_name()?;
+        let op_obj = self.resolve(arr.first()?).ok()?;
+        let op = op_obj.as_name()?;
         match op {
             b"Not" => {
                 if let Some(arg) = arr.get(1) {
@@ -516,30 +613,26 @@ impl Document {
     }
 
     pub fn resolve(&self, obj: &PdfObj) -> Result<PdfObj> {
-        self.resolve_inner(obj, 0, &mut HashSet::new())
-    }
-
-    fn resolve_inner(
-        &self,
-        obj: &PdfObj,
-        depth: usize,
-        seen: &mut HashSet<u32>,
-    ) -> Result<PdfObj> {
-        if depth > MAX_RESOLVE_DEPTH {
-            return Err(PdfError::Limit("indirect reference depth exceeded".into()));
-        }
-        match obj {
-            PdfObj::Ref(n, _) => {
-                if !seen.insert(*n) {
-                    return Err(PdfError::Syntax("circular indirect reference".into()));
-                }
-                let got = self.get_object_inner(*n, seen)?;
-                match &*got {
-                    PdfObj::Ref(_, _) => self.resolve_inner(&got, depth + 1, seen),
-                    _ => Ok((*got).clone()),
-                }
+        let PdfObj::Ref(mut cur_n, _) = *obj else {
+            return Ok(obj.clone());
+        };
+        let mut seen = HashSet::new();
+        let mut depth = 0usize;
+        loop {
+            if depth > MAX_RESOLVE_DEPTH {
+                return Err(PdfError::Limit("indirect reference depth exceeded".into()));
             }
-            other => Ok(other.clone()),
+            if !seen.insert(cur_n) {
+                return Err(PdfError::Syntax("circular indirect reference".into()));
+            }
+            let got = self.get_object_inner(cur_n, &mut seen)?;
+            match &*got {
+                PdfObj::Ref(next_n, _) => {
+                    cur_n = *next_n;
+                    depth += 1;
+                }
+                other => return Ok(other.clone()),
+            }
         }
     }
 
@@ -547,19 +640,41 @@ impl Document {
         self.get_object_inner(obj_num, &mut HashSet::new())
     }
 
-    fn get_object_inner(&self, obj_num: u32, seen: &mut HashSet<u32>) -> Result<Arc<PdfObj>> {
-        if seen.len() >= MAX_RESOLVE_DEPTH {
-            return Err(PdfError::Limit("indirect object resolution depth exceeded".into()));
+    fn lookup_xref_entry(&self, obj_num: u32) -> XRefEntry {
+        if let Some(ref fb) = *self.fallback_xref.read().unwrap() {
+            let e = fb.get(obj_num);
+            if !matches!(e, XRefEntry::Free | XRefEntry::Unset) {
+                return e;
+            }
         }
-        if let Some(cached) = self.obj_cache.read().unwrap().get(&obj_num) {
-            return Ok(Arc::clone(cached));
-        }
-        if self.failed_objs.read().unwrap().contains(&obj_num) {
-            return Err(PdfError::Syntax("cached invalid object".into()));
-        }
+        self.xref.get(obj_num)
+    }
 
-        let entry = self.xref.get(obj_num);
-        let parsed_res: Result<PdfObj> = match entry {
+    fn ensure_fallback_xref(&self) -> bool {
+        if self.xref.recovered_by_scan {
+            return false;
+        }
+        if self.fallback_xref.read().unwrap().is_some() {
+            return false;
+        }
+        let mut guard = self.fallback_xref.write().unwrap();
+        if guard.is_some() {
+            return true;
+        }
+        let mut fb = XRefTable::new();
+        crate::pdf::xref::recover_xref_scan(self.backing.as_slice(), &mut fb);
+        *guard = Some(fb);
+        self.failed_objs.write().unwrap().clear();
+        true
+    }
+
+    fn parse_entry_obj(
+        &self,
+        obj_num: u32,
+        entry: XRefEntry,
+        seen: &mut HashSet<u32>,
+    ) -> Result<PdfObj> {
+        match entry {
             XRefEntry::Free | XRefEntry::Unset => Ok(PdfObj::Null),
             XRefEntry::InUse { offset, gen_num: _ } => {
                 let off = offset as usize;
@@ -569,24 +684,29 @@ impl Document {
                 } else {
                     let mut lex = Lexer::new(data, off);
                     lex.parse_indirect_obj(|rn, _rg| {
-                        if rn == obj_num || seen.contains(&rn) || seen.len() >= MAX_RESOLVE_DEPTH {
+                        // Indirect stream `/Length` resolves to an integer (cap chain to <= 32 hops).
+                        if rn == obj_num || seen.contains(&rn) || seen.len() >= 32 {
                             return None;
                         }
                         let mut sub_seen = seen.clone();
                         sub_seen.insert(obj_num);
                         self.get_object_inner(rn, &mut sub_seen)
                             .ok()
+                            .and_then(|obj| self.resolve(&obj).ok())
                             .and_then(|obj| obj.as_i64())
                     })
-                    .map(|(parsed_num, parsed_gen, mut o)| {
+                    .and_then(|(parsed_num, parsed_gen, mut o)| {
+                        if parsed_num != obj_num {
+                            return Err(PdfError::Syntax("mismatched indirect object number".into()));
+                        }
                         if let Some(sec) = &self.security {
                             sec.decrypt_obj(&mut o, parsed_num, parsed_gen);
                         }
-                        o
+                        Ok(o)
                     })
                 }
             }
-            XRefEntry::Compressed { objstm, index } => (|| -> Result<PdfObj> {
+            XRefEntry::Compressed { objstm, index } => {
                 let stm = self.load_objstm(objstm, seen)?;
                 let idx = index as usize;
                 let off_in_stm = if idx < stm.offsets.len() && stm.offsets[idx].0 == obj_num {
@@ -603,8 +723,32 @@ impl Document {
                 }
                 let mut lex = Lexer::new(&stm.data, off_in_stm);
                 lex.parse_obj()
-            })(),
-        };
+            }
+        }
+    }
+
+    fn get_object_inner(&self, obj_num: u32, seen: &mut HashSet<u32>) -> Result<Arc<PdfObj>> {
+        if seen.len() >= MAX_RESOLVE_DEPTH {
+            return Err(PdfError::Limit("indirect object resolution depth exceeded".into()));
+        }
+        if let Some(cached) = self.obj_cache.read().unwrap().get(&obj_num) {
+            return Ok(Arc::clone(cached));
+        }
+        if self.failed_objs.read().unwrap().contains(&obj_num) {
+            return Err(PdfError::Syntax("cached invalid object".into()));
+        }
+
+        let entry = self.lookup_xref_entry(obj_num);
+        let mut parsed_res = self.parse_entry_obj(obj_num, entry, seen);
+        if (parsed_res.is_err() || matches!(entry, XRefEntry::Free | XRefEntry::Unset))
+            && !self.xref.recovered_by_scan
+            && self.fallback_xref.read().unwrap().is_none()
+        {
+            if parsed_res.is_err() && self.ensure_fallback_xref() {
+                let retry_entry = self.lookup_xref_entry(obj_num);
+                parsed_res = self.parse_entry_obj(obj_num, retry_entry, seen);
+            }
+        }
         let obj = match parsed_res {
             Ok(o) => o,
             Err(e) => {
@@ -642,7 +786,10 @@ impl Document {
         if !seen.insert(objstm_num) {
             return Err(PdfError::Syntax("circular ObjStm reference".into()));
         }
-        let entry = self.xref.get(objstm_num);
+        let mut entry = self.lookup_xref_entry(objstm_num);
+        if !matches!(entry, XRefEntry::InUse { .. }) && self.ensure_fallback_xref() {
+            entry = self.lookup_xref_entry(objstm_num);
+        }
         let XRefEntry::InUse { offset, .. } = entry else {
             return Err(PdfError::Syntax("ObjStm not direct in-use object".into()));
         };
@@ -833,7 +980,10 @@ impl Document {
                 let slice = &ids[start..end];
                 let xref = &self.xref;
                 let budget_ref = &preload_budget;
-                scope.spawn(move || {
+                let _ = std::thread::Builder::new()
+                    .name("solstice-obj".into())
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
                     for &objstm_num in slice {
                         let used = budget_ref.load(Ordering::Relaxed);
                         if used >= MAX_PRELOAD_OBJSTM_BYTES {

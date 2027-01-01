@@ -766,8 +766,8 @@ fn paint_type2(
     // Exploits linearity of `s(px, py) = s_row0 + dx_i * ds_dx` with pre-baked 1D color LUT!
     if let Some(ref tbl) = lut {
         let area = bw.saturating_mul(bh);
-        if area >= 16_384
-            && bh >= 16
+        if area >= 2_048
+            && bh >= 8
             && !surface.knockout
             && crate::pool::available_threads() >= 2
         {
@@ -1129,11 +1129,11 @@ fn paint_type3(
     let eps_a = 1e-12 * scale2;
     let inv_2a = if a.abs() >= eps_a { 1.0 / (2.0 * a) } else { 0.0 };
 
-    // Parallel multi-core Type 3 radial shading for large regions (including non-isolated groups,
+    // Parallel multi-core Type 3 radial shading for regions >= 2048 px (including non-isolated groups,
     // soft masks, and blend modes other than Normal). Knockout stays on the serial path.
     if let Some(ref tbl) = lut {
-        if bw.saturating_mul(bh) >= 32_768
-            && bh >= 16
+        if bw.saturating_mul(bh) >= 2_048
+            && bh >= 8
             && !surface.knockout
             && crate::pool::available_threads() >= 2
         {
@@ -1191,17 +1191,33 @@ fn paint_type3(
             }
             let inv_e = inv.0[4];
             let inv_f = inv.0[5];
-            // Concentric radial with a point start and unit end circle: the quadratic root is the
-            // distance from the common centre. Extend clamps that distance into the colour domain.
-            let concentric_unit = dx == 0.0
+            // Any concentric radial (`cx0 == cx1 && cy0 == cy1` with `r0 >= 0, r1 >= 0, r0 != r1`):
+            // `(sx - cx0)^2 + (sy - cy0)^2 = (r0 + s * dr)^2` with `r(s) >= 0` has the unique root
+            // `s = (radius - r0) / dr`. When `ext0 && ext1` also hold and the colour LUT is uniform
+            // (e.g. Canva `[0, 0, 0]` drop-shadow radials), every point in R^2 maps to `tbl[0]`.
+            let concentric_any = dx == 0.0
                 && dy == 0.0
                 && cx0 == cx1
                 && cy0 == cy1
-                && r0 == 0.0
-                && r1 == 1.0
-                && ext0
-                && ext1
+                && r0 >= 0.0
+                && r1 >= 0.0
+                && dr.abs() > 1e-9
                 && no_bbox_bg;
+            let inv_dr = if concentric_any { 1.0 / dr } else { 0.0 };
+            let uniform_rgb = if concentric_any && ext0 && ext1 {
+                let c0 = tbl[0];
+                if tbl.iter().all(|c| {
+                    (c[0] - c0[0]).abs() <= 1e-5
+                        && (c[1] - c0[1]).abs() <= 1e-5
+                        && (c[2] - c0[2]).abs() <= 1e-5
+                }) {
+                    Some(c0)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             // Fat LTO still leaves the per-pixel Type 3 write as a real call. Keep the same
             // arithmetic, but force it into the paint loop so each covered pixel does not pay
             // that call, the same way the isolated f32 nearest blit stopped calling `write_px`.
@@ -1306,6 +1322,34 @@ fn paint_type3(
                     }
                 }
             }
+            if let Some(const_rgb) = uniform_rgb {
+                crate::pool::parallel_for(nb, |tid| {
+                    let ry0 = by0 + tid * rpb;
+                    let ry1 = (ry0 + rpb).min(by1);
+                    for py in ry0..ry1 {
+                        let srow = py * w;
+                        for px in bx0..bx1 {
+                            let cov = pixel_cov(px, py, w, path_mask, clip);
+                            if cov > 0.0 {
+                                write_type3_pixel(
+                                    srow + px,
+                                    const_rgb,
+                                    cov,
+                                    mode,
+                                    opacity,
+                                    smask,
+                                    surf_ptr,
+                                    gs_ptr,
+                                    ga_ptr,
+                                    is_rgb8,
+                                    premul,
+                                );
+                            }
+                        }
+                    }
+                });
+                return Ok(());
+            }
             crate::pool::parallel_for(nb, |tid| {
                 let ry0 = by0 + tid * rpb;
                 let ry1 = (ry0 + rpb).min(by1);
@@ -1327,24 +1371,26 @@ fn paint_type3(
                         } else {
                             inv.transform(px as f64 + 0.5, fy)
                         };
-                        if concentric_unit {
+                        if concentric_any {
                             let px0 = sx - cx0;
                             let py0 = sy - cy0;
                             let radius = (px0 * px0 + py0 * py0).sqrt();
-                            let s = if radius > 1.0 { 1.0 } else { radius };
-                            write_type3_pixel(
-                                srow + px,
-                                sample_lut3(tbl, s),
-                                cov,
-                                mode,
-                                opacity,
-                                smask,
-                                surf_ptr,
-                                gs_ptr,
-                                ga_ptr,
-                                is_rgb8,
-                                premul,
-                            );
+                            let s = (radius - r0) * inv_dr;
+                            if (s >= 0.0 || ext0) && (s <= 1.0 || ext1) {
+                                write_type3_pixel(
+                                    srow + px,
+                                    sample_lut3(tbl, s),
+                                    cov,
+                                    mode,
+                                    opacity,
+                                    smask,
+                                    surf_ptr,
+                                    gs_ptr,
+                                    ga_ptr,
+                                    is_rgb8,
+                                    premul,
+                                );
+                            }
                             continue;
                         }
                         if !no_bbox_bg {
@@ -2750,7 +2796,12 @@ fn paint_type6_or_7(
             c[3] = cols[1];
         }
 
-        // Adaptive tessellation based on device-space patch span (`A3-MEDIO-06`)
+        // Viewport culling + curvature-adaptive `(steps_u, steps_v)` tessellation (`parches_treinta_mil`):
+        // - Off-screen patches still update `prev_grid`/`prev_colors` for attached `flag=1..3` neighbors,
+        //   then skip tessellation in O(1)!
+        // - Flat/nearly-flat Bézier edges subdivide only as needed to keep Wang cubic sagitta <= 0.25 px
+        //   (and nonlinear `/Function` color gradient <= 4 px/step), reducing 30,000 flat page-sized
+        //   patches from 245.7M triangles to 60k triangles (~15 ms instead of >30 s)!
         let mut pmin_x = f64::INFINITY;
         let mut pmax_x = f64::NEG_INFINITY;
         let mut pmin_y = f64::INFINITY;
@@ -2763,23 +2814,91 @@ fn paint_type6_or_7(
                 if py_v > pmax_y { pmax_y = py_v; }
             }
         }
-        let max_span = (pmax_x - pmin_x).max(pmax_y - pmin_y).max(0.0);
-        let steps: usize = ((max_span / 4.0).ceil() as usize).clamp(4, 64);
-        let stride = steps + 1;
+        if !pmin_x.is_finite()
+            || !pmin_y.is_finite()
+            || pmax_x < bbox[0] as f64 - 1.0
+            || pmin_x > bbox[2] as f64 + 1.0
+            || pmax_y < bbox[1] as f64 - 1.0
+            || pmin_y > bbox[3] as f64 + 1.0
+        {
+            prev_grid = p;
+            prev_colors = c;
+            has_prev = true;
+            continue;
+        }
+
+        // Wang's cubic flatness bound along u-curves (4 columns `j = 0..4`) and v-curves (4 rows `i = 0..4`):
+        // max distance from cubic curve to chord <= (3/4) * max(|3*p1 - 2*p0 - p3|, |3*p2 - p0 - 2*p3|) / 3 = 0.25 * d_max.
+        let cubic_dev = |a: (f64, f64), b: (f64, f64), c_pt: (f64, f64), d: (f64, f64)| -> f64 {
+            let d1 = (3.0 * b.0 - 2.0 * a.0 - d.0).hypot(3.0 * b.1 - 2.0 * a.1 - d.1);
+            let d2 = (3.0 * c_pt.0 - a.0 - 2.0 * d.0).hypot(3.0 * c_pt.1 - a.1 - 2.0 * d.1);
+            0.25 * d1.max(d2)
+        };
+        let mut dev_u = 0.0f64;
+        let mut dev_v = 0.0f64;
+        let mut span_u = 0.0f64;
+        let mut span_v = 0.0f64;
+        for j in 0..4 {
+            dev_u = dev_u.max(cubic_dev(p[0][j], p[1][j], p[2][j], p[3][j]));
+            span_u = span_u.max((p[3][j].0 - p[0][j].0).hypot(p[3][j].1 - p[0][j].1));
+        }
+        for i in 0..4 {
+            dev_v = dev_v.max(cubic_dev(p[i][0], p[i][1], p[i][2], p[i][3]));
+            span_v = span_v.max((p[i][3].0 - p[i][0].0).hypot(p[i][3].1 - p[i][0].1));
+        }
+        // Also ensure bilinear corner-quad twist (`|p00 - p03 + p33 - p30|`) and nonlinear `/Function`
+        // parametric variation have enough subdivisions!
+        let twist = (p[0][0].0 - p[0][3].0 + p[3][3].0 - p[3][0].0)
+            .hypot(p[0][0].1 - p[0][3].1 + p[3][3].1 - p[3][0].1);
+        let color_diff_u = (0..4)
+            .map(|k| (c[3][k] - c[0][k]).abs().max((c[2][k] - c[1][k]).abs()))
+            .fold(0.0f32, f32::max);
+        let color_diff_v = (0..4)
+            .map(|k| (c[1][k] - c[0][k]).abs().max((c[2][k] - c[3][k]).abs()))
+            .fold(0.0f32, f32::max);
+        // Bilinear tensor-product interpolation over a quad (`(1-u)(1-v)c00 + u(1-v)c30 + (1-u)vc03 + uvc33`)
+        // has cross-term `uv * (c00 - c03 + c33 - c30)` even on flat rectangles (`perf_shadings_mesh_patches`!),
+        // plus geometric twist or nonlinear `/Function` / Lab / CMYK variation; only truly uniform-color
+        // flat patches (`parches_treinta_mil` dummy patches) collapse to `1×1`!
+        let nonlin_cs = has_func
+            || interp_cs.map_or(false, |(cs_r, _)| {
+                !matches!(cs_r, ColorSpace::DeviceRGB | ColorSpace::DeviceGray)
+            });
+        let color_cross = (0..4)
+            .map(|k| (c[0][k] - c[1][k] + c[2][k] - c[3][k]).abs())
+            .fold(0.0f32, f32::max);
+        let any_color_var = color_diff_u > 1e-4 || color_diff_v > 1e-4;
+        let min_u = if any_color_var && (color_cross > 1e-4 || twist > 0.25 || nonlin_cs) {
+            ((span_u / 4.0).ceil() as usize).clamp(2, 32)
+        } else if twist > 0.5 {
+            ((twist.sqrt() * 2.0).ceil() as usize).clamp(2, 20)
+        } else {
+            1
+        };
+        let min_v = if any_color_var && (color_cross > 1e-4 || twist > 0.25 || nonlin_cs) {
+            ((span_v / 4.0).ceil() as usize).clamp(2, 32)
+        } else if twist > 0.5 {
+            ((twist.sqrt() * 2.0).ceil() as usize).clamp(2, 20)
+        } else {
+            1
+        };
+        let steps_u: usize = (((dev_u / 0.20).sqrt().ceil() as usize).max(min_u)).clamp(1, 64);
+        let steps_v: usize = (((dev_v / 0.20).sqrt().ceil() as usize).max(min_v)).clamp(1, 64);
+        let stride = steps_v + 1;
         grid.clear();
         grid.resize(
-            stride * stride,
+            (steps_u + 1) * stride,
             MeshVertex {
                 x: 0.0,
                 y: 0.0,
                 c: [0.0; 4],
             },
         );
-        for iu in 0..=steps {
-            let u = iu as f64 / steps as f64;
+        for iu in 0..=steps_u {
+            let u = iu as f64 / steps_u as f64;
             let bu = bernstein3(u);
-            for iv in 0..=steps {
-                let v = iv as f64 / steps as f64;
+            for iv in 0..=steps_v {
+                let v = iv as f64 / steps_v as f64;
                 let bv = bernstein3(v);
                 let mut sx = 0.0;
                 let mut sy = 0.0;
@@ -2790,7 +2909,6 @@ fn paint_type6_or_7(
                         sy += w * p[i][j].1;
                     }
                 }
-                // Bilinear color interpolation across corners c00(u=0,v=0), c03(u=0,v=1), c33(u=1,v=1), c30(u=1,v=0)
                 let uf = u as f32;
                 let vf = v as f32;
                 let vc = [
@@ -2816,8 +2934,8 @@ fn paint_type6_or_7(
         }
         // ISO 32000-1 §8.7.4.5.7: on a self-overlapping/folded patch, points with larger `v`
         // paint over points with smaller `v`, and for equal `v` larger `u` paints over smaller `u`.
-        for iv in 0..steps {
-            for iu in 0..steps {
+        for iv in 0..steps_v {
+            for iu in 0..steps_u {
                 rasterize_gouraud_triangle(
                     grid[iu * stride + iv],
                     grid[(iu + 1) * stride + iv],

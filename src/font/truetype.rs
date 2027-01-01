@@ -33,8 +33,10 @@ pub struct TrueTypeFont {
     mac_cmap: HashMap<u8, u16>,
     /// Dedicated Microsoft Symbol (platform 3, encoding 0) cmap if present (`A2-ALTO-11`).
     sym_cmap: HashMap<u8, u16>,
-    /// Glyph name -> GID from `post` Format 2.0 table (used when TrueType omits `cmap`).
-    post_names: HashMap<String, u16>,
+    /// Byte range `(offset, len)` of `post` table, parsed lazily on first `gid_for_name()` call.
+    post_range: Option<(usize, usize)>,
+    /// Lazily populated glyph name -> GID map from `post` Format 2.0 table.
+    post_names: Arc<std::sync::OnceLock<HashMap<String, u16>>>,
     /// Optional CFF table offset if OpenType-CFF (`OTTO`).
     pub cff_range: Option<(usize, usize)>,
     /// Pre-compiled TrueType bytecode VM state for "tricky" CJK fonts (`DFKaiShu`, `PMingLiU`, etc.).
@@ -192,13 +194,8 @@ impl TrueTypeFont {
             }
         }
 
-        let mut post_names = HashMap::new();
-        if let Some(&(post_off, post_len)) = tables.get(b"post") {
-            let end = post_off.saturating_add(post_len).min(data.len());
-            if post_off < end {
-                parse_post_names(&data[post_off..end], &mut post_names);
-            }
-        }
+        let post_range = tables.get(b"post").copied();
+        let post_names = Arc::new(std::sync::OnceLock::new());
 
         let tricky_hint = if crate::font::tt_hint::TrickyHintProgram::is_tricky_font(data, &tables) {
             crate::font::tt_hint::TrickyHintProgram::compile(data, &tables, units_per_em as i32)
@@ -222,6 +219,7 @@ impl TrueTypeFont {
             has_real_unicode_cmap,
             mac_cmap,
             sym_cmap,
+            post_range,
             post_names,
             cff_range,
             tricky_hint,
@@ -229,7 +227,18 @@ impl TrueTypeFont {
     }
 
     pub fn gid_for_name(&self, name: &str) -> Option<u16> {
-        self.post_names.get(name).copied()
+        let map = self.post_names.get_or_init(|| {
+            let mut m = HashMap::new();
+            if let Some((post_off, post_len)) = self.post_range {
+                let data = self.data.as_slice();
+                let end = post_off.saturating_add(post_len).min(data.len());
+                if post_off < end {
+                    parse_post_names(&data[post_off..end], &mut m);
+                }
+            }
+            m
+        });
+        map.get(name).copied()
     }
 
     pub fn gid_for_unicode(&self, cp: u32) -> Option<u16> {
@@ -1042,7 +1051,7 @@ fn parse_cmap(
     if let Some((_, off)) = best_uni {
         parse_cmap_subtable(&cmap[off..], unicode, Some(unicode_ranges));
         if !unicode_ranges.is_empty() {
-            unicode_ranges.sort_unstable_by_key(|&(sc, _, _)| sc);
+            normalize_disjoint_unicode_ranges(unicode_ranges);
         }
     }
     if let Some(off) = mac_sub {
@@ -1067,11 +1076,96 @@ fn parse_cmap(
                     sym.entry(cp as u8).or_insert(gid);
                     mac.entry(cp as u8).or_insert(gid);
                 }
-                unicode.entry(cp).or_insert(gid);
+                if best_uni.is_none() {
+                    unicode.entry(cp).or_insert(gid);
+                }
             }
         }
     }
     best_uni.is_some()
+}
+
+/// Normalize `(sc, ec, sg)` ranges into strictly disjoint ascending intervals so `partition_point`
+/// (`idx - 1`) is 100% exact even when a malformed/subsetted TTF `cmap` contains overlapping segments
+/// (earlier segments in subtable order take precedence, matching standard TTF linear segment scan).
+fn normalize_disjoint_unicode_ranges(ranges: &mut Vec<(u32, u32, u32)>) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    // Fast O(N) check: 99.99% of valid TTF fonts already emit strictly ascending disjoint segments!
+    let mut already_sorted_disjoint = true;
+    for i in 1..ranges.len() {
+        if ranges[i - 1].1 >= ranges[i].0 {
+            already_sorted_disjoint = false;
+            break;
+        }
+    }
+    if already_sorted_disjoint {
+        return;
+    }
+    // Check if merely unsorted without overlaps:
+    let mut tagged: Vec<(u32, u32, u32, usize)> = ranges
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(ord, (sc, ec, sg))| (sc, ec, sg, ord))
+        .collect();
+    tagged.sort_unstable_by_key(|&(sc, _, _, ord)| (sc, ord));
+    let mut has_overlap = false;
+    for i in 1..tagged.len() {
+        if tagged[i - 1].1 >= tagged[i].0 {
+            has_overlap = true;
+            break;
+        }
+    }
+    if !has_overlap {
+        ranges.clear();
+        ranges.extend(tagged.into_iter().map(|(sc, ec, sg, _)| (sc, ec, sg)));
+        return;
+    }
+    // General overlap splitter via boundary event sweep (`O(K log K)`):
+    // Event: `(pos_u64, is_start, ord, sc, sg)`
+    let mut events: Vec<(u64, bool, usize, u32, u32)> = Vec::with_capacity(tagged.len() * 2);
+    for &(sc, ec, sg, ord) in &tagged {
+        events.push((sc as u64, true, ord, sc, sg));
+        events.push((ec as u64 + 1, false, ord, sc, sg));
+    }
+    events.sort_unstable_by_key(|&(pos, is_start, ord, _, _)| (pos, !is_start, ord));
+
+    let mut active: std::collections::BTreeMap<usize, (u32, u32)> =
+        std::collections::BTreeMap::new();
+    let mut out: Vec<(u32, u32, u32)> = Vec::with_capacity(tagged.len());
+    let mut ei = 0usize;
+    while ei < events.len() {
+        let pos = events[ei].0;
+        while ei < events.len() && events[ei].0 == pos {
+            let (_, is_start, ord, sc, sg) = events[ei];
+            if is_start {
+                active.insert(ord, (sc, sg));
+            } else {
+                active.remove(&ord);
+            }
+            ei += 1;
+        }
+        if ei < events.len() {
+            let next_pos = events[ei].0;
+            if next_pos > pos {
+                if let Some((&_, &(asc, asg))) = active.iter().next() {
+                    let seg_lo = pos as u32;
+                    let seg_hi = (next_pos - 1) as u32;
+                    let seg_sg = asg.wrapping_add(seg_lo - asc);
+                    if let Some(last) = out.last_mut() {
+                        if last.1 + 1 == seg_lo && last.2.wrapping_add(seg_lo - last.0) == seg_sg {
+                            last.1 = seg_hi;
+                            continue;
+                        }
+                    }
+                    out.push((seg_lo, seg_hi, seg_sg));
+                }
+            }
+        }
+    }
+    *ranges = out;
 }
 
 fn parse_cmap_subtable(
@@ -1079,7 +1173,7 @@ fn parse_cmap_subtable(
     out: &mut HashMap<u32, u16>,
     mut ranges_out: Option<&mut Vec<(u32, u32, u32)>>,
 ) {
-    const MAX_CMAP_DIRECT_INSERTIONS: usize = 131_072;
+    const MAX_CMAP_DIRECT_INSERTIONS: usize = 1_048_576;
     if sub.len() < 4 {
         return;
     }
@@ -1126,6 +1220,17 @@ fn parse_cmap_subtable(
                 let delta = read_i16(sub, delta_off + s * 2) as i32;
                 let ro_pos = range_off + s * 2;
                 let ro = read_u16(sub, ro_pos) as usize;
+                if ro == 0 {
+                    if let Some(ref mut ranges) = ranges_out {
+                        let sg0 = ((start_c as i32 + delta) & 0xffff) as u32;
+                        let span = end_c - start_c;
+                        // Single O(1) range push when GIDs don't wrap u16 and none is 0!
+                        if sg0 > 0 && sg0 + span <= 0xffff {
+                            ranges.push((start_c, end_c, sg0));
+                            continue;
+                        }
+                    }
+                }
                 for cp in start_c..=end_c {
                     if inserted >= MAX_CMAP_DIRECT_INSERTIONS {
                         return;
@@ -1148,7 +1253,18 @@ fn parse_cmap_subtable(
                         }
                     };
                     if gid != 0 {
-                        out.insert(cp, gid);
+                        if let Some(ref mut ranges) = ranges_out {
+                            if let Some(last) = ranges.last_mut() {
+                                if last.1 + 1 == cp && (last.2 + (cp - last.0)) as u16 == gid {
+                                    last.1 = cp;
+                                    inserted += 1;
+                                    continue;
+                                }
+                            }
+                            ranges.push((cp, cp, gid as u32));
+                        } else {
+                            out.insert(cp, gid);
+                        }
                         inserted += 1;
                     }
                 }
@@ -1172,30 +1288,44 @@ fn parse_cmap_subtable(
             if sub.len() < 16 {
                 return;
             }
-            let ngroups = read_u32(sub, 12) as usize;
-            let mut inserted = 0usize;
-            for g in 0..ngroups.min(131_072) {
-                let Some(p) = 16usize.checked_add(g.saturating_mul(12)) else {
-                    break;
-                };
-                if p.checked_add(12).map_or(true, |e| e > sub.len()) {
-                    break;
-                }
-                let sc = read_u32(sub, p);
-                let ec = read_u32(sub, p + 4).min(0x10FFFF);
-                let sg = read_u32(sub, p + 8);
-                if sc > ec {
-                    continue;
-                }
-                let span = (ec - sc) as usize + 1;
-                if span <= 4096 && inserted + span <= MAX_CMAP_DIRECT_INSERTIONS {
-                    for d in 0..=(ec - sc) {
-                        out.insert(sc + d, (sg.wrapping_add(d)) as u16);
+            let ngroups = (read_u32(sub, 12) as usize).min(262_144);
+            if let Some(ref mut ranges) = ranges_out {
+                ranges.reserve(ngroups.min(65_536));
+                for g in 0..ngroups {
+                    let Some(p) = 16usize.checked_add(g.saturating_mul(12)) else {
+                        break;
+                    };
+                    if p.checked_add(12).map_or(true, |e| e > sub.len()) {
+                        break;
                     }
-                    inserted += span;
-                } else if let Some(ref mut ranges) = ranges_out {
-                    if ranges.len() < 131_072 {
+                    let sc = read_u32(sub, p);
+                    let ec = read_u32(sub, p + 4).min(0x10FFFF);
+                    let sg = read_u32(sub, p + 8);
+                    if sc <= ec {
                         ranges.push((sc, ec, sg));
+                    }
+                }
+            } else {
+                let mut inserted = 0usize;
+                for g in 0..ngroups {
+                    let Some(p) = 16usize.checked_add(g.saturating_mul(12)) else {
+                        break;
+                    };
+                    if p.checked_add(12).map_or(true, |e| e > sub.len()) {
+                        break;
+                    }
+                    let sc = read_u32(sub, p);
+                    let ec = read_u32(sub, p + 4).min(0x10FFFF);
+                    let sg = read_u32(sub, p + 8);
+                    if sc > ec {
+                        continue;
+                    }
+                    let span = (ec - sc) as usize + 1;
+                    if inserted + span <= MAX_CMAP_DIRECT_INSERTIONS {
+                        for d in 0..=(ec - sc) {
+                            out.insert(sc + d, (sg.wrapping_add(d)) as u16);
+                        }
+                        inserted += span;
                     }
                 }
             }

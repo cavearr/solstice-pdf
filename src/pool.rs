@@ -116,11 +116,17 @@ fn ensure_workers() -> &'static PoolInner {
         let mut spawned = 0usize;
         for _ in 1..pool.n_threads {
             let p: &'static PoolInner = pool;
-            if std::thread::Builder::new()
+            let spawned_ok = std::thread::Builder::new()
                 .name("solstice-w".into())
+                .stack_size(16 * 1024 * 1024)
                 .spawn(move || worker_loop(p))
-                .is_ok()
-            {
+                .or_else(|_| {
+                    std::thread::Builder::new()
+                        .name("solstice-w".into())
+                        .spawn(move || worker_loop(p))
+                })
+                .is_ok();
+            if spawned_ok {
                 spawned += 1;
             }
         }

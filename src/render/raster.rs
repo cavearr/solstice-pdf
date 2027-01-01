@@ -34,11 +34,18 @@ pub struct CoverageMask {
 /// page by page on first touch: with the sweep down to a plain fill, that was most of what a
 /// page-sized clip cost.
 static COVERAGE_POOL: std::sync::Mutex<Vec<Vec<f32>>> = std::sync::Mutex::new(Vec::new());
-const COVERAGE_POOL_MIN: usize = 256 * 1024;
+pub(crate) const COVERAGE_POOL_MIN: usize = 16 * 1024;
+#[cfg(target_arch = "wasm32")]
+const COVERAGE_POOL_MAX_TOTAL: usize = 8 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
 const COVERAGE_POOL_MAX_TOTAL: usize = 32 * 1024 * 1024;
+#[cfg(target_arch = "wasm32")]
+const COVERAGE_POOL_MAX_LEN: usize = 4;
+#[cfg(not(target_arch = "wasm32"))]
+const COVERAGE_POOL_MAX_LEN: usize = 12;
 
 /// A buffer of `len` values with unspecified contents (the caller writes every one).
-fn take_coverage_buffer(len: usize) -> Vec<f32> {
+pub(crate) fn take_coverage_buffer(len: usize) -> Vec<f32> {
     if len >= COVERAGE_POOL_MIN {
         let mut pool = COVERAGE_POOL.lock().unwrap_or_else(|e| e.into_inner());
         // The smallest one that fits, unless it is far too large for the job.
@@ -68,15 +75,24 @@ fn take_coverage_buffer(len: usize) -> Vec<f32> {
 }
 
 /// Hands a coverage buffer back for `take_coverage_buffer` to reuse (small ones are just freed).
-pub(crate) fn recycle_coverage_buffer(v: Vec<f32>) {
+pub(crate) fn recycle_coverage_buffer(mut v: Vec<f32>) {
     if v.capacity() < COVERAGE_POOL_MIN {
         return;
     }
+    unsafe {
+        v.set_len(0);
+    }
     let mut pool = COVERAGE_POOL.lock().unwrap_or_else(|e| e.into_inner());
     let held: usize = pool.iter().map(|b| b.capacity()).sum();
-    if pool.len() < 4 && held + v.capacity() <= COVERAGE_POOL_MAX_TOTAL {
+    if pool.len() < COVERAGE_POOL_MAX_LEN && held + v.capacity() <= COVERAGE_POOL_MAX_TOTAL {
         pool.push(v);
     }
+}
+
+pub(crate) fn clear_coverage_pool() {
+    let mut pool = COVERAGE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.clear();
+    pool.shrink_to_fit();
 }
 
 impl Drop for CoverageMask {
@@ -886,12 +902,16 @@ fn rasterize_exact_union_pass(
     // thousands of edges piles up slivers far thinner than a pixel, where the integral across the
     // row is the whole answer: it gets as many lines (16 or 8) as fit in a bounded number of
     // crossings (one per edge and scanline it spans).
-    const MAX_CROSSINGS: f64 = 2.5e9;
+    const MAX_CROSSINGS: f64 = 8.5e9;
     let sub: usize = if bw.saturating_mul(bh) <= 65_536 && edges.len() <= 32_768 {
         16
     } else if edges.len() >= 100_000 {
         let row_crossings: f64 = edges.iter().map(|e| (e.y1 - e.y0).max(0.0)).sum();
-        if row_crossings * 16.0 <= MAX_CROSSINGS {
+        if row_crossings * 48.0 <= MAX_CROSSINGS {
+            48
+        } else if row_crossings * 32.0 <= MAX_CROSSINGS {
+            32
+        } else if row_crossings * 16.0 <= MAX_CROSSINGS {
             16
         } else if row_crossings * 8.0 <= MAX_CROSSINGS {
             8
@@ -908,9 +928,9 @@ fn rasterize_exact_union_pass(
     const FIXED_SCALE: f64 = 32_767.0;
     const INV_FIXED_F32: f32 = 1.0 / 32_767.0;
 
-    let do_par = bw.saturating_mul(bh) >= 16_384 || edges.len() >= 2_048;
+    let do_par = bw.saturating_mul(bh) >= 2_048 || edges.len() >= 512;
     let n_threads = if do_par {
-        crate::pool::available_threads().min((bh / 8).max(1))
+        crate::pool::available_threads().min((bh / 4).max(1))
     } else {
         1
     };
@@ -973,7 +993,7 @@ fn rasterize_exact_union_pass(
         let mut full_dx: Vec<f64> = Vec::with_capacity(edge_cap);
         let mut full_dir: Vec<u16> = Vec::with_capacity(edge_cap);
         let mut part_edges: Vec<ExactEdge> = Vec::with_capacity(edge_cap.min(512));
-        let mut part_by_s: [Vec<u32>; 16] = std::array::from_fn(|_| Vec::new());
+        let mut part_by_s: [Vec<u32>; 48] = std::array::from_fn(|_| Vec::new());
 
         let mut col_counts: Vec<u32> = vec![0; bw];
         let mut col_offs: Vec<usize> = vec![0; bw + 1];
@@ -1242,7 +1262,7 @@ fn box_smooth_5x5(src: &[f32], w: usize, h: usize) -> Vec<f32> {
             }
         }
     };
-    let do_par = total >= 32_768 && h >= 16 && crate::pool::available_threads() >= 2;
+    let do_par = total >= 4_096 && h >= 8 && crate::pool::available_threads() >= 2;
     let rpb = if do_par {
         (h + crate::pool::available_threads() - 1) / crate::pool::available_threads()
     } else {
@@ -1364,7 +1384,7 @@ fn rasterize_exact_union_parallel(
         }
     }
 
-    let use_dual_axis = bw.saturating_mul(bh) >= 256;
+    let use_dual_axis = true;
     let (mean_h, var_h) = rasterize_exact_union_pass(&h_edges, bx0, by0, bw, bh, rule, use_dual_axis);
 
     let cov = if use_dual_axis {
@@ -2246,6 +2266,7 @@ pub fn flush_clip_pending_fill(
     }
 
     surface.promote_to_f32();
+    surface.mark_dirty_rows(y0, y1);
     let premul = surface.premul;
 
     for y in y0..y1 {

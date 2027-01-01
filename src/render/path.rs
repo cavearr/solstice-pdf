@@ -333,7 +333,7 @@ fn flatten_cubic(
     // to `+Inf`/`NaN` and would otherwise force 2^12 = 4096 subdivisions per curve.
     let max_coord = p0.0.abs().max(p0.1.abs()).max(p1.0.abs()).max(p1.1.abs())
         .max(p2.0.abs()).max(p2.1.abs()).max(p3.0.abs()).max(p3.1.abs());
-    let max_depth = if max_coord > 1e6 { 3 } else { 12 };
+    let max_depth = if max_coord > 1e9 { 6 } else { 16 };
     if depth >= max_depth
         || !p0.0.is_finite()
         || !p0.1.is_finite()
@@ -413,7 +413,8 @@ fn clip_segment_to_bbox(
     Some((t0, t1))
 }
 
-/// Locate `(index, dash_remaining, is_on)` at an arbitrary arc-length offset `phase` along `pat`.
+/// Locate `(index, dash_remaining, is_on)` at an arbitrary arc-length offset `phase` along `pat`,
+/// advancing past any zero-length OFF gaps so `dash_rem` is never `0.0` while `!is_on`.
 #[inline]
 fn locate_dash_state(pat: &[f64], period: f64, phase: f64) -> (usize, f64, bool) {
     let mut rem = phase.rem_euclid(period);
@@ -425,8 +426,64 @@ fn locate_dash_state(pat: &[f64], period: f64, phase: f64) -> (usize, f64, bool)
         rem -= pat[idx];
         idx += 1;
     }
-    let dash_rem = (pat[idx] - rem).max(0.0);
-    (idx, dash_rem, (idx & 1) == 0)
+    let mut dash_rem = (pat[idx] - rem).max(0.0);
+    let mut is_on = (idx & 1) == 0;
+    let mut guard = 0usize;
+    while !is_on && dash_rem <= 1e-12 && guard < pat.len() {
+        idx = (idx + 1) % pat.len();
+        is_on = (idx & 1) == 0;
+        dash_rem = pat[idx];
+        guard += 1;
+    }
+    (idx, dash_rem, is_on)
+}
+
+/// Integrate exact ON fraction along `[phase0, phase0 + len]` for short subpaths under a subpixel
+/// dash period (`guiones_empiezan`: ISO 32000-1 §8.4.3.6 resets dash phase on every subpath!).
+#[inline]
+fn exact_short_subpath_duty(
+    pat: &[f64],
+    period: f64,
+    phase0: f64,
+    len: f64,
+    line_cap: u8,
+    lw_px: f64,
+) -> f32 {
+    if len <= 1e-12 {
+        let (_, _, is_on) = locate_dash_state(pat, period, phase0);
+        return if is_on { 1.0 } else { 0.0 };
+    }
+    let cap_ext = if line_cap == 1 || line_cap == 2 { lw_px } else { 0.0 };
+    let full_periods = (len / period).floor();
+    let rem_len = len - full_periods * period;
+    let eff_on_period: f64 = if cap_ext > 0.0 {
+        let eff_off: f64 = pat.iter().skip(1).step_by(2).map(|&g| (g - cap_ext).max(0.0)).sum();
+        (period - eff_off).clamp(0.0, period)
+    } else {
+        pat.iter().step_by(2).sum()
+    };
+    let mut on_total = full_periods * eff_on_period;
+    let mut left = rem_len;
+    let (mut idx, mut drem, mut is_on) = locate_dash_state(pat, period, phase0);
+    let mut steps = 0usize;
+    while left > 1e-15 && steps <= pat.len() * 2 + 2 {
+        steps += 1;
+        if drem <= 1e-15 {
+            idx = (idx + 1) % pat.len();
+            is_on = (idx & 1) == 0;
+            drem = pat[idx];
+            continue;
+        }
+        let take = left.min(drem);
+        if is_on {
+            on_total += take;
+        } else if cap_ext > 0.0 {
+            on_total += take.min(cap_ext);
+        }
+        left -= take;
+        drem -= take;
+    }
+    (on_total / len).clamp(0.0, 1.0) as f32
 }
 
 /// Zero-allocation reusable dasher with exact Liang-Barsky viewport clipping and O(1) modular
@@ -481,11 +538,12 @@ pub fn dash_subpaths_into(
         out.clear();
         return (true, 0.0);
     }
+    let init_phase = (dash_phase * scale).rem_euclid(period);
+    let init_phase = if init_phase.is_finite() { init_phase } else { 0.0 };
+
     let on_sum: f64 = pat.iter().step_by(2).sum();
     if period < 0.25 {
-        let duty = if line_cap == 1 || line_cap == 2 {
-            // Round/projecting square caps extend each dash by `line_width_px / 2` on both ends,
-            // closing gaps shorter than `line_width_px` into a solid stroke (ISO 32000 §8.4.3.3/§8.4.3.6).
+        let asymp_duty = if line_cap == 1 || line_cap == 2 {
             let eff_off: f64 = pat
                 .iter()
                 .skip(1)
@@ -496,15 +554,44 @@ pub fn dash_subpaths_into(
         } else {
             (on_sum / period).clamp(0.0, 1.0) as f32
         };
+        let mut total_len = 0.0f64;
+        let mut weighted_duty = 0.0f64;
+        let mut has_short = false;
+        for sp in subpaths {
+            let n = sp.pts.len();
+            if n < 2 {
+                continue;
+            }
+            let sc = if sp.closed { n } else { n - 1 };
+            let mut slen = 0.0f64;
+            for i in 0..sc {
+                let a = sp.pts[i];
+                let b = sp.pts[(i + 1) % n];
+                let l = (b.0 - a.0).hypot(b.1 - a.1);
+                if l.is_finite() {
+                    slen += l;
+                }
+            }
+            if slen < 8.0 * period {
+                has_short = true;
+                let sd = exact_short_subpath_duty(pat, period, init_phase, slen, line_cap, line_width_px) as f64;
+                weighted_duty += slen * sd;
+            } else {
+                weighted_duty += slen * (asymp_duty as f64);
+            }
+            total_len += slen;
+        }
+        let duty = if has_short && total_len > 1e-12 {
+            (weighted_duty / total_len).clamp(0.0, 1.0) as f32
+        } else {
+            asymp_duty
+        };
         out.clear();
         return (false, duty);
     }
 
-    let init_phase = (dash_phase * scale).rem_euclid(period);
-    let init_phase = if init_phase.is_finite() { init_phase } else { 0.0 };
-
     let mut used = 0usize;
-    const MAX_DASHES: usize = 2_000_000;
+    const MAX_DASHES: usize = 8_000_000;
     let push_dash = |pts_src: &[(f64, f64)], closed: bool, out: &mut Vec<Subpath>, used: &mut usize| {
         if *used >= MAX_DASHES {
             return;
@@ -539,6 +626,10 @@ pub fn dash_subpaths_into(
         }
         let seg_count = if sp.closed { sp.pts.len() } else { sp.pts.len() - 1 };
         let mut any_nonzero_seg = false;
+        let sp_first_dash_idx = used;
+        let sp_started_on_nonzero = is_on && dash_rem > 1e-12;
+        let mut sp_had_off_gap = !sp_started_on_nonzero;
+        let mut sp_ended_in_continuous_on = false;
         cur_pts.clear();
 
         for s in 0..seg_count {
@@ -562,6 +653,7 @@ pub fn dash_subpaths_into(
                             push_dash(&cur_pts, false, out, &mut used);
                             cur_pts.clear();
                         }
+                        sp_had_off_gap = true;
                         arc_phase = (arc_phase + seg_len).rem_euclid(period);
                         let st = locate_dash_state(pat, period, arc_phase);
                         idx = st.0;
@@ -600,6 +692,7 @@ pub fn dash_subpaths_into(
                     push_dash(&cur_pts, false, out, &mut used);
                     cur_pts.clear();
                 }
+                sp_had_off_gap = true;
                 let phase_at_q0 = (arc_phase + dist_start.rem_euclid(period)).rem_euclid(period);
                 let st = locate_dash_state(pat, period, phase_at_q0);
                 idx = st.0;
@@ -607,17 +700,45 @@ pub fn dash_subpaths_into(
                 is_on = st.2;
             }
 
+            let emit_zero_on_dot = |pt: (f64, f64),
+                                    ux: f64,
+                                    uy: f64,
+                                    out: &mut Vec<Subpath>,
+                                    used: &mut usize| {
+                if line_cap == 2 {
+                    let eps = 1e-6;
+                    push_dash(
+                        &[(pt.0 - ux * eps, pt.1 - uy * eps), (pt.0 + ux * eps, pt.1 + uy * eps)],
+                        false,
+                        out,
+                        used,
+                    );
+                } else {
+                    push_dash(&[pt, pt], false, out, used);
+                }
+            };
+
             let mut local_dist = 0.0f64;
             while local_dist < vis_len - 1e-12 && used < MAX_DASHES {
+                if !is_on && dash_rem <= 1e-12 {
+                    let mut guard = 0;
+                    while !is_on && dash_rem <= 1e-12 && guard < pat.len() {
+                        idx = (idx + 1) % pat.len();
+                        is_on = (idx % 2) == 0;
+                        dash_rem = pat[idx];
+                        guard += 1;
+                    }
+                    if !is_on && dash_rem <= 1e-12 {
+                        break;
+                    }
+                }
                 if is_on && dash_rem <= 1e-12 {
-                    // ISO 32000 §8.4.3.6: zero-length ON dash (e.g. `[0 gap] phase d` with round cap `1 J`)
-                    // emits a degenerate zero-length subpath `[pt, pt]` at `local_dist`.
                     if !cur_pts.is_empty() {
                         push_dash(&cur_pts, false, out, &mut used);
                         cur_pts.clear();
                     }
                     let pt = (q0.0 + ux * local_dist, q0.1 + uy * local_dist);
-                    push_dash(&[pt, pt], false, out, &mut used);
+                    emit_zero_on_dot(pt, ux, uy, out, &mut used);
                     idx = (idx + 1) % pat.len();
                     is_on = (idx % 2) == 0;
                     dash_rem = pat[idx];
@@ -627,6 +748,9 @@ pub fn dash_subpaths_into(
                         is_on = (idx % 2) == 0;
                         dash_rem = pat[idx];
                         guard += 1;
+                    }
+                    if !is_on {
+                        sp_had_off_gap = true;
                     }
                     continue;
                 }
@@ -643,14 +767,16 @@ pub fn dash_subpaths_into(
                         cur_pts.push(a);
                     }
                     cur_pts.push(b);
+                } else {
+                    sp_had_off_gap = true;
                 }
                 local_dist = next_dist;
                 dash_rem -= step;
+                if s + 1 == seg_count && t_end >= 1.0 - 1e-12 && (vis_len - local_dist) <= 1e-12 && is_on {
+                    sp_ended_in_continuous_on = true;
+                }
                 if dash_rem <= 1e-12 {
-                    if is_on && !cur_pts.is_empty() {
-                        push_dash(&cur_pts, false, out, &mut used);
-                        cur_pts.clear();
-                    }
+                    let was_on = is_on;
                     idx = (idx + 1) % pat.len();
                     is_on = (idx % 2) == 0;
                     dash_rem = pat[idx];
@@ -661,6 +787,23 @@ pub fn dash_subpaths_into(
                         dash_rem = pat[idx];
                         guard += 1;
                     }
+                    if was_on && !is_on {
+                        sp_had_off_gap = true;
+                        if !cur_pts.is_empty() {
+                            push_dash(&cur_pts, false, out, &mut used);
+                            cur_pts.clear();
+                        }
+                    }
+                    if s + 1 == seg_count
+                        && !sp.closed
+                        && t_end >= 1.0 - 1e-12
+                        && (vis_len - local_dist) <= 1e-12
+                        && is_on
+                        && dash_rem <= 1e-12
+                        && used < MAX_DASHES
+                    {
+                        emit_zero_on_dot(q1, ux, uy, out, &mut used);
+                    }
                 }
             }
             // Advance exact phase to end of full unclipped segment in O(1)
@@ -670,6 +813,7 @@ pub fn dash_subpaths_into(
                     push_dash(&cur_pts, false, out, &mut used);
                     cur_pts.clear();
                 }
+                sp_had_off_gap = true;
                 let st = locate_dash_state(pat, period, arc_phase);
                 idx = st.0;
                 dash_rem = st.1;
@@ -677,9 +821,33 @@ pub fn dash_subpaths_into(
             }
         }
         if !any_nonzero_seg {
-            // Degenerate zero-length subpath (`x y m x y l`): preserve `[p0, p0]` when dash is ON (`A3-ALTO-02`).
             if is_on {
                 push_dash(&[sp.pts[0], sp.pts[0]], sp.closed, out, &mut used);
+            }
+        } else if sp.closed && sp_started_on_nonzero && sp_ended_in_continuous_on {
+            if !sp_had_off_gap {
+                if !cur_pts.is_empty() {
+                    push_dash(&cur_pts, true, out, &mut used);
+                    cur_pts.clear();
+                }
+            } else if (!cur_pts.is_empty() || init_phase > 1e-9) && used > sp_first_dash_idx {
+                if !cur_pts.is_empty() {
+                    let first_tail: Vec<(f64, f64)> = out[sp_first_dash_idx].pts[1..].to_vec();
+                    cur_pts.extend_from_slice(&first_tail);
+                    out[sp_first_dash_idx].pts.clear();
+                    out[sp_first_dash_idx].pts.extend_from_slice(&cur_pts);
+                    cur_pts.clear();
+                } else if used >= sp_first_dash_idx + 2 && init_phase > 1e-9 {
+                    let first_tail: Vec<(f64, f64)> = out[sp_first_dash_idx].pts[1..].to_vec();
+                    let last_idx = used - 1;
+                    out[last_idx].pts.extend_from_slice(&first_tail);
+                    let merged = std::mem::take(&mut out[last_idx].pts);
+                    out[sp_first_dash_idx].pts = merged;
+                    used -= 1;
+                }
+            } else if !cur_pts.is_empty() {
+                push_dash(&cur_pts, false, out, &mut used);
+                cur_pts.clear();
             }
         } else if !cur_pts.is_empty() {
             push_dash(&cur_pts, false, out, &mut used);
@@ -719,6 +887,63 @@ pub fn dash_subpaths(
     }
 }
 
+/// Zero-heap-allocation stack deduplication set for short strokes (`<= 16` segments/joins,
+/// covering `trazo_repasado` and 99.9% of CAD/diagram strokes with 0 mallocs and 0 SipHash!),
+/// spilling to `HashSet` only when a single stroke exceeds 16 unique items (`e_ida` 1500×).
+enum SmallDedupSet<T: Copy + Default + Eq + std::hash::Hash> {
+    None,
+    Inline { buf: [T; 16], len: usize },
+    Heap(crate::render::FxHashSet<T>),
+}
+
+impl<T: Copy + Default + Eq + std::hash::Hash> SmallDedupSet<T> {
+    #[inline]
+    fn new(active: bool, est: usize) -> Self {
+        if !active {
+            Self::None
+        } else if est <= 16 {
+            Self::Inline {
+                buf: [T::default(); 16],
+                len: 0,
+            }
+        } else {
+            Self::Heap(crate::render::FxHashSet::with_capacity_and_hasher(
+                est.min(131_072),
+                Default::default(),
+            ))
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, val: T) -> bool {
+        match self {
+            Self::None => true,
+            Self::Inline { buf, len } => {
+                for i in 0..*len {
+                    if buf[i] == val {
+                        return false;
+                    }
+                }
+                if *len < 16 {
+                    buf[*len] = val;
+                    *len += 1;
+                    true
+                } else {
+                    let mut hs =
+                        crate::render::FxHashSet::with_capacity_and_hasher(32, Default::default());
+                    for i in 0..16 {
+                        hs.insert(buf[i]);
+                    }
+                    let added = hs.insert(val);
+                    *self = Self::Heap(hs);
+                    added
+                }
+            }
+            Self::Heap(hs) => hs.insert(val),
+        }
+    }
+}
+
 /// Zero-allocation callback-based stroke expander: reuses scratch buffers across all subpaths
 /// and streams every stroke outline edge `(x0, y0, x1, y1)` directly to `on_edge`!
 pub fn stroke_subpaths_into_edges<F>(
@@ -737,6 +962,12 @@ pub fn stroke_subpaths_into_edges<F>(
     let mut normals: Vec<(f64, f64)> = Vec::with_capacity(32);
     let mut left: Vec<(f64, f64)> = Vec::with_capacity(64);
     let mut right: Vec<(f64, f64)> = Vec::with_capacity(64);
+    let total_raw_pts: usize = subpaths.iter().map(|s| s.pts.len()).sum();
+    let has_any_joins = subpaths.iter().any(|s| s.pts.len() >= 3);
+    let mut global_seen_segs: SmallDedupSet<((u64, u64), (u64, u64))> =
+        SmallDedupSet::new(total_raw_pts >= 3, total_raw_pts);
+    let mut global_seen_joins: SmallDedupSet<((u64, u64), (u64, u64), (u64, u64))> =
+        SmallDedupSet::new(has_any_joins && total_raw_pts >= 4, total_raw_pts);
 
     for sp in subpaths {
         if sp.pts.is_empty() {
@@ -834,20 +1065,14 @@ pub fn stroke_subpaths_into_edges<F>(
         // When `seg_count >= 128`, deduplicate exact bit-identical undirected segments and symmetric
         // join triplets so retraced paths (`e_ida` 1500× back-and-forth) emit each unique polygon once!
         let _ = &mut right;
-        let mut seen_segs: Option<std::collections::HashSet<((u64, u64), (u64, u64))>> =
-            if seg_count >= 128 {
-                Some(std::collections::HashSet::with_capacity(seg_count.min(1024)))
-            } else {
-                None
-            };
         for i in 0..seg_count {
             let a = pts[i];
             let b = pts[(i + 1) % n];
-            if let Some(ref mut set) = seen_segs {
+            if total_raw_pts >= 3 {
                 let ka = (a.0.to_bits(), a.1.to_bits());
                 let kb = (b.0.to_bits(), b.1.to_bits());
                 let key = if ka <= kb { (ka, kb) } else { (kb, ka) };
-                if !set.insert(key) {
+                if !global_seen_segs.insert(key) {
                     continue;
                 }
             }
@@ -863,25 +1088,18 @@ pub fn stroke_subpaths_into_edges<F>(
         }
 
         let join_range = if sp.closed { 0..n } else { 1..(n - 1) };
-        let mut seen_joins: Option<
-            std::collections::HashSet<((u64, u64), (u64, u64), (u64, u64))>,
-        > = if seg_count >= 128 {
-            Some(std::collections::HashSet::with_capacity(seg_count.min(1024)))
-        } else {
-            None
-        };
         for i in join_range {
             let prev_s = (i + n - 1) % n;
             let next_s = i;
             let p = pts[i];
-            if let Some(ref mut set) = seen_joins {
+            if has_any_joins && total_raw_pts >= 4 {
                 let pa = pts[prev_s];
                 let pb = pts[(i + 1) % n];
                 let ka = (pa.0.to_bits(), pa.1.to_bits());
                 let kc = (p.0.to_bits(), p.1.to_bits());
                 let kb = (pb.0.to_bits(), pb.1.to_bits());
                 let key = if ka <= kb { (ka, kc, kb) } else { (kb, kc, ka) };
-                if !set.insert(key) {
+                if !global_seen_joins.insert(key) {
                     continue;
                 }
             }
@@ -983,6 +1201,12 @@ pub fn stroke_to_polygons_scaled(
     let hw = (line_width_px * 0.5).max(1e-6);
     let eff_hw = (hw * arc_scale.max(1.0)).max(hw);
     let mut polys: Vec<Subpath> = Vec::new();
+    let total_raw_pts_p: usize = subpaths.iter().map(|s| s.pts.len()).sum();
+    let has_any_joins_p = subpaths.iter().any(|s| s.pts.len() >= 3);
+    let mut poly_seen_segs: SmallDedupSet<((u64, u64), (u64, u64))> =
+        SmallDedupSet::new(total_raw_pts_p >= 3, total_raw_pts_p);
+    let mut poly_seen_joins: SmallDedupSet<((u64, u64), (u64, u64), (u64, u64))> =
+        SmallDedupSet::new(has_any_joins_p && total_raw_pts_p >= 4, total_raw_pts_p);
 
     for sp in subpaths {
         if sp.pts.is_empty() {
@@ -1037,22 +1261,14 @@ pub fn stroke_to_polygons_scaled(
 
         // Emit positively-oriented (CCW) convex quads per segment + CCW join fans + CCW end caps
         // for BOTH closed and open polylines (NonZero union, immune to self-intersection holes!).
-        // When `seg_count >= 128`, deduplicate exact bit-identical undirected segments and symmetric
-        // join triplets so retraced paths (`e_ida` 1500× back-and-forth) emit each unique polygon once!
-        let mut seen_segs: Option<std::collections::HashSet<((u64, u64), (u64, u64))>> =
-            if seg_count >= 128 {
-                Some(std::collections::HashSet::with_capacity(seg_count.min(1024)))
-            } else {
-                None
-            };
         for i in 0..seg_count {
             let a = pts[i];
             let b = pts[(i + 1) % n];
-            if let Some(ref mut set) = seen_segs {
+            if total_raw_pts_p >= 3 {
                 let ka = (a.0.to_bits(), a.1.to_bits());
                 let kb = (b.0.to_bits(), b.1.to_bits());
                 let key = if ka <= kb { (ka, kb) } else { (kb, ka) };
-                if !set.insert(key) {
+                if !poly_seen_segs.insert(key) {
                     continue;
                 }
             }
@@ -1068,25 +1284,18 @@ pub fn stroke_to_polygons_scaled(
             });
         }
         let join_range = if sp.closed { 0..n } else { 1..(n - 1) };
-        let mut seen_joins: Option<
-            std::collections::HashSet<((u64, u64), (u64, u64), (u64, u64))>,
-        > = if seg_count >= 128 {
-            Some(std::collections::HashSet::with_capacity(seg_count.min(1024)))
-        } else {
-            None
-        };
         for i in join_range {
             let prev_s = (i + n - 1) % n;
             let next_s = i;
             let p = pts[i];
-            if let Some(ref mut set) = seen_joins {
+            if has_any_joins_p && total_raw_pts_p >= 4 {
                 let pa = pts[prev_s];
                 let pb = pts[(i + 1) % n];
                 let ka = (pa.0.to_bits(), pa.1.to_bits());
                 let kc = (p.0.to_bits(), p.1.to_bits());
                 let kb = (pb.0.to_bits(), pb.1.to_bits());
                 let key = if ka <= kb { (ka, kc, kb) } else { (kb, kc, ka) };
-                if !set.insert(key) {
+                if !poly_seen_joins.insert(key) {
                     continue;
                 }
             }

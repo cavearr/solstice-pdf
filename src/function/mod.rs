@@ -57,6 +57,7 @@ pub enum PdfFunction {
         range: Option<Vec<(f64, f64)>>,
         functions: Arc<[PdfFunction]>,
         bounds: Vec<f64>,
+        bounds_sorted: bool,
         encode: Vec<(f64, f64)>,
     },
     PostScript {
@@ -138,8 +139,8 @@ impl PdfFunction {
         }
         let mut visiting = Vec::new();
         let mut memo: HashMap<u32, PdfFunction> = HashMap::new();
-        let mut budget = 8192usize;
-        let mut byte_budget = 64 * 1024 * 1024usize;
+        let mut budget = 65_536usize;
+        let mut byte_budget = 256 * 1024 * 1024usize;
         let start_budget = byte_budget;
         let res = Self::from_obj_depth(
             doc,
@@ -166,7 +167,7 @@ impl PdfFunction {
         budget: &mut usize,
         byte_budget: &mut usize,
     ) -> Result<Self> {
-        if depth > 16 || *budget == 0 {
+        if depth > 128 || *budget == 0 {
             return Err(PdfError::Limit("function nesting or complexity limit exceeded".into()));
         }
         *budget -= 1;
@@ -188,7 +189,7 @@ impl PdfFunction {
         if let Some(n) = ref_num {
             visiting.pop();
             if let Ok(ref f) = res {
-                if memo.len() < 4096 {
+                if memo.len() < 65_536 {
                     memo.insert(n, f.clone());
                 }
             }
@@ -303,6 +304,7 @@ impl PdfFunction {
                     functions.push(Self::from_obj_depth(doc, f, depth + 1, visiting, memo, budget, byte_budget)?);
                 }
                 let bounds = read_f64_vec(doc, &resolved, b"Bounds").unwrap_or_default();
+                let bounds_sorted = bounds.windows(2).all(|w| w[0] <= w[1]);
                 let encode = read_pairs(doc, &resolved, b"Encode")?;
                 let dom = domain.first().copied().unwrap_or((0.0, 1.0));
                 Ok(PdfFunction::Stitching {
@@ -310,6 +312,7 @@ impl PdfFunction {
                     range: range_opt,
                     functions: Arc::from(functions),
                     bounds,
+                    bounds_sorted,
                     encode,
                 })
             }
@@ -381,6 +384,7 @@ impl PdfFunction {
                 range,
                 functions,
                 bounds,
+                bounds_sorted,
                 encode,
             } => {
                 if functions.is_empty() {
@@ -388,7 +392,7 @@ impl PdfFunction {
                 }
                 // `A3-ALTO-11` (ISO 32000-1 §7.10.4): Stitching requires `Domain_0 <= Domain_1`;
                 // for inverted `/Domain [d0 d1]` (`d0 > d1`), match MuPDF/Poppler clamp `min(x, d1).max(d0) = d0`
-                // without panicking, and select sub-interval safely.
+                // without panicking, and select sub-interval in O(log N) (`costura_seis_mil`!).
                 let raw_x = input.first().copied().unwrap_or(0.0);
                 let x = if raw_x.is_nan() {
                     domain.0
@@ -397,13 +401,22 @@ impl PdfFunction {
                 } else {
                     raw_x.clamp(domain.0, domain.1)
                 };
-                let mut idx = 0usize;
-                while idx < bounds.len()
-                    && x >= bounds[idx]
-                    && !(idx == 0 && x == domain.0 && bounds[0] == domain.0)
-                {
-                    idx += 1;
-                }
+                let idx = if *bounds_sorted {
+                    if x == domain.0 && bounds.first() == Some(&domain.0) {
+                        0usize
+                    } else {
+                        bounds.partition_point(|&b| b <= x)
+                    }
+                } else {
+                    let mut i = 0usize;
+                    while i < bounds.len()
+                        && x >= bounds[i]
+                        && !(i == 0 && x == domain.0 && bounds[0] == domain.0)
+                    {
+                        i += 1;
+                    }
+                    i
+                };
                 let idx = idx.min(functions.len() - 1);
                 let sub_lo = if idx == 0 { domain.0 } else { bounds[idx - 1] };
                 let sub_hi = if idx < bounds.len() {
@@ -698,7 +711,7 @@ fn parse_ps_block<'a>(
     pos: &mut usize,
     depth: usize,
 ) -> Result<Vec<PsAst<'a>>> {
-    if depth > 64 {
+    if depth > 256 {
         return Err(PdfError::Limit("PS4 nesting too deep".into()));
     }
     let mut items = Vec::new();

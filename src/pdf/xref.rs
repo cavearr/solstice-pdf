@@ -31,11 +31,11 @@ pub struct XRefTable {
     dense: Vec<XRefEntry>,
     sparse: HashMap<u32, XRefEntry>,
     pub trailer: Vec<(Vec<u8>, PdfObj)>,
-    recovered_by_scan: bool,
+    pub recovered_by_scan: bool,
 }
 
 impl XRefTable {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             dense: Vec::new(),
             sparse: HashMap::new(),
@@ -206,8 +206,11 @@ impl XRefTable {
             }
         }
 
-        if table.trailer.is_empty() || dict_get(&table.trailer, b"Root").is_none() {
-            // Fallback linear scan for damaged/fuzzed PDFs
+        if table.trailer.is_empty()
+            || dict_get(&table.trailer, b"Root").is_none()
+            || !validate_parsed_xref_offsets(data, &table)
+        {
+            // Fallback linear scan for damaged/shifted/fuzzed PDFs (including `\r\r\n` xref tables)
             recover_xref_scan(data, &mut table);
         }
 
@@ -217,6 +220,69 @@ impl XRefTable {
 
         Ok(table)
     }
+}
+
+#[inline]
+pub(crate) fn verify_in_use_header(data: &[u8], offset: u64, expected_num: u32) -> bool {
+    let off = offset as usize;
+    if off >= data.len() {
+        return false;
+    }
+    let mut lex = Lexer::new(data, off);
+    lex.skip_ws_and_comments();
+    let w1 = lex.read_word();
+    if parse_i64_strict(w1) != Some(expected_num as i64) {
+        return false;
+    }
+    lex.skip_ws_and_comments();
+    let w2 = lex.read_word();
+    if parse_i64_strict(w2).map_or(true, |g| g < 0 || g > u16::MAX as i64) {
+        return false;
+    }
+    lex.skip_ws_and_comments();
+    lex.read_word() == b"obj"
+}
+
+fn validate_parsed_xref_offsets(data: &[u8], table: &XRefTable) -> bool {
+    // Check critical trailer references (`/Root`, `/Encrypt`) first
+    for key in [b"Root".as_slice(), b"Encrypt".as_slice()] {
+        if let Some(PdfObj::Ref(rn, _)) = dict_get(&table.trailer, key) {
+            match table.get(*rn) {
+                XRefEntry::InUse { offset, .. } => {
+                    if !verify_in_use_header(data, offset, *rn) {
+                        return false;
+                    }
+                }
+                XRefEntry::Compressed { objstm, .. } => match table.get(objstm) {
+                    XRefEntry::InUse { offset, .. } => {
+                        if !verify_in_use_header(data, offset, objstm) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                },
+                XRefEntry::Free | XRefEntry::Unset => {
+                    if key == b"Root" {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    // Also spot-check up to 8 spread-out InUse entries so partially shifted tables heal up front
+    let mut checked = 0usize;
+    let step = (table.dense.len() / 8).max(1);
+    let mut idx = 1usize;
+    while idx < table.dense.len() && checked < 8 {
+        if let XRefEntry::InUse { offset, .. } = table.dense[idx] {
+            checked += 1;
+            if !verify_in_use_header(data, offset, idx as u32) {
+                return false;
+            }
+        }
+        idx = idx.saturating_add(step);
+    }
+    true
 }
 
 fn find_startxref(data: &[u8]) -> Option<usize> {
@@ -536,16 +602,14 @@ fn parse_xref_stream(
     Ok((prev, None))
 }
 
-/// Fallback linear scan for damaged/fuzzed files (bounded to small/medium files).
+/// Fallback linear scan for damaged/shifted/fuzzed files.
 /// (`A2-MEDIO-21`: overwrites earlier object defs with later incremental updates, inspects trailers,
 /// and unpacks `/Type /ObjStm` indices!)
-fn recover_xref_scan(data: &[u8], table: &mut XRefTable) {
-    if data.len() > 64 * 1024 * 1024 {
-        return;
-    }
+pub(crate) fn recover_xref_scan(data: &[u8], table: &mut XRefTable) {
+    table.recovered_by_scan = true;
     let mut objstms: Vec<(u32, usize)> = Vec::new();
-    let mut trailer_scan_budget: usize = 1_048_576;
-    let mut obj_dict_scan_budget: usize = 8_388_608;
+    let mut trailer_scan_budget: usize = 4_194_304;
+    let mut obj_dict_scan_budget: usize = 33_554_432;
     let mut i = 0usize;
     while i < data.len() {
         // Check for `trailer << ... >>` dictionaries (keep last /Root, /Encrypt, /ID).
@@ -648,8 +712,13 @@ fn recover_xref_scan(data: &[u8], table: &mut XRefTable) {
             i += 1;
         }
     }
-    // Recover compressed objects inside discovered `/Type /ObjStm` streams (`A2-MEDIO-21`)
-    for (stm_num, stm_off) in objstms.into_iter().take(256) {
+    // Recover compressed objects inside discovered `/Type /ObjStm` streams (`A2-MEDIO-21`),
+    // bounded by a cumulative 256 MB decompressed-byte budget to defeat 65k zip-bomb ObjStms!
+    let mut objstm_decoded_budget: usize = 256 * 1024 * 1024;
+    for (stm_num, stm_off) in objstms.into_iter().take(65_536) {
+        if objstm_decoded_budget == 0 {
+            break;
+        }
         let mut lex = Lexer::new(data, stm_off);
         if let Ok((_, _, PdfObj::Stream(st))) = lex.parse_indirect_obj(|_, _| None) {
             let n_objs = dict_get(&st.dict, b"N")
@@ -662,12 +731,29 @@ fn recover_xref_scan(data: &[u8], table: &mut XRefTable) {
                 .max(0) as usize;
             let raw = &data[st.data_offset.min(data.len())
                 ..st.data_offset.saturating_add(st.data_len).min(data.len())];
-            if let Ok(decoded) = filter::decode_filters(
+            let max_stm = (16 * 1024 * 1024).min(objstm_decoded_budget);
+            let decoded = match filter::decode_filters(
                 raw,
                 dict_get(&st.dict, b"Filter"),
                 dict_get(&st.dict, b"DecodeParms"),
-                16 * 1024 * 1024,
+                max_stm,
             ) {
+                Ok(d) => {
+                    objstm_decoded_budget =
+                        objstm_decoded_budget.saturating_sub(d.len().max(1024));
+                    Some(d)
+                }
+                Err(crate::error::PdfError::Limit(_)) => {
+                    objstm_decoded_budget = objstm_decoded_budget.saturating_sub(max_stm);
+                    None
+                }
+                Err(_) => {
+                    objstm_decoded_budget =
+                        objstm_decoded_budget.saturating_sub(raw.len().max(1024));
+                    None
+                }
+            };
+            if let Some(decoded) = decoded {
                 if first <= decoded.len() {
                     let mut hlex = Lexer::new(&decoded[..first], 0);
                     for idx in 0..n_objs {

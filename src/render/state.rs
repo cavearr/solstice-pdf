@@ -18,7 +18,7 @@ pub struct BoundPattern {
     pub anchor_base_ctm: Matrix,
 }
 
-pub const MAX_GSTATE_DEPTH: usize = 512;
+pub const MAX_GSTATE_DEPTH: usize = 131_072;
 
 /// 2D affine matrix `[a, b, c, d, e, f]` matching PDF row-vector convention:
 /// `x' = a*x + c*y + e`, `y' = b*x + d*y + f`.
@@ -389,8 +389,8 @@ pub struct ClipMask {
 
 impl Drop for ClipMask {
     fn drop(&mut self) {
-        // A large bitmap is worth keeping for the next clip (see `raster::take_coverage_buffer`).
-        if self.alpha.capacity() >= 256 * 1024 {
+        // A medium/large bitmap is worth keeping for the next clip (see `raster::take_coverage_buffer`).
+        if self.alpha.capacity() >= crate::render::raster::COVERAGE_POOL_MIN {
             crate::render::raster::recycle_coverage_buffer(std::mem::take(&mut self.alpha));
         }
     }

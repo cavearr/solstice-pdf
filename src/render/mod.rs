@@ -61,6 +61,7 @@ impl Hasher for FxHasher {
 }
 
 pub type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub type FxHashSet<K> = std::collections::HashSet<K, BuildHasherDefault<FxHasher>>;
 
 use crate::error::Result;
 use crate::font::PdfFont;
@@ -78,8 +79,8 @@ pub struct CachedFormSurface {
 
 impl CachedFormSurface {
     /// Convert a straight-alpha `[r, g, b, a]` float surface into an unaveraged 16-bit point buffer.
-    pub fn from_straight(width: usize, height: usize, bbox: [f64; 4], src: Vec<[f32; 4]>) -> Self {
-        Self::quantize_straight(width, height, bbox, &src, false)
+    pub fn from_straight(width: usize, height: usize, bbox: [f64; 4], src: &[[f32; 4]]) -> Self {
+        Self::quantize_straight(width, height, bbox, src, false)
     }
 
     /// Convert a single-object plain Form layer into an unaveraged 16-bit point buffer.
@@ -90,10 +91,10 @@ impl CachedFormSurface {
         width: usize,
         height: usize,
         bbox: [f64; 4],
-        src: Vec<[f32; 4]>,
+        src: &[[f32; 4]],
     ) -> Self {
         let binary = src.iter().any(|p| p[3] >= 0.75);
-        Self::quantize_straight(width, height, bbox, &src, binary)
+        Self::quantize_straight(width, height, bbox, src, binary)
     }
 
     /// Parallel straight-alpha `[f32; 4] -> [u16; 4]` converter for one strip of a strip-tiled Form.
@@ -241,6 +242,10 @@ pub struct RenderCache {
     /// Only true multi-level recursive Form DAGs (`Form -> Form -> Form`, e.g. `fractal`, `infinito`)
     /// use power-of-two oversampled mipmap pyramids; flat/1-level isolated Forms render directly at 1×!
     pub form_dag_kind: HashMap<u32, bool>,
+    /// Memoized static checks for `form_resources_normal_blend_only` & `form_resources_opaque_normal_tree`
+    /// (`O(1)` across 500-deep Form chains!).
+    pub form_normal_blend_only: HashMap<u32, bool>,
+    pub form_opaque_normal_tree: HashMap<u32, bool>,
     /// Tracks `obj_num`s of isolated Forms already invoked once inside recursive DAGs.
     pub seen_isolated_forms: std::collections::HashSet<u32>,
     /// Keyed by `(form_obj_num, page_w, page_h, ctm_q, inherited_state_hash)` for shared page-level Form stamps (`pergamino`).
@@ -260,8 +265,8 @@ pub struct RenderCache {
     /// Cached uncolored (`d1`) Type 3 glyph alpha masks keyed by `(charproc_obj_num, a_q, b_q, c_q, d_q, sub_x, sub_y)`.
     /// Eliminates silent truncation on dense pages with >50k repeated Type 3 glyphs!
     pub type3_glyph_masks: HashMap<(u32, i64, i64, i64, i64, u8, u8), Arc<CachedGlyphMask>>,
-    /// Cached rendered `TilingPattern` cells keyed by `(pat_obj_num, tw, th, paint_type, tint_q)`.
-    pub pattern_tiles: HashMap<(u32, usize, usize, i64, [u16; 3]), Arc<CachedPatternTile>>,
+    /// Cached rendered `TilingPattern` cells keyed by `(pat_obj_num, tw, th, paint_type, tint_q, def_cs_hash)`.
+    pub pattern_tiles: HashMap<(u32, usize, usize, i64, [u16; 3], u64), Arc<CachedPatternTile>>,
     /// Cached decoded `/Image` XObjects keyed by `(obj_num, scale_shift)` (`scale_shift=0` = full res).
     pub decoded_images: HashMap<(u32, u8), CachedDecodedImage>,
     /// Whether an `/XObject` resource dictionary (by object number) leads to any image, directly
@@ -276,7 +281,7 @@ pub struct RenderCache {
 }
 
 impl RenderCache {
-    pub const MAX_CACHE_BYTES: usize = 2304 * 1024 * 1024;
+    pub const MAX_CACHE_BYTES: usize = 3584 * 1024 * 1024;
 
     /// Release multi-hundred-MB high-level DAG textures (`>= 30M` texels) once a root recursive
     /// Form finishes rendering so steady-state session RSS stays compact.
@@ -291,7 +296,32 @@ impl RenderCache {
                 true
             }
         });
+        self.layered_forms.retain(|_, layers| {
+            let px: usize = layers
+                .iter()
+                .map(|(s, _)| s.width.saturating_mul(s.height))
+                .sum();
+            if px >= 30_000_000 {
+                freed = freed.saturating_add(px.saturating_mul(8));
+                false
+            } else {
+                true
+            }
+        });
+        self.soft_masks.retain(|k, sm| {
+            let px = k.4.saturating_mul(k.5);
+            if px >= 30_000_000 {
+                freed = freed.saturating_add(sm.alpha.len().saturating_mul(4));
+                false
+            } else {
+                true
+            }
+        });
         self.total_bytes = self.total_bytes.saturating_sub(freed);
+        if freed > 0 || self.total_bytes > 1024 * 1024 * 1024 {
+            blend::clear_f32x4_pool();
+            raster::clear_coverage_pool();
+        }
     }
 
     /// Charge `added` heap bytes to the render cache; if the total budget is exceeded,
@@ -306,6 +336,8 @@ impl RenderCache {
             self.type3_streams.clear();
             self.pattern_tiles.clear();
             self.decoded_images.clear();
+            blend::clear_f32x4_pool();
+            raster::clear_coverage_pool();
             self.total_bytes = added;
         } else {
             self.total_bytes = self.total_bytes.saturating_add(added);

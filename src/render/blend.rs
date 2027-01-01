@@ -257,6 +257,104 @@ impl SoftMask {
     }
 }
 
+impl Drop for SoftMask {
+    fn drop(&mut self) {
+        if self.alpha.capacity() >= crate::render::raster::COVERAGE_POOL_MIN {
+            crate::render::raster::recycle_coverage_buffer(std::mem::take(&mut self.alpha));
+        }
+    }
+}
+
+/// Process-wide pool of reusable `[f32; 4]` group, soft-mask, pattern, and parallel-wave buffers.
+/// Eliminates kernel `mach_vm_allocate` / zero-fill page-fault storms and `mach_vm_deallocate`
+/// TLB shootdowns across consecutive transparency groups and multi-page interactive sessions.
+static GROUP_PIXEL_POOL: std::sync::Mutex<Vec<Vec<[f32; 4]>>> = std::sync::Mutex::new(Vec::new());
+pub(crate) const F32X4_POOL_MIN: usize = 4 * 1024;
+const F32X4_POOL_MAX_SINGLE: usize = 17_000_000;
+#[cfg(target_arch = "wasm32")]
+const F32X4_POOL_MAX_LEN: usize = 4;
+#[cfg(not(target_arch = "wasm32"))]
+const F32X4_POOL_MAX_LEN: usize = 16;
+#[cfg(target_arch = "wasm32")]
+const F32X4_POOL_MAX_TOTAL: usize = 4 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const F32X4_POOL_MAX_TOTAL: usize = 18 * 1024 * 1024;
+
+/// Obtain a `Vec<[f32; 4]>` of length `len` with unspecified contents (caller overwrites all `0..len`).
+pub(crate) fn take_f32x4_buffer(len: usize) -> Vec<[f32; 4]> {
+    if (F32X4_POOL_MIN..=F32X4_POOL_MAX_SINGLE).contains(&len) {
+        let mut pool = GROUP_PIXEL_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut best: Option<usize> = None;
+        for (i, b) in pool.iter().enumerate() {
+            if b.capacity() >= len
+                && b.capacity() <= len.saturating_mul(4)
+                && best.map_or(true, |j| b.capacity() < pool[j].capacity())
+            {
+                best = Some(i);
+            }
+        }
+        if let Some(i) = best {
+            let mut v = pool.swap_remove(i);
+            drop(pool);
+            unsafe {
+                v.set_len(len);
+            }
+            return v;
+        }
+    }
+    let mut v = Vec::with_capacity(len);
+    unsafe {
+        v.set_len(len);
+    }
+    v
+}
+
+/// Obtain a `Vec<[f32; 4]>` of length `len` initialized to `val` across all `0..len` elements.
+pub(crate) fn take_filled_f32x4_buffer(len: usize, val: [f32; 4]) -> Vec<[f32; 4]> {
+    let mut buf = take_f32x4_buffer(len);
+    if len >= 65_536 && crate::pool::available_threads() >= 2 {
+        let nt = crate::pool::available_threads();
+        let chunk = ((len + nt - 1) / nt).max(8_192);
+        let nb = (len + chunk - 1) / chunk;
+        let dst_ptr = buf.as_mut_ptr() as usize;
+        crate::pool::parallel_for(nb, |tid| {
+            let p0 = tid * chunk;
+            let p1 = (p0 + chunk).min(len);
+            if p0 < p1 {
+                let sl = unsafe {
+                    std::slice::from_raw_parts_mut((dst_ptr as *mut [f32; 4]).add(p0), p1 - p0)
+                };
+                sl.fill(val);
+            }
+        });
+    } else {
+        buf.fill(val);
+    }
+    buf
+}
+
+/// Return a `Vec<[f32; 4]>` buffer to `GROUP_PIXEL_POOL` for reuse.
+pub(crate) fn recycle_f32x4_buffer(mut v: Vec<[f32; 4]>) {
+    let cap = v.capacity();
+    if !(F32X4_POOL_MIN..=F32X4_POOL_MAX_SINGLE).contains(&cap) {
+        return;
+    }
+    unsafe {
+        v.set_len(0);
+    }
+    let mut pool = GROUP_PIXEL_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let held: usize = pool.iter().map(|b| b.capacity()).sum();
+    if pool.len() < F32X4_POOL_MAX_LEN && held + cap <= F32X4_POOL_MAX_TOTAL {
+        pool.push(v);
+    }
+}
+
+pub(crate) fn clear_f32x4_pool() {
+    let mut pool = GROUP_PIXEL_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.clear();
+    pool.shrink_to_fit();
+}
+
 /// Floating-point RGBA surface supporting PDF 1.4 isolated, non-isolated, and knockout transparency groups.
 pub struct Surface {
     pub width: usize,
@@ -282,6 +380,29 @@ pub struct Surface {
     /// Inclusive-exclusive range of rows `[dirty_y0..dirty_y1)` touched in `pixels` (for fast dirty-band clear & composite!).
     pub dirty_y0: usize,
     pub dirty_y1: usize,
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        if self.pixels.capacity() >= F32X4_POOL_MIN {
+            recycle_f32x4_buffer(std::mem::take(&mut self.pixels));
+        }
+        if let Some(b0) = self.initial_backdrop.take() {
+            if b0.capacity() >= F32X4_POOL_MIN {
+                recycle_f32x4_buffer(b0);
+            }
+        }
+        if let Some(ga) = self.group_alpha.take() {
+            if ga.capacity() >= crate::render::raster::COVERAGE_POOL_MIN {
+                crate::render::raster::recycle_coverage_buffer(ga);
+            }
+        }
+        if let Some(gs) = self.group_shape.take() {
+            if gs.capacity() >= crate::render::raster::COVERAGE_POOL_MIN {
+                crate::render::raster::recycle_coverage_buffer(gs);
+            }
+        }
+    }
 }
 
 /// Fast Porter-Duff SrcOver pixel blend onto `[f32; 4]` (zero divisions when `premul == true`!).
@@ -393,10 +514,15 @@ impl Surface {
         mut pixels: Vec<[f32; 4]>,
     ) -> Self {
         let n = width.saturating_mul(height);
-        pixels.clear();
-        pixels.reserve(n);
-        unsafe {
-            pixels.set_len(n);
+        if pixels.capacity() < n {
+            if pixels.capacity() >= F32X4_POOL_MIN {
+                recycle_f32x4_buffer(pixels);
+            }
+            pixels = take_f32x4_buffer(n);
+        } else {
+            unsafe {
+                pixels.set_len(n);
+            }
         }
         Self {
             width,
@@ -510,10 +636,10 @@ impl Surface {
             return;
         };
         let n = self.width * self.height;
-        self.pixels = Vec::with_capacity(n);
-        unsafe {
-            self.pixels.set_len(n);
+        if self.pixels.capacity() >= F32X4_POOL_MIN {
+            recycle_f32x4_buffer(std::mem::take(&mut self.pixels));
         }
+        self.pixels = take_f32x4_buffer(n);
         if let Some(bg) = self.pending_bg.take() {
             if n >= 65_536 {
                 let n_threads = crate::pool::num_threads();
@@ -591,39 +717,13 @@ impl Surface {
     ) -> Self {
         let n = gw * gh;
         let pixels = if isolated {
-            let mut buf = Vec::with_capacity(n);
-            unsafe {
-                buf.set_len(n);
-            }
-            if n >= 65_536 && gh >= 16 && crate::pool::available_threads() >= 2 {
-                let nt = crate::pool::available_threads().min(gh);
-                let rpb = (gh + nt - 1) / nt;
-                let nb = (gh + rpb - 1) / rpb;
-                let dst_ptr = buf.as_mut_ptr() as usize;
-                crate::pool::parallel_for(nb, |tid| {
-                    let dy0 = tid * rpb;
-                    let dy1 = (dy0 + rpb).min(gh);
-                    let sl = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            (dst_ptr as *mut [f32; 4]).add(dy0 * gw),
-                            (dy1 - dy0) * gw,
-                        )
-                    };
-                    sl.fill([0.0, 0.0, 0.0, 0.0]);
-                });
-            } else {
-                buf.fill([0.0, 0.0, 0.0, 0.0]);
-            }
-            buf
+            take_filled_f32x4_buffer(n, [0.0, 0.0, 0.0, 0.0])
         } else if parent.knockout {
             // ISO 32000-1 §11.4.6: A nested non-isolated group inside a knockout parent group
             // MUST inherit the parent knockout group's INITIAL backdrop `C_0` (NOT `parent.pixels`,
             // which already contains earlier sibling elements that this nested group knocks out!).
             if let Some(ref b0) = parent.initial_backdrop {
-                let mut buf = Vec::with_capacity(n);
-                unsafe {
-                    buf.set_len(n);
-                }
+                let mut buf = take_f32x4_buffer(n);
                 let pw = parent.width;
                 let src_sl = b0.as_slice();
                 for dy in 0..gh {
@@ -632,39 +732,13 @@ impl Surface {
                 }
                 buf
             } else {
-                vec![[0.0, 0.0, 0.0, 0.0]; n]
+                take_filled_f32x4_buffer(n, [0.0, 0.0, 0.0, 0.0])
             }
         } else if let Some(bg) = parent.pending_bg {
-            let mut buf = Vec::with_capacity(n);
-            unsafe {
-                buf.set_len(n);
-            }
-            if n >= 65_536 && gh >= 16 && crate::pool::available_threads() >= 2 {
-                let nt = crate::pool::available_threads().min(gh);
-                let rpb = (gh + nt - 1) / nt;
-                let nb = (gh + rpb - 1) / rpb;
-                let dst_ptr = buf.as_mut_ptr() as usize;
-                crate::pool::parallel_for(nb, |tid| {
-                    let dy0 = tid * rpb;
-                    let dy1 = (dy0 + rpb).min(gh);
-                    let sl = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            (dst_ptr as *mut [f32; 4]).add(dy0 * gw),
-                            (dy1 - dy0) * gw,
-                        )
-                    };
-                    sl.fill(bg);
-                });
-            } else {
-                buf.fill(bg);
-            }
-            buf
+            take_filled_f32x4_buffer(n, bg)
         } else if let Some(ref src_rgb8) = parent.rgb8 {
             const INV255: f32 = 1.0 / 255.0;
-            let mut buf = Vec::with_capacity(n);
-            unsafe {
-                buf.set_len(n);
-            }
+            let mut buf = take_f32x4_buffer(n);
             let pw = parent.width;
             let src_sl = src_rgb8.as_slice();
             let dst_ptr = buf.as_mut_ptr() as usize;
@@ -702,10 +776,7 @@ impl Surface {
             }
             buf
         } else {
-            let mut buf = Vec::with_capacity(n);
-            unsafe {
-                buf.set_len(n);
-            }
+            let mut buf = take_f32x4_buffer(n);
             let pw = parent.width;
             let src_sl = parent.pixels.as_slice();
             let dst_ptr = buf.as_mut_ptr() as usize;
@@ -740,20 +811,21 @@ impl Surface {
         // not `parent.pixels`!). Non-knockout children of non-knockout parents read `b0`
         // directly from the frozen parent in `composite_group_cropped`!
         let initial_backdrop = if (knockout || parent.knockout) && !isolated {
-            Some(pixels.clone())
+            let mut b0 = take_f32x4_buffer(n);
+            b0.copy_from_slice(&pixels);
+            Some(b0)
         } else {
             None
         };
         let group_shape = if parent.knockout || parent.group_shape.is_some() {
-            Some(vec![0.0f32; n])
+            let mut gs = crate::render::raster::take_coverage_buffer(n);
+            gs.fill(0.0);
+            Some(gs)
         } else {
             None
         };
         let group_alpha = if !isolated {
-            let mut buf = Vec::with_capacity(n);
-            unsafe {
-                buf.set_len(n);
-            }
+            let mut buf = crate::render::raster::take_coverage_buffer(n);
             if n >= 65_536 && gh >= 16 && crate::pool::available_threads() >= 2 {
                 let nt = crate::pool::available_threads().min(gh);
                 let rpb = (gh + nt - 1) / nt;
